@@ -947,11 +947,6 @@ pub async fn init_plugin(
         permissions: metadata.permissions,
     };
 
-    store
-        .data_mut()
-        .permissions
-        .clone_from(&metadata.permissions);
-
     Ok((
         Plugin::Wasm(
             Box::new(plugin),

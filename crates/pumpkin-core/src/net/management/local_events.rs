@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ffi::CString,
     fs::{self, File, OpenOptions},
     io,
@@ -32,6 +33,7 @@ use crate::net::java::play::ChatError;
 
 const SOCKET_NAME: &str = "events.sock";
 const CHAT_SOCKET_NAME: &str = "discord-chat.sock";
+const PLAYER_SNAPSHOT_SOCKET_NAME: &str = "players.sock";
 const LISTEN_BACKLOG: u32 = 8;
 pub(super) const LOCAL_EVENT_CAPACITY: usize = 64;
 const MAX_PLAYER_NAME_BYTES: usize = 256;
@@ -42,6 +44,12 @@ const MAX_CHAT_NAME_CHARS: usize = 16;
 const MAX_CHAT_ROLE_BYTES: usize = 256;
 const MAX_CHAT_MESSAGE_CHARS: usize = 2000;
 const MAX_CONCURRENT_CHAT_PEERS: usize = 8;
+const MAX_CONCURRENT_SNAPSHOT_PEERS: usize = 4;
+const MAX_SNAPSHOT_PLAYERS: usize = 1024;
+const MAX_SNAPSHOT_FRAME_BYTES: usize = 128;
+const MAX_SNAPSHOT_NAME_BYTES: usize = 256;
+const MAX_SNAPSHOT_RESPONSE_BYTES: usize = 256 * 1024;
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const INBOUND_CHAT_QUEUE_CAPACITY: usize = 64;
 const PALE_GRADIENT_MIX: f32 = 0.65;
 const DISCORD_BLURPLE: pumpkin_util::text::color::RGBColor =
@@ -145,6 +153,205 @@ impl LocalEventBridge {
 pub struct LocalChatBridge {
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+pub struct LocalPlayerSnapshotBridge {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl LocalPlayerSnapshotBridge {
+    pub fn start(directory: &Path, server: Arc<crate::server::Server>) -> io::Result<Self> {
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (listener, entry) = bind_endpoint(directory, uid, PLAYER_SNAPSHOT_SOCKET_NAME)?;
+        info!(
+            "Local player snapshot bridge is listening at {:?}",
+            directory.join(PLAYER_SNAPSHOT_SOCKET_NAME)
+        );
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let task = tokio::spawn(async move {
+            if let Err(err) = serve_snapshot_listener(listener, entry, shutdown, server).await {
+                warn!("Local player snapshot bridge stopped: {err}");
+            }
+        });
+        Ok(Self { stop, task })
+    }
+
+    pub async fn shutdown(mut self) {
+        self.stop.cancel();
+        if let Err(err) = (&mut self.task).await {
+            warn!("Local player snapshot bridge task failed: {err}");
+        }
+    }
+}
+
+impl Drop for LocalPlayerSnapshotBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_snapshot_listener(
+    listener: UnixListener,
+    entry: SocketEntry,
+    stop: CancellationToken,
+    server: Arc<crate::server::Server>,
+) -> io::Result<()> {
+    let uid = entry.uid;
+    let mut peers = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                peers.shutdown().await;
+                return Ok(());
+            }
+            Some(_) = peers.join_next(), if !peers.is_empty() => {}
+            accepted = listener.accept(), if peers.len() < MAX_CONCURRENT_SNAPSHOT_PEERS => {
+                let (stream, _) = accepted?;
+                if peer_matches(&stream, uid) {
+                    let server = server.clone();
+                    peers.spawn(async move { serve_snapshot_peer(stream, server).await; });
+                }
+            }
+        }
+    }
+}
+
+async fn serve_snapshot_peer(mut stream: UnixStream, server: Arc<crate::server::Server>) {
+    let result = timeout(SNAPSHOT_TIMEOUT, async {
+        let request = read_snapshot_frame(&mut stream).await?;
+        if request.as_deref() != Some(br#"{"op":"snapshot"}"#) {
+            return write_snapshot_error(&mut stream, "invalid_request").await;
+        }
+        let players = match snapshot_players(&server) {
+            Ok(players) => players,
+            Err(error) => return write_snapshot_error(&mut stream, error).await,
+        };
+        let response = SnapshotResponse { players };
+        let mut bytes = serde_json::to_vec(&response)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        bytes.push(b'\n');
+        stream.write_all(&bytes).await
+    })
+    .await;
+    if !matches!(result, Ok(Ok(()))) {
+        let _ = stream.shutdown().await;
+    }
+}
+
+fn snapshot_players(server: &crate::server::Server) -> Result<Vec<SnapshotPlayer>, &'static str> {
+    let mut players = Vec::with_capacity(MAX_SNAPSHOT_PLAYERS);
+    let mut seen = HashSet::with_capacity(MAX_SNAPSHOT_PLAYERS);
+    let mut response_bytes = br#"{"players":[]}"#.len() + 1;
+    for world in server.worlds.load().iter() {
+        for player in world.players.load().iter() {
+            if matches!(
+                player.client.as_ref(),
+                crate::net::ClientPlatform::SimulatedPlayer(_)
+            ) {
+                continue;
+            }
+            let name = &player.gameprofile.name;
+            validate_snapshot_name(name)?;
+            if seen.contains(&player.gameprofile.id) {
+                continue;
+            }
+            if players.len() == MAX_SNAPSHOT_PLAYERS {
+                return Err("too_many_players");
+            }
+            response_bytes = add_snapshot_entry_bytes(
+                response_bytes,
+                snapshot_entry_bytes(name),
+                !players.is_empty(),
+            )?;
+            push_snapshot_player(&mut players, &mut seen, name.clone(), player.gameprofile.id)
+                .map_err(|()| "too_many_players")?;
+        }
+    }
+    Ok(players)
+}
+
+fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
+    if name.len() > MAX_SNAPSHOT_NAME_BYTES {
+        Err("player_name_too_long")
+    } else {
+        Ok(())
+    }
+}
+
+fn add_snapshot_entry_bytes(
+    current: usize,
+    entry_bytes: usize,
+    has_previous: bool,
+) -> Result<usize, &'static str> {
+    current
+        .checked_add(entry_bytes)
+        .and_then(|bytes| bytes.checked_add(usize::from(has_previous)))
+        .filter(|bytes| *bytes <= MAX_SNAPSHOT_RESPONSE_BYTES)
+        .ok_or("response_too_large")
+}
+
+fn snapshot_entry_bytes(name: &str) -> usize {
+    let escaped_name_bytes = name
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' => 2,
+            '\u{0008}' | '\u{0009}' | '\u{000a}' | '\u{000c}' | '\u{000d}' => 2,
+            '\u{0000}'..='\u{001f}' => 6,
+            _ => character.len_utf8(),
+        })
+        .sum::<usize>();
+    br#"{"name":"","uuid":""}"#.len() + escaped_name_bytes + Uuid::nil().to_string().len()
+}
+
+fn push_snapshot_player(
+    players: &mut Vec<SnapshotPlayer>,
+    seen: &mut HashSet<Uuid>,
+    name: String,
+    uuid: Uuid,
+) -> Result<(), ()> {
+    if seen.contains(&uuid) {
+        return Ok(());
+    }
+    if players.len() == MAX_SNAPSHOT_PLAYERS {
+        return Err(());
+    }
+    seen.insert(uuid);
+    players.push(SnapshotPlayer { name, uuid });
+    Ok(())
+}
+
+async fn read_snapshot_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::with_capacity(MAX_SNAPSHOT_FRAME_BYTES);
+    loop {
+        let mut byte = [0];
+        match stream.read(&mut byte).await? {
+            0 => return Ok(None),
+            _ if byte[0] == b'\n' => return Ok(Some(frame)),
+            _ if frame.len() == MAX_SNAPSHOT_FRAME_BYTES => return Ok(None),
+            _ => frame.push(byte[0]),
+        }
+    }
+}
+
+async fn write_snapshot_error(stream: &mut UnixStream, error: &str) -> io::Result<()> {
+    stream
+        .write_all(format!("{{\"error\":\"{error}\"}}\n").as_bytes())
+        .await
+}
+
+#[derive(Serialize)]
+struct SnapshotResponse {
+    players: Vec<SnapshotPlayer>,
+}
+
+#[derive(Serialize)]
+struct SnapshotPlayer {
+    name: String,
+    uuid: Uuid,
 }
 
 impl LocalChatBridge {
@@ -733,6 +940,102 @@ mod tests {
         assert!(!socket.exists());
     }
 
+    #[tokio::test]
+    async fn snapshot_socket_guard_lives_until_service_task_exits() {
+        let directory = private_tempdir();
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (_listener, entry) =
+            bind_endpoint(directory.path(), uid, PLAYER_SNAPSHOT_SOCKET_NAME).unwrap();
+        let socket = directory.path().join(PLAYER_SNAPSHOT_SOCKET_NAME);
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _entry = entry;
+            let _ = wait.await;
+        });
+        tokio::task::yield_now().await;
+        assert!(socket.exists());
+        release.send(()).unwrap();
+        task.await.unwrap();
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn snapshot_roster_deduplicates_uuids_and_fails_at_capacity() {
+        let mut players = Vec::with_capacity(MAX_SNAPSHOT_PLAYERS);
+        let mut seen = HashSet::with_capacity(MAX_SNAPSHOT_PLAYERS);
+        let first = Uuid::from_u128(1);
+        push_snapshot_player(&mut players, &mut seen, "First".into(), first).unwrap();
+        push_snapshot_player(&mut players, &mut seen, "Duplicate".into(), first).unwrap();
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "First");
+
+        for id in 2..=MAX_SNAPSHOT_PLAYERS as u128 {
+            push_snapshot_player(
+                &mut players,
+                &mut seen,
+                format!("Player{id}"),
+                Uuid::from_u128(id),
+            )
+            .unwrap();
+        }
+        assert_eq!(players.len(), MAX_SNAPSHOT_PLAYERS);
+        assert!(
+            push_snapshot_player(
+                &mut players,
+                &mut seen,
+                "Overflow".into(),
+                Uuid::from_u128(MAX_SNAPSHOT_PLAYERS as u128 + 1),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn snapshot_name_and_response_budgets_include_json_escaping() {
+        assert_eq!(br#"{"players":[]}"#.len() + 1, 15);
+        assert_eq!(
+            snapshot_entry_bytes("a"),
+            br#"{"name":"","uuid":""}"#.len() + 1 + 36
+        );
+        assert_eq!(
+            snapshot_entry_bytes("\""),
+            br#"{"name":"","uuid":""}"#.len() + 2 + 36
+        );
+        assert_eq!(
+            snapshot_entry_bytes("\u{0001}"),
+            br#"{"name":"","uuid":""}"#.len() + 6 + 36
+        );
+        for name in [
+            "line\nbreak",
+            "tab\t",
+            "quote\"",
+            "slash\\",
+            "\u{0001}",
+            "안녕",
+        ] {
+            let encoded = serde_json::to_vec(&SnapshotPlayer {
+                name: name.to_owned(),
+                uuid: Uuid::nil(),
+            })
+            .unwrap();
+            assert_eq!(snapshot_entry_bytes(name), encoded.len());
+        }
+        assert!(validate_snapshot_name(&"x".repeat(MAX_SNAPSHOT_NAME_BYTES)).is_ok());
+        assert_eq!(
+            validate_snapshot_name(&"x".repeat(MAX_SNAPSHOT_NAME_BYTES + 1)),
+            Err("player_name_too_long")
+        );
+        assert_eq!(
+            add_snapshot_entry_bytes(MAX_SNAPSHOT_RESPONSE_BYTES - 1, 1, false),
+            Ok(MAX_SNAPSHOT_RESPONSE_BYTES)
+        );
+        assert_eq!(
+            add_snapshot_entry_bytes(MAX_SNAPSHOT_RESPONSE_BYTES, 1, false),
+            Err("response_too_large")
+        );
+    }
+
     #[test]
     fn inbound_chat_accepts_only_bounded_literal_chat_fields() {
         use pumpkin_util::text::TextContent;
@@ -854,6 +1157,23 @@ mod tests {
         });
         assert!(read_chat_frame(reader).await.unwrap().is_none());
         write.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_frame_reader_requires_newline_and_enforces_bound() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer.write_all(b"{\"op\":\"snapshot\"}\n").await.unwrap();
+        assert_eq!(
+            read_snapshot_frame(&mut reader).await.unwrap(),
+            Some(br#"{"op":"snapshot"}"#.to_vec())
+        );
+
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer
+            .write_all(&vec![b'x'; MAX_SNAPSHOT_FRAME_BYTES + 1])
+            .await
+            .unwrap();
+        assert!(read_snapshot_frame(&mut reader).await.unwrap().is_none());
     }
 
     #[tokio::test]

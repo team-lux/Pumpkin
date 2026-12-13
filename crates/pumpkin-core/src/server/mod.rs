@@ -10,7 +10,9 @@ use crate::item::potion::{BannedPotionRemoval, PotionContents};
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
 #[cfg(target_os = "linux")]
-use crate::net::management::local_events::{LocalChatBridge, LocalEventBridge};
+use crate::net::management::local_events::{
+    LocalChatBridge, LocalEventBridge, LocalPlayerSnapshotBridge,
+};
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
@@ -191,6 +193,8 @@ pub struct Server {
     local_event_bridge: std::sync::Mutex<Option<LocalEventBridge>>,
     #[cfg(target_os = "linux")]
     local_chat_bridge: std::sync::Mutex<Option<LocalChatBridge>>,
+    #[cfg(target_os = "linux")]
+    local_player_snapshot_bridge: std::sync::Mutex<Option<LocalPlayerSnapshotBridge>>,
 }
 
 fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
@@ -463,6 +467,7 @@ impl Server {
             local_event_bridge: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             local_chat_bridge: std::sync::Mutex::new(None),
+            local_player_snapshot_bridge: std::sync::Mutex::new(None),
         };
         let server = Arc::new(server);
 
@@ -1216,24 +1221,46 @@ impl Server {
             warn!("Local event bridge disabled: only available on Linux");
         }
         if !self.advanced_config.networking.local_chat_enabled {
+            // Keep the independently configured local bridges below reachable.
+        } else if directory.is_empty() {
+            warn!("Local Discord chat bridge disabled: local_event_directory is empty");
+        } else {
+            #[cfg(target_os = "linux")]
+            match LocalChatBridge::start(std::path::Path::new(directory), self.clone()) {
+                Ok(bridge) => {
+                    *self
+                        .local_chat_bridge
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
+                }
+                Err(err) => warn!("Local Discord chat bridge disabled: {err}"),
+            }
+            #[cfg(not(target_os = "linux"))]
+            warn!("Local Discord chat bridge disabled: only available on Linux");
+        }
+        if !self
+            .advanced_config
+            .networking
+            .local_player_snapshot_enabled
+        {
             return;
         }
         if directory.is_empty() {
-            warn!("Local Discord chat bridge disabled: local_event_directory is empty");
+            warn!("Local player snapshot bridge disabled: local_event_directory is empty");
             return;
         }
         #[cfg(target_os = "linux")]
-        match LocalChatBridge::start(std::path::Path::new(directory), self.clone()) {
+        match LocalPlayerSnapshotBridge::start(std::path::Path::new(directory), self.clone()) {
             Ok(bridge) => {
                 *self
-                    .local_chat_bridge
+                    .local_player_snapshot_bridge
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
             }
-            Err(err) => warn!("Local Discord chat bridge disabled: {err}"),
+            Err(err) => warn!("Local player snapshot bridge disabled: {err}"),
         }
         #[cfg(not(target_os = "linux"))]
-        warn!("Local Discord chat bridge disabled: only available on Linux");
+        warn!("Local player snapshot bridge disabled: only available on Linux");
     }
 
     pub async fn shutdown(&self) {
@@ -1248,6 +1275,14 @@ impl Server {
                     .take()
             };
             if let Some(bridge) = local_chat_bridge {
+                bridge.shutdown().await;
+            }
+            let local_player_snapshot_bridge = self
+                .local_player_snapshot_bridge
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(bridge) = local_player_snapshot_bridge {
                 bridge.shutdown().await;
             }
         }

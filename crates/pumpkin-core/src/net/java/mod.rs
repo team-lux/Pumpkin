@@ -41,7 +41,7 @@ use pumpkin_util::text::TextComponent;
 use pumpkin_util::version::JavaMinecraftVersion;
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader, BufWriter},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
 };
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
@@ -119,6 +119,7 @@ pub struct JavaClient {
     rt_handle: tokio::runtime::Handle,
     /// An notifier that is triggered when this client is closed.
     close_token: CancellationToken,
+    chat_queue: std::sync::Mutex<Option<mpsc::Sender<QueuedChatPacket>>>,
     /// Per-connection FIFO of serialized packets (vanilla Netty eventLoop).
     /// Unbounded like vanilla; `MAX_PENDING_BYTES` is the limit.
     outgoing_packet_queue_send: UnboundedSender<OutgoingPacket>,
@@ -166,6 +167,20 @@ pub struct JavaClient {
     suspend_flushing: Arc<AtomicBool>,
 }
 
+enum QueuedChatPacket {
+    Acknowledgement(i32),
+    Command(String),
+    Message {
+        message: String,
+        timestamp: i64,
+        salt: i64,
+        signature: Option<Vec<u8>>,
+        message_count: pumpkin_protocol::codec::var_int::VarInt,
+        acknowledged: Vec<u8>,
+        checksum: u8,
+    },
+}
+
 /// Encodes one chunk for a viewer, obfuscating when anti-xray applies to them.
 fn encode_chunk_payload(
     chunk: &SyncChunk,
@@ -194,7 +209,159 @@ fn encode_chunk_payload(
     Ok(base.payload.clone())
 }
 
+async fn next_chat_packet(
+    receiver: &mut mpsc::Receiver<QueuedChatPacket>,
+    close_token: &CancellationToken,
+) -> Option<QueuedChatPacket> {
+    tokio::select! {
+        biased;
+        () = close_token.cancelled() => None,
+        packet = receiver.recv() => packet,
+    }
+}
+
+#[cfg(test)]
+mod chat_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acknowledgement_and_command_keep_enqueue_order() {
+        let (sender, mut receiver) = mpsc::channel(3);
+        let close_token = CancellationToken::new();
+        assert!(
+            sender
+                .send(QueuedChatPacket::Acknowledgement(1))
+                .await
+                .is_ok()
+        );
+        assert!(
+            sender
+                .send(QueuedChatPacket::Command("nc".to_owned()))
+                .await
+                .is_ok()
+        );
+        assert!(
+            sender
+                .send(QueuedChatPacket::Acknowledgement(2))
+                .await
+                .is_ok()
+        );
+
+        assert!(matches!(
+            next_chat_packet(&mut receiver, &close_token).await,
+            Some(QueuedChatPacket::Acknowledgement(1))
+        ));
+        assert!(matches!(
+            next_chat_packet(&mut receiver, &close_token).await,
+            Some(QueuedChatPacket::Command(command)) if command == "nc"
+        ));
+        assert!(matches!(
+            next_chat_packet(&mut receiver, &close_token).await,
+            Some(QueuedChatPacket::Acknowledgement(2))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_discards_ready_queued_work() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let close_token = CancellationToken::new();
+        assert!(
+            sender
+                .send(QueuedChatPacket::Command("nc".to_owned()))
+                .await
+                .is_ok()
+        );
+        close_token.cancel();
+
+        assert!(
+            next_chat_packet(&mut receiver, &close_token)
+                .await
+                .is_none()
+        );
+    }
+}
+
 impl JavaClient {
+    fn enqueue_chat_packet(
+        &self,
+        client_platform: Arc<ClientPlatform>,
+        player: &Arc<Player>,
+        server: &Arc<Server>,
+        packet: QueuedChatPacket,
+    ) {
+        const CHAT_QUEUE_CAPACITY: usize = 64;
+
+        if self.is_closed() {
+            return;
+        }
+
+        let mut queue = self
+            .chat_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.is_none() {
+            let (sender, mut receiver) = mpsc::channel(CHAT_QUEUE_CAPACITY);
+            let player = player.clone();
+            let server = server.clone();
+            let close_token = self.close_token.clone();
+            let task_server = server.clone();
+            server.spawn_task(async move {
+                // Cancellation prevents starting queued work; an in-flight handler completes.
+                while let Some(queued) = next_chat_packet(&mut receiver, &close_token).await {
+                    let ClientPlatform::Java(client) = client_platform.as_ref() else {
+                        break;
+                    };
+                    match queued {
+                        QueuedChatPacket::Acknowledgement(offset) => {
+                            client.handle_chat_ack(
+                                &player,
+                                &SChatAck {
+                                    offset: pumpkin_protocol::codec::var_int::VarInt(offset),
+                                },
+                            );
+                        }
+                        QueuedChatPacket::Command(command) => {
+                            let packet = SChatCommand { command: &command };
+                            client
+                                .handle_chat_command(&player, &task_server, &packet)
+                                .await;
+                        }
+                        QueuedChatPacket::Message {
+                            message,
+                            timestamp,
+                            salt,
+                            signature,
+                            message_count,
+                            acknowledged,
+                            checksum,
+                        } => {
+                            let packet = SChatMessage {
+                                message: &message,
+                                timestamp,
+                                salt,
+                                signature: signature.as_deref(),
+                                message_count,
+                                acknowledged: &acknowledged,
+                                checksum,
+                            };
+                            client
+                                .handle_chat_message(&task_server, &player, packet)
+                                .await;
+                        }
+                    }
+                }
+            });
+            *queue = Some(sender);
+        }
+
+        let Some(sender) = queue.as_ref() else {
+            return;
+        };
+        if sender.try_send(packet).is_err() {
+            self.close();
+        }
+    }
+
     #[must_use]
     pub fn from_pending(
         pending: PendingConnection,
@@ -211,6 +378,7 @@ impl JavaClient {
             address: pending.address,
             connection_state: pending.connection_state,
             close_token: pending.close_token,
+            chat_queue: std::sync::Mutex::new(None),
             tasks: TaskTracker::new(),
             rt_handle: tokio::runtime::Handle::current(),
             outgoing_packet_queue_send: send,
@@ -944,22 +1112,27 @@ impl JavaClient {
             }
             id if id == SChatAck::to_id(version) => {
                 let packet = SChatAck::read(&mut payload, &version)?;
-                self.handle_chat_ack(player, &packet);
+                let client_platform = player.client.clone();
+                if let ClientPlatform::Java(client) = client_platform.as_ref() {
+                    client.enqueue_chat_packet(
+                        client_platform.clone(),
+                        player,
+                        server,
+                        QueuedChatPacket::Acknowledgement(packet.offset.0),
+                    );
+                }
             }
             id if id == SChatCommand::to_id(version) => {
                 let packet = SChatCommand::read(&mut payload, &version)?;
-                let cmd = packet.command.to_string();
                 let client_platform = player.client.clone();
-                let player_c = player.clone();
-                let server_c = server.clone();
-                server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        let packet = SChatCommand { command: &cmd };
-                        client
-                            .handle_chat_command(&player_c, &server_c, &packet)
-                            .await;
-                    }
-                });
+                if let ClientPlatform::Java(client) = client_platform.as_ref() {
+                    client.enqueue_chat_packet(
+                        client_platform.clone(),
+                        player,
+                        server,
+                        QueuedChatPacket::Command(packet.command.to_string()),
+                    );
+                }
             }
             id if id == SChatCommandSigned::to_id(version) => {
                 let mut signed_payload = payload;
@@ -972,16 +1145,14 @@ impl JavaClient {
                             .to_string()
                     };
                 let client_platform = player.client.clone();
-                let player_c = player.clone();
-                let server_c = server.clone();
-                server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        let packet = SChatCommand { command: &cmd };
-                        client
-                            .handle_chat_command(&player_c, &server_c, &packet)
-                            .await;
-                    }
-                });
+                if let ClientPlatform::Java(client) = client_platform.as_ref() {
+                    client.enqueue_chat_packet(
+                        client_platform.clone(),
+                        player,
+                        server,
+                        QueuedChatPacket::Command(cmd),
+                    );
+                }
             }
             id if id == SChatMessage::to_id(version) => {
                 let packet = SChatMessage::read(&mut payload, &version)?;
@@ -993,24 +1164,22 @@ impl JavaClient {
                 let count = packet.message_count;
                 let checksum = packet.checksum;
                 let client_platform = player.client.clone();
-                let player_c = player.clone();
-                let server_c = server.clone();
-                server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        let packet = SChatMessage {
-                            message: &msg,
+                if let ClientPlatform::Java(client) = client_platform.as_ref() {
+                    client.enqueue_chat_packet(
+                        client_platform.clone(),
+                        player,
+                        server,
+                        QueuedChatPacket::Message {
+                            message: msg,
                             timestamp: ts,
                             salt,
-                            signature: signature.as_deref(),
+                            signature,
                             message_count: count,
-                            acknowledged: &ack,
+                            acknowledged: ack,
                             checksum,
-                        };
-                        client
-                            .handle_chat_message(&server_c, &player_c, packet)
-                            .await;
-                    }
-                });
+                        },
+                    );
+                }
             }
             id if id == SClientInformationPlay::to_id(version) => {
                 self.handle_client_information(

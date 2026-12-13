@@ -19,8 +19,8 @@ use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixSocket, UnixStream},
-    sync::broadcast,
-    task::JoinHandle,
+    sync::{broadcast, mpsc},
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -31,11 +31,21 @@ use super::{dto::PlayerDto, hub::ManagementHub, rpc::JSON_RPC_VERSION};
 use crate::net::java::play::ChatError;
 
 const SOCKET_NAME: &str = "events.sock";
+const CHAT_SOCKET_NAME: &str = "discord-chat.sock";
 const LISTEN_BACKLOG: u32 = 8;
 pub(super) const LOCAL_EVENT_CAPACITY: usize = 64;
 const MAX_PLAYER_NAME_BYTES: usize = 256;
 const MAX_FRAME_BYTES: usize = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_CHAT_FRAME_BYTES: usize = 32 * 1024;
+const MAX_CHAT_NAME_CHARS: usize = 16;
+const MAX_CHAT_ROLE_BYTES: usize = 256;
+const MAX_CHAT_MESSAGE_CHARS: usize = 2000;
+const MAX_CONCURRENT_CHAT_PEERS: usize = 8;
+const INBOUND_CHAT_QUEUE_CAPACITY: usize = 64;
+const PALE_GRADIENT_MIX: f32 = 0.65;
+const DISCORD_BLURPLE: pumpkin_util::text::color::RGBColor =
+    pumpkin_util::text::color::RGBColor::new(88, 101, 242);
 
 #[derive(Clone)]
 pub(super) enum LocalEvent {
@@ -99,7 +109,7 @@ impl LocalEvent {
     }
 }
 
-pub(crate) struct LocalEventBridge {
+pub struct LocalEventBridge {
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -108,7 +118,7 @@ impl LocalEventBridge {
     pub(crate) fn start(directory: &Path, hub: Arc<ManagementHub>) -> io::Result<Self> {
         // SAFETY: geteuid takes no arguments and reads the caller's credentials.
         let uid = unsafe { libc::geteuid() };
-        let endpoint = Endpoint::bind(directory, uid)?;
+        let endpoint = Endpoint::bind(directory, uid, SOCKET_NAME)?;
         info!(
             "Local event bridge is listening at {:?}",
             directory.join(SOCKET_NAME)
@@ -132,6 +142,239 @@ impl LocalEventBridge {
     }
 }
 
+pub struct LocalChatBridge {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl LocalChatBridge {
+    pub fn start(directory: &Path, server: Arc<crate::server::Server>) -> io::Result<Self> {
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (listener, entry) = bind_endpoint(directory, uid, CHAT_SOCKET_NAME)?;
+        info!(
+            "Local Discord chat bridge is listening at {:?}",
+            directory.join(CHAT_SOCKET_NAME)
+        );
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let task = tokio::spawn(async move {
+            let deliver = move |chat| deliver_chat(&server, &chat);
+            if let Err(err) = serve_chat_listener(listener, entry.uid, shutdown, deliver).await {
+                warn!("Local Discord chat bridge stopped: {err}");
+            }
+        });
+        Ok(Self { stop, task })
+    }
+
+    pub async fn shutdown(mut self) {
+        self.stop.cancel();
+        if let Err(err) = (&mut self.task).await {
+            warn!("Local Discord chat bridge task failed: {err}");
+        }
+    }
+}
+
+impl Drop for LocalChatBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_chat_listener<D>(
+    listener: UnixListener,
+    uid: u32,
+    stop: CancellationToken,
+    deliver: D,
+) -> io::Result<()>
+where
+    D: Fn(InboundChat) + Send + Sync + 'static,
+{
+    let (sender, mut receiver) = mpsc::channel(INBOUND_CHAT_QUEUE_CAPACITY);
+    let mut peers = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                peers.shutdown().await;
+                return Ok(());
+            }
+            Some(_) = peers.join_next(), if !peers.is_empty() => {}
+            accepted = listener.accept(), if peers.len() < MAX_CONCURRENT_CHAT_PEERS => {
+                let (stream, _) = accepted?;
+                if peer_matches(&stream, uid) {
+                    peers.spawn(serve_chat_peer(stream, sender.clone()));
+                }
+            }
+            Some(chat) = receiver.recv() => {
+                deliver(chat);
+            }
+        }
+    }
+}
+
+async fn serve_chat_peer(stream: UnixStream, sender: mpsc::Sender<InboundChat>) {
+    if let Ok(Ok(Some(frame))) = timeout(Duration::from_secs(2), read_chat_frame(stream)).await
+        && let Ok(chat) = serde_json::from_slice::<InboundChat>(&frame)
+        && chat.is_valid()
+    {
+        // The bounded queue's successful enqueue order is the serialized delivery order.
+        let _ = sender.send(chat.normalize_newlines()).await;
+    }
+}
+
+fn deliver_chat(server: &crate::server::Server, chat: &InboundChat) {
+    for world in server.worlds.load().iter() {
+        for player in world.players.load().iter() {
+            let config = player.config.load();
+            let locale = config.locale.as_str();
+            if let Some(component) = chat.to_component(discord_prefix(locale)) {
+                player.send_system_message(&component);
+            }
+        }
+    }
+}
+
+const fn discord_prefix(locale: &str) -> &'static str {
+    if locale.eq_ignore_ascii_case("ko_kr") {
+        "디스코드"
+    } else {
+        "Discord"
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboundChat {
+    display_name: String,
+    role_name: String,
+    role_color: String,
+    message: String,
+}
+
+impl InboundChat {
+    fn is_valid(&self) -> bool {
+        !self.display_name.is_empty()
+            && self.display_name.chars().count() <= MAX_CHAT_NAME_CHARS
+            && !self
+                .display_name
+                .chars()
+                .any(|c| (c.is_control() && c != '\r' && c != '\n') || c == '§')
+            && !self.role_name.is_empty()
+            && self.role_name.len() <= MAX_CHAT_ROLE_BYTES
+            && !self
+                .role_name
+                .chars()
+                .any(|c| (c.is_control() && c != '\r' && c != '\n') || c == '§')
+            && self.message.chars().count() <= MAX_CHAT_MESSAGE_CHARS
+            && !self
+                .message
+                .chars()
+                .any(|c| (c.is_control() && c != '\r' && c != '\n') || c == '§')
+            && parse_role_color(&self.role_color).is_some()
+    }
+
+    fn normalize_newlines(mut self) -> Self {
+        for field in [
+            &mut self.display_name,
+            &mut self.role_name,
+            &mut self.message,
+        ] {
+            if field.contains(['\r', '\n']) {
+                *field = field
+                    .chars()
+                    .map(|character| {
+                        if matches!(character, '\r' | '\n') {
+                            ' '
+                        } else {
+                            character
+                        }
+                    })
+                    .collect();
+            }
+        }
+        self
+    }
+
+    fn to_component(&self, prefix: &'static str) -> Option<pumpkin_util::text::TextComponent> {
+        use pumpkin_util::text::TextComponent;
+
+        let role_rgb = parse_role_color(&self.role_color)?;
+        let pale_role_rgb = pale_endpoint(role_rgb);
+        let role_and_brackets = format!("[{}]", self.role_name);
+        let prefix = TextComponent::text(prefix)
+            .color_rgb(DISCORD_BLURPLE)
+            .bold();
+        Some(
+            TextComponent::empty()
+                .add_child(prefix)
+                .add_child(TextComponent::text(" "))
+                .add_child(
+                    TextComponent::text(role_and_brackets).gradient(&[role_rgb, pale_role_rgb]),
+                )
+                .add_child(TextComponent::text(" "))
+                .add_child(TextComponent::text(self.display_name.clone()))
+                .add_child(TextComponent::text(": "))
+                .add_child(TextComponent::text(self.message.clone())),
+        )
+    }
+}
+
+fn pale_endpoint(
+    color: pumpkin_util::text::color::RGBColor,
+) -> pumpkin_util::text::color::RGBColor {
+    use pumpkin_util::text::color::RGBColor;
+
+    let pale =
+        |channel: u8| (f32::from(channel) + (255.0 - f32::from(channel)) * PALE_GRADIENT_MIX) as u8;
+    RGBColor::new(pale(color.red), pale(color.green), pale(color.blue))
+}
+
+fn parse_role_color(value: &str) -> Option<pumpkin_util::text::color::RGBColor> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    Some(pumpkin_util::text::color::RGBColor::new(
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ))
+}
+
+async fn read_chat_frame(mut stream: UnixStream) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::with_capacity(MAX_CHAT_FRAME_BYTES);
+    loop {
+        let mut byte = [0];
+        match stream.read(&mut byte).await? {
+            0 => return Ok(None),
+            _ if byte[0] == b'\n' => return Ok(Some(frame)),
+            _ if frame.len() == MAX_CHAT_FRAME_BYTES => return Ok(None),
+            _ => frame.push(byte[0]),
+        }
+    }
+}
+
+fn bind_endpoint(
+    directory: &Path,
+    uid: u32,
+    socket_name: &str,
+) -> io::Result<(UnixListener, SocketEntry)> {
+    SocketAddr::from_pathname(directory.join(socket_name))?;
+    let directory = private_directory(directory, uid)?;
+    let (socket, staged) = bind_staged(&directory, socket_name)?;
+    let mut entry = SocketEntry::capture(directory, staged, uid).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("unverified staging socket left untouched: {err}"),
+        )
+    })?;
+    fs::set_permissions(fd_path(&entry.inode), fs::Permissions::from_mode(0o600))?;
+    let listener = socket.listen(LISTEN_BACKLOG)?;
+    entry.publish(socket_name)?;
+    Ok((listener, entry))
+}
+
 impl Drop for LocalEventBridge {
     fn drop(&mut self) {
         self.task.abort();
@@ -144,19 +387,8 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn bind(directory: &Path, uid: u32) -> io::Result<Self> {
-        SocketAddr::from_pathname(directory.join(SOCKET_NAME))?;
-        let directory = private_directory(directory, uid)?;
-        let (socket, staged) = bind_staged(&directory)?;
-        let mut entry = SocketEntry::capture(directory, staged, uid).map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("unverified staging socket left untouched: {err}"),
-            )
-        })?;
-        fs::set_permissions(fd_path(&entry.inode), fs::Permissions::from_mode(0o600))?;
-        let listener = socket.listen(LISTEN_BACKLOG)?;
-        entry.publish()?;
+    fn bind(directory: &Path, uid: u32, socket_name: &str) -> io::Result<Self> {
+        let (listener, entry) = bind_endpoint(directory, uid, socket_name)?;
         Ok(Self { listener, entry })
     }
 
@@ -245,9 +477,12 @@ fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-fn bind_staged(directory: &File) -> io::Result<(UnixSocket, PathBuf)> {
+fn bind_staged(directory: &File, socket_name: &str) -> io::Result<(UnixSocket, PathBuf)> {
     // Do not occupy the client pathname until the socket can be safely cleaned up.
-    let path = fd_path(directory).join(format!(".events-{:016x}.sock", rand::random::<u64>()));
+    let path = fd_path(directory).join(format!(
+        ".{socket_name}-{:016x}.sock",
+        rand::random::<u64>()
+    ));
     let socket = UnixSocket::new_stream()?;
     socket.bind(&path)?;
     Ok((socket, path))
@@ -322,10 +557,10 @@ impl SocketEntry {
         })
     }
 
-    fn publish(&mut self) -> io::Result<()> {
-        let published = fd_path(&self.directory).join(SOCKET_NAME);
+    fn publish(&mut self, socket_name: &str) -> io::Result<()> {
+        let published = fd_path(&self.directory).join(socket_name);
         let source = CString::new(fd_path(&self.inode).as_os_str().as_bytes())?;
-        let destination = CString::new(SOCKET_NAME)?;
+        let destination = CString::new(socket_name)?;
         // SAFETY: The C strings and the pinned socket and directory fds live through the call.
         // Following the procfs link publishes the captured inode, not a new lookup of its name.
         let result = unsafe {
@@ -430,7 +665,7 @@ mod tests {
         let directory = private_tempdir();
         let uid = fs::metadata(directory.path()).unwrap().uid();
         let pinned = private_directory(directory.path(), uid).unwrap();
-        let (socket, staged) = bind_staged(&pinned).unwrap();
+        let (socket, staged) = bind_staged(&pinned, SOCKET_NAME).unwrap();
         drop(socket);
 
         let published = directory.path().join(SOCKET_NAME);
@@ -480,6 +715,203 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         assert!(peer_matches(&stream, uid));
         assert!(!peer_matches(&stream, uid ^ 1));
+    }
+
+    #[tokio::test]
+    async fn inbound_chat_endpoint_is_distinct_private_and_removes_its_socket() {
+        let directory = private_tempdir();
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (listener, entry) = bind_endpoint(directory.path(), uid, CHAT_SOCKET_NAME).unwrap();
+        let socket = directory.path().join(CHAT_SOCKET_NAME);
+        assert!(!directory.path().join(SOCKET_NAME).exists());
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o777, 0o600);
+        let client = UnixStream::connect(&socket).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        assert!(peer_matches(&server, uid));
+        drop((client, server, listener, entry));
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn inbound_chat_accepts_only_bounded_literal_chat_fields() {
+        use pumpkin_util::text::TextContent;
+
+        let input = r##"{"display_name":"A<&","role_name":"Mod","role_color":"#12abEF","message":"@everyone <literal>"}"##;
+        let chat: InboundChat = serde_json::from_str(input).unwrap();
+        let component = chat.to_component(discord_prefix("en_us")).unwrap();
+        assert!(matches!(*component.0.content, TextContent::Text { .. }));
+        let prefix = &component.0.extra[0];
+        assert_eq!(prefix.style.bold, Some(true));
+        assert!(matches!(*prefix.content, TextContent::Text { ref text } if text == "Discord"));
+        assert_eq!(discord_prefix("ko_kr"), "디스코드");
+        let role = &component.0.extra[2];
+        assert!(matches!(*role.content, TextContent::Text { ref text } if text == ""));
+        assert!(matches!(*role.extra[0].content, TextContent::Text { ref text } if text == "["));
+        assert!(matches!(*role.extra[1].content, TextContent::Text { ref text } if text == "M"));
+        assert_eq!(
+            role.extra[0].style.color,
+            Some(pumpkin_util::text::color::Color::Rgb(
+                pumpkin_util::text::color::RGBColor::new(0x12, 0xab, 0xef)
+            ))
+        );
+        assert_eq!(
+            role.extra[4].style.color,
+            Some(pumpkin_util::text::color::Color::Rgb(pale_endpoint(
+                pumpkin_util::text::color::RGBColor::new(0x12, 0xab, 0xef)
+            )))
+        );
+        assert!(
+            matches!(*component.0.extra[4].content, TextContent::Text { ref text } if text == "A<&")
+        );
+        assert!(
+            matches!(*component.0.extra[6].content, TextContent::Text { ref text } if text == "@everyone <literal>")
+        );
+
+        let oversized_name = serde_json::json!({
+            "display_name": "12345678901234567",
+            "role_name": "Mod",
+            "role_color": "#12abEF",
+            "message": "hello"
+        });
+        assert!(
+            !serde_json::from_value::<InboundChat>(oversized_name)
+                .unwrap()
+                .is_valid()
+        );
+        let command_field = serde_json::json!({
+            "display_name": "Alex",
+            "role_name": "Mod",
+            "role_color": "#12abEF",
+            "message": "hello",
+            "command": "op Alex"
+        });
+        assert!(serde_json::from_value::<InboundChat>(command_field).is_err());
+        assert!(parse_role_color("#12abEZ").is_none());
+        let section_sign = serde_json::from_value::<InboundChat>(serde_json::json!({
+            "display_name": "Alex",
+            "role_name": "§cAdmin",
+            "role_color": "#12abEF",
+            "message": "hello"
+        }))
+        .unwrap();
+        assert!(!section_sign.is_valid());
+        let section_sign_in_name = serde_json::from_value::<InboundChat>(serde_json::json!({
+            "display_name": "A§c",
+            "role_name": "Mod",
+            "role_color": "#12abEF",
+            "message": "hello"
+        }))
+        .unwrap();
+        assert!(!section_sign_in_name.is_valid());
+        let section_sign_in_message = serde_json::from_value::<InboundChat>(serde_json::json!({
+            "display_name": "Alex",
+            "role_name": "Mod",
+            "role_color": "#12abEF",
+            "message": "§cnot formatting"
+        }))
+        .unwrap();
+        assert!(!section_sign_in_message.is_valid());
+        let at_limit_json = serde_json::json!({
+            "display_name": "Alex",
+            "role_name": "Mod",
+            "role_color": "#12abEF",
+            "message": "\"".repeat(MAX_CHAT_MESSAGE_CHARS)
+        });
+        assert!(serde_json::to_vec(&at_limit_json).unwrap().len() <= MAX_CHAT_FRAME_BYTES);
+        let at_limit = serde_json::from_value::<InboundChat>(at_limit_json).unwrap();
+        assert!(at_limit.is_valid());
+        let over_limit = serde_json::from_value::<InboundChat>(serde_json::json!({
+            "display_name": "Alex",
+            "role_name": "Mod",
+            "role_color": "#12abEF",
+            "message": "x".repeat(MAX_CHAT_MESSAGE_CHARS + 1)
+        }))
+        .unwrap();
+        assert!(!over_limit.is_valid());
+
+        let escaped_unicode = format!(
+            r##"{{"display_name":"Alex","role_name":"Mod","role_color":"#12abEF","message":"{}"}}"##,
+            r"\uD83D\uDE00".repeat(MAX_CHAT_MESSAGE_CHARS)
+        );
+        assert!(escaped_unicode.len() <= MAX_CHAT_FRAME_BYTES);
+        let escaped_unicode: InboundChat = serde_json::from_str(&escaped_unicode).unwrap();
+        assert_eq!(
+            escaped_unicode.message.chars().count(),
+            MAX_CHAT_MESSAGE_CHARS
+        );
+        assert!(escaped_unicode.is_valid());
+    }
+
+    #[tokio::test]
+    async fn inbound_frame_reader_rejects_oversized_frames() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let write = tokio::spawn(async move {
+            writer
+                .write_all(&vec![b'x'; MAX_CHAT_FRAME_BYTES + 1])
+                .await
+                .unwrap();
+        });
+        assert!(read_chat_frame(reader).await.unwrap().is_none());
+        write.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_inbound_peer_does_not_block_other_clients() {
+        let directory = private_tempdir();
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (listener, _entry) = bind_endpoint(directory.path(), uid, CHAT_SOCKET_NAME).unwrap();
+        let socket = directory.path().join(CHAT_SOCKET_NAME);
+        let stop = CancellationToken::new();
+        let (sent, mut received) = tokio::sync::mpsc::channel(32);
+        let service = tokio::spawn(serve_chat_listener(
+            listener,
+            uid,
+            stop.clone(),
+            move |chat: InboundChat| {
+                let _ = sent.try_send(chat.message);
+            },
+        ));
+
+        let mut slow_peer = UnixStream::connect(&socket).await.unwrap();
+        for index in 0..24 {
+            let mut fast_peer = UnixStream::connect(&socket).await.unwrap();
+            let message = format!("fast-{index}");
+            let frame = serde_json::to_vec(&serde_json::json!({
+                "display_name": "Fast",
+                "role_name": "Mod",
+                "role_color": "#12abEF",
+                "message": message
+            }))
+            .unwrap();
+            fast_peer.write_all(&frame).await.unwrap();
+            fast_peer.write_all(b"\n").await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(1), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                message
+            );
+        }
+        slow_peer
+            .write_all(
+                br##"{"display_name":"Slow","role_name":"Mod","role_color":"#12abEF","message":"first\r\nsecond"}"##,
+            )
+            .await
+            .unwrap();
+        slow_peer.write_all(b"\n").await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "first  second"
+        );
+
+        stop.cancel();
+        service.await.unwrap().unwrap();
     }
 
     async fn connect_only_peer(socket: &Path) -> BufReader<UnixStream> {

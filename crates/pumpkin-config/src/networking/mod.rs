@@ -61,4 +61,7 @@ pub struct NetworkingConfig {
     /// Absolute path to a private directory for the Linux read-only event socket; empty disables it.
     #[toml(default = Self::default().local_event_directory)]
     pub local_event_directory: String,
+    /// Enables the Linux local Discord chat socket.
+    #[toml(default = false)]
+    pub local_chat_enabled: bool,
 }

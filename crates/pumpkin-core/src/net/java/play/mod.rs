@@ -135,6 +135,18 @@ pub enum ChatError {
     InvalidPublicKey,
 }
 
+impl ChatError {
+    pub(in crate::net) fn validate_plain_text(message: &str) -> Result<(), Self> {
+        if message.encode_utf16().nth(256).is_some() {
+            return Err(Self::OversizedMessage);
+        }
+        if message.chars().any(|c| c == '§' || c < ' ' || c == '\x7F') {
+            return Err(Self::IllegalCharacters);
+        }
+        Ok(())
+    }
+}
+
 impl PumpkinError for ChatError {
     fn is_kick(&self) -> bool {
         true

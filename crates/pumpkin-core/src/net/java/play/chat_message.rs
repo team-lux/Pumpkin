@@ -103,6 +103,15 @@ impl JavaClient {
                         &TextComponent::empty(),
                         None,
                     );
+                    // Plugins may specify an audience even though this broadcaster ignores it.
+                    #[cfg(target_os = "linux")]
+                    if event.recipients.is_empty() && Arc::ptr_eq(player, &event.player) {
+                        server.management_hub.publish_local_global_chat(
+                            gameprofile.id,
+                            &gameprofile.name,
+                            outgoing.signed_content(),
+                        );
+                    }
                 }
             }
         }}
@@ -115,19 +124,7 @@ impl JavaClient {
         player: &Arc<Player>,
         chat_message: &SChatMessage<'_>,
     ) -> Result<(), ChatError> {
-        // Check for oversized messages
-        // If we're able to find the 257th UTF-16 character, the message is too big.
-        if chat_message.message.encode_utf16().nth(256).is_some() {
-            return Err(ChatError::OversizedMessage);
-        }
-        // Check for illegal characters
-        if chat_message
-            .message
-            .chars()
-            .any(|c| c == '§' || c < ' ' || c == '\x7F')
-        {
-            return Err(ChatError::IllegalCharacters);
-        }
+        ChatError::validate_plain_text(chat_message.message)?;
         // These checks are only run in secure chat mode
         if server.basic_config.allow_chat_reports {
             // Check for unsigned chat

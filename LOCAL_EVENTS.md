@@ -44,7 +44,7 @@ including LF. No request, authentication message, or subscription message
 should be sent. Sending any bytes or closing the write half disconnects the
 client. Additional connections are closed without receiving notifications.
 
-The bridge sends only these existing management notifications:
+The bridge sends these existing management notifications:
 
 - `minecraft:notification/players/joined` and `minecraft:notification/players/left`
   with `params: [{"id":"<uuid>","name":"<player name>"}]`. The fields are omitted
@@ -53,6 +53,28 @@ The bridge sends only these existing management notifications:
 - `minecraft:notification/server/started`, `minecraft:notification/server/stopping`,
   `minecraft:notification/server/saving`, and `minecraft:notification/server/saved`
   with no `params`.
+
+It also sends a local-only `pumpkin:notification/chat/global` notification
+with `params: [{"id":"<uuid>","name":"<player name>","message":"<message>"}]`.
+All three fields are required. `message` is the plain body from the ordinary
+Java public chat path, after plugin edits and seasonal changes, before chat
+formatting. This observes a broadcast, not delivery to any particular player
+or across worlds. Treat the player name and message as untrusted literal text.
+Commands, routed nation chat (even when routing fails), Bedrock chat,
+cancelled or rate-limited chat, and events with a plugin-specified audience or
+changed sender are not published. The bridge follows the route Pumpkin chose;
+wait for the `/nc` toggle confirmation before sending private text. Chat is
+not exported when `allow_chat_reports` is enabled: Pumpkin's secure chat
+path does not verify individual message signatures. This notification is not
+sent over the management WebSocket.
+
+The chat name must be nonempty, at most 256 UTF-8 bytes, and contain no
+control characters. The body must pass the Java packet's plain-text checks:
+at most 256 UTF-16 code units, with no `§`, ASCII control characters or
+DEL. If a public chat event cannot meet these bounds or fit the frame limit,
+the bridge closes the connection without truncating it or affecting gameplay.
+Clients that do not recognize the chat notification need an update before
+connecting to a chat-capable server.
 
 This is a live, best-effort stream. The client sees only events published after
 it has been accepted and authenticated; in particular, a client can miss

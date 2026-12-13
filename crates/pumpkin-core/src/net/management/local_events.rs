@@ -25,8 +25,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use super::{dto::PlayerDto, hub::ManagementHub, rpc::JSON_RPC_VERSION};
+use crate::net::java::play::ChatError;
 
 const SOCKET_NAME: &str = "events.sock";
 const LISTEN_BACKLOG: u32 = 8;
@@ -46,7 +48,18 @@ pub(super) struct Notification {
     jsonrpc: &'static str,
     method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    params: Option<[PlayerDto; 1]>,
+    params: Option<[EventParams; 1]>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum EventParams {
+    Player(PlayerDto),
+    GlobalChat {
+        id: Uuid,
+        name: String,
+        message: String,
+    },
 }
 
 impl LocalEvent {
@@ -61,7 +74,27 @@ impl LocalEvent {
         Self::Notification(Notification {
             jsonrpc: JSON_RPC_VERSION,
             method,
-            params: player.cloned().map(|player| [player]),
+            params: player.cloned().map(|player| [EventParams::Player(player)]),
+        })
+    }
+
+    pub(super) fn global_chat(id: Uuid, name: &str, message: &str) -> Self {
+        if name.is_empty()
+            || name.len() > MAX_PLAYER_NAME_BYTES
+            || name.chars().any(char::is_control)
+            || ChatError::validate_plain_text(message).is_err()
+        {
+            return Self::Gap;
+        }
+
+        Self::Notification(Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/chat/global",
+            params: Some([EventParams::GlobalChat {
+                id,
+                name: name.to_owned(),
+                message: message.to_owned(),
+            }]),
         })
     }
 }
@@ -454,6 +487,50 @@ mod tests {
         let mut excess = UnixStream::connect(socket).await.unwrap();
         assert_eq!(excess.read(&mut [0]).await.unwrap(), 0);
         BufReader::new(peer)
+    }
+
+    #[tokio::test]
+    async fn global_chat_is_local_only_and_rejects_invalid_bodies_without_truncation() {
+        timeout(Duration::from_secs(5), async {
+            let directory = private_tempdir();
+            let socket = directory.path().join(SOCKET_NAME);
+            let hub = hub();
+            let mut management = hub.subscribe();
+            let bridge = LocalEventBridge::start(directory.path(), hub.clone()).unwrap();
+            let mut peer = connect_only_peer(&socket).await;
+            let id = Uuid::from_u128(1);
+            hub.publish_local_global_chat(id, "Alex", r#"안녕 "@everyone" \ world"#);
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"pumpkin:notification/chat/global","params":[{"id":"00000000-0000-0000-0000-000000000001","name":"Alex","message":"안녕 \"@everyone\" \\ world"}]}"#,
+                    "\n"
+                )
+            );
+            assert!(matches!(
+                management.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+
+            let at_limit = "😀".repeat(128);
+            hub.publish_local_global_chat(id, "Alex", &at_limit);
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["params"][0]["message"], at_limit);
+
+            for invalid in [format!("{at_limit}x").as_str(), "first\nsecond"] {
+                hub.publish_local_global_chat(id, "Alex", invalid);
+                hub.broadcast_server_saved();
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                peer = connect_only_peer(&socket).await;
+            }
+            bridge.shutdown().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

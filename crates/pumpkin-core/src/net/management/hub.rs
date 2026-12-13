@@ -110,6 +110,20 @@ impl ManagementHub {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::net) fn publish_local_global_chat(
+        &self,
+        id: uuid::Uuid,
+        name: &str,
+        message: &str,
+    ) {
+        if self.local_sender.receiver_count() != 0 {
+            let _ = self
+                .local_sender
+                .send(LocalEvent::global_chat(id, name, message));
+        }
+    }
+
     fn broadcast(&self, notification: &RpcNotification) {
         if self.sender.receiver_count() == 0 {
             return;

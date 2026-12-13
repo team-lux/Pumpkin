@@ -58,4 +58,7 @@ pub struct NetworkingConfig {
     /// Bedrock Edition configuration settings.
     #[toml(default = Self::default().bedrock)]
     pub bedrock: BedrockConfig,
+    /// Absolute path to a private directory for the Linux read-only event socket; empty disables it.
+    #[toml(default = Self::default().local_event_directory)]
+    pub local_event_directory: String,
 }

@@ -1,0 +1,65 @@
+# Local event socket
+
+Pumpkin can publish a read-only stream of player and server notifications to
+one local client on Linux. This is independent of the WebSocket management
+server. No socket is opened by default.
+
+Create a private directory owned by the account running Pumpkin, for example
+`mkdir -m 700 "$XDG_RUNTIME_DIR/pumpkin-events"` if that runtime directory is
+available to the service. Set the absolute path under `[networking]` in
+`pumpkin.toml`:
+
+```toml
+[networking]
+local_event_directory = "/run/user/1000/pumpkin-events"
+```
+
+The directory must already exist on a trusted local filesystem with mode
+`0700`. Path components cannot be symlinks or include `..`; ancestors must be
+owned by root or Pumpkin's effective UID and must not be group- or
+world-writable unless they have the sticky bit. The endpoint uses Linux procfs,
+and the full path to `events.sock` must fit in a Unix socket address (107
+bytes on Linux). Keep the directory private and do not move or replace it
+while the server is starting or running. Use a dedicated service account;
+processes with the same effective UID are trusted.
+The socket has mode `0600`, and the server checks Linux peer credentials before
+subscribing the client. A client should also verify the server's effective UID
+with `SO_PEERCRED`.
+
+If setup fails, Pumpkin logs a warning and continues without the bridge.
+Pumpkin binds under a temporary name in the private directory, then publishes
+the verified socket at `events.sock` using a hard link. The filesystem must
+support hard links to sockets. Pumpkin never replaces an existing entry at
+`events.sock`. If it cannot verify the new socket's identity, it leaves the
+temporary entry untouched and does not publish it. A leftover temporary entry
+does not block the next start. A forced exit or failed cleanup after
+publication can leave a stale `events.sock`. With the server stopped and no
+bridge listening, verify any leftover entries are stale sockets before
+removing them. Set the path to `""` to disable the bridge.
+
+## Wire format and delivery
+
+Each frame is a UTF-8 JSON-RPC notification followed by LF, at most 2,048 bytes
+including LF. No request, authentication message, or subscription message
+should be sent. Sending any bytes or closing the write half disconnects the
+client. Additional connections are closed without receiving notifications.
+
+The bridge sends only these existing management notifications:
+
+- `minecraft:notification/players/joined` and `minecraft:notification/players/left`
+  with `params: [{"id":"<uuid>","name":"<player name>"}]`. The fields are omitted
+  if absent. A name over 256 UTF-8 bytes closes the connection rather than
+  silently dropping a roster event.
+- `minecraft:notification/server/started`, `minecraft:notification/server/stopping`,
+  `minecraft:notification/server/saving`, and `minecraft:notification/server/saved`
+  with no `params`.
+
+This is a live, best-effort stream. The client sees only events published after
+it has been accepted and authenticated; in particular, a client can miss
+`server/started`. There is no player snapshot, replay, or guarantee that
+`server/stopping` arrives. The queue holds 64 events. A lagging client or a
+write that takes more than one second closes the connection rather than
+continuing an incomplete stream. On graceful shutdown, Pumpkin makes a bounded
+attempt to send queued frames before closing the socket. After an EOF, error,
+or partial frame, reconnect with backoff and treat the missing interval and
+the current player roster as unknown.

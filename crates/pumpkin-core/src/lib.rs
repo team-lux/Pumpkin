@@ -522,6 +522,8 @@ impl PumpkinServer {
     }
 
     pub async fn start(&self) {
+        self.server.start_local_event_bridge();
+
         // Console input belongs to the process, so an embedded server leaves it to the host
         if self.standalone
             && self.server.advanced_config.commands.use_console

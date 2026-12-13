@@ -14,6 +14,9 @@ use pumpkin_config::{
     AdvancedConfiguration, BasicConfiguration, networking::management::ManagementServerConfig,
 };
 
+#[cfg(target_os = "linux")]
+use super::local_events::{LOCAL_EVENT_CAPACITY, LocalEvent};
+
 pub struct ManagementSettings {
     pub autosave: AtomicBool,
     pub difficulty: ArcSwap<String>,
@@ -73,6 +76,8 @@ impl ManagementSettings {
 
 pub struct ManagementHub {
     sender: broadcast::Sender<String>,
+    #[cfg(target_os = "linux")]
+    local_sender: broadcast::Sender<LocalEvent>,
     pub settings: Arc<ManagementSettings>,
 }
 
@@ -80,12 +85,29 @@ impl ManagementHub {
     #[must_use]
     pub fn new(settings: Arc<ManagementSettings>) -> Self {
         let (sender, _) = broadcast::channel(1024);
-        Self { sender, settings }
+        Self {
+            sender,
+            #[cfg(target_os = "linux")]
+            local_sender: broadcast::channel(LOCAL_EVENT_CAPACITY).0,
+            settings,
+        }
     }
 
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.sender.subscribe()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn subscribe_local(&self) -> broadcast::Receiver<LocalEvent> {
+        self.local_sender.subscribe()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn broadcast_local(&self, method: &'static str, player: Option<&PlayerDto>) {
+        if self.local_sender.receiver_count() != 0 {
+            let _ = self.local_sender.send(LocalEvent::new(method, player));
+        }
     }
 
     fn broadcast(&self, notification: &RpcNotification) {
@@ -103,31 +125,25 @@ impl ManagementHub {
     }
 
     pub fn broadcast_server_started(&self) {
-        self.broadcast(&RpcNotification::new(
-            "minecraft:notification/server/started",
-            None,
-        ));
+        self.broadcast_lifecycle("minecraft:notification/server/started");
     }
 
     pub fn broadcast_server_stopping(&self) {
-        self.broadcast(&RpcNotification::new(
-            "minecraft:notification/server/stopping",
-            None,
-        ));
+        self.broadcast_lifecycle("minecraft:notification/server/stopping");
     }
 
     pub fn broadcast_server_saving(&self) {
-        self.broadcast(&RpcNotification::new(
-            "minecraft:notification/server/saving",
-            None,
-        ));
+        self.broadcast_lifecycle("minecraft:notification/server/saving");
     }
 
     pub fn broadcast_server_saved(&self) {
-        self.broadcast(&RpcNotification::new(
-            "minecraft:notification/server/saved",
-            None,
-        ));
+        self.broadcast_lifecycle("minecraft:notification/server/saved");
+    }
+
+    fn broadcast_lifecycle(&self, method: &'static str) {
+        #[cfg(target_os = "linux")]
+        self.broadcast_local(method, None);
+        self.broadcast(&RpcNotification::new(method, None));
     }
 
     pub fn broadcast_server_activity(&self) {
@@ -166,20 +182,20 @@ impl ManagementHub {
     }
 
     pub fn broadcast_player_joined(&self, player: &PlayerDto) {
-        if let Ok(val) = serde_json::to_value(player) {
-            self.broadcast(&RpcNotification::new(
-                "minecraft:notification/players/joined",
-                Some(val),
-            ));
-        }
+        self.broadcast_presence("minecraft:notification/players/joined", player);
     }
 
     pub fn broadcast_player_left(&self, player: &PlayerDto) {
-        if let Ok(val) = serde_json::to_value(player) {
-            self.broadcast(&RpcNotification::new(
-                "minecraft:notification/players/left",
-                Some(val),
-            ));
+        self.broadcast_presence("minecraft:notification/players/left", player);
+    }
+
+    fn broadcast_presence(&self, method: &'static str, player: &PlayerDto) {
+        #[cfg(target_os = "linux")]
+        self.broadcast_local(method, Some(player));
+        if self.sender.receiver_count() != 0
+            && let Ok(val) = serde_json::to_value(player)
+        {
+            self.broadcast(&RpcNotification::new(method, Some(val)));
         }
     }
 

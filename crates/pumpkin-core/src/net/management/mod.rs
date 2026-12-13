@@ -2,6 +2,8 @@ pub mod auth;
 pub mod dto;
 pub mod handlers;
 pub mod hub;
+#[cfg(target_os = "linux")]
+pub(crate) mod local_events;
 pub mod rpc;
 
 use std::{

@@ -9,6 +9,8 @@ use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::potion::{BannedPotionRemoval, PotionContents};
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
+#[cfg(target_os = "linux")]
+use crate::net::management::local_events::LocalEventBridge;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
@@ -185,6 +187,8 @@ pub struct Server {
     // world stuff which maybe should be put into a struct
     pub level_info: Arc<ArcSwap<LevelData>>,
     world_info_writer: Arc<dyn WorldInfoWriter>,
+    #[cfg(target_os = "linux")]
+    local_event_bridge: std::sync::Mutex<Option<LocalEventBridge>>,
 }
 
 fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
@@ -453,6 +457,8 @@ impl Server {
             level_info,
             management_hub,
             available_update: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            local_event_bridge: std::sync::Mutex::new(None),
         };
         let server = Arc::new(server);
 
@@ -1186,6 +1192,26 @@ impl Server {
         self.stop_token.cancel();
     }
 
+    pub(crate) fn start_local_event_bridge(&self) {
+        let directory = &self.advanced_config.networking.local_event_directory;
+        if directory.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        match LocalEventBridge::start(std::path::Path::new(directory), self.management_hub.clone())
+        {
+            Ok(bridge) => {
+                *self
+                    .local_event_bridge
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
+            }
+            Err(err) => warn!("Local event bridge disabled: {err}"),
+        }
+        #[cfg(not(target_os = "linux"))]
+        warn!("Local event bridge disabled: only available on Linux");
+    }
+
     pub async fn shutdown(&self) {
         self.management_hub.broadcast_server_stopping();
 
@@ -1211,6 +1237,18 @@ impl Server {
             error!("Failed to save level.dat: {err}");
         }
         info!("Completed worlds");
+
+        #[cfg(target_os = "linux")]
+        {
+            let bridge = self
+                .local_event_bridge
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(bridge) = bridge {
+                bridge.shutdown().await;
+            }
+        }
     }
 
     /// Broadcasts a packet to all players in all worlds.

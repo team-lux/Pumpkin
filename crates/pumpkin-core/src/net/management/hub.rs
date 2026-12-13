@@ -124,6 +124,23 @@ impl ManagementHub {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn publish_local_nation_chat(
+        &self,
+        nation_id: u64,
+        sender: &str,
+        message: &str,
+    ) -> Result<(), &'static str> {
+        let event = LocalEvent::nation_chat(nation_id, sender, message)?;
+        if self.local_sender.receiver_count() == 0 {
+            return Err("no local event subscribers");
+        }
+        self.local_sender
+            .send(event)
+            .map(|_| ())
+            .map_err(|_| "no local event subscribers")
+    }
+
     fn broadcast(&self, notification: &RpcNotification) {
         if self.sender.receiver_count() == 0 {
             return;

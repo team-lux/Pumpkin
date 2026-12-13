@@ -8,6 +8,11 @@
 //! await async calls. Constructors and event/task registration remain synchronous.
 //! Recipe and enchantment registration helpers are async, as are the typed methods on
 //! [`PersistentDataHolder`]. Initialization installs the SDK's `tracing` subscriber.
+//! The synchronous `Server::publish_nation_chat` resource method publishes a local-only event
+//! and requires the `management.nation-chat.publish` plugin permission through the WIT host.
+//! Success means acceptance into the bounded local stream, not delivery.
+//! This permission does not restrict legacy native Rust ABI plugins, which are fully trusted
+//! and have full server access.
 //!
 //! A suspended callback may overlap another invocation in the same component. Do not
 //! hold locks or mutable borrows across `.await`. Callback futures need not be `Send`.

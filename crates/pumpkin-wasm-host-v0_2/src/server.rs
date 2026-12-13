@@ -545,6 +545,38 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
             .collect())
     }
 
+    fn publish_nation_chat(
+        &mut self,
+        _rep: Resource<Server>,
+        nation_id: u64,
+        sender: String,
+        message: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        if !self
+            .permissions
+            .iter()
+            .any(|permission| permission == permissions::MANAGEMENT_NATION_CHAT_PUBLISH)
+        {
+            return Ok(Err(format!(
+                "Plugin lacks required `{}` permission",
+                permissions::MANAGEMENT_NATION_CHAT_PUBLISH
+            )));
+        }
+        let server = self.require_server()?;
+        #[cfg(target_os = "linux")]
+        {
+            Ok(server
+                .management_hub
+                .publish_local_nation_chat(nation_id, &sender, &message)
+                .map_err(str::to_owned))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (nation_id, sender, message);
+            Ok(Err("local management events are unavailable".to_string()))
+        }
+    }
+
     fn drop(&mut self, rep: Resource<Server>) -> wasmtime::Result<()> {
         self.drop(rep)
     }

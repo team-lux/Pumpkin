@@ -364,5 +364,10 @@ interface server {
 
         /// Returns all vanilla sound registry entries.
         list-sounds: func() -> list<sound-entry>;
+
+        /// Publishes an event to the local management stream; success is best-effort acceptance,
+        /// not confirmation of delivery. Slow readers may lag and disconnect.
+        /// Requires `management.nation-chat.publish`.
+        publish-nation-chat: func(nation-id: u64, sender: string, message: string) -> result<_, string>;
     }
 }

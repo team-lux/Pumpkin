@@ -76,6 +76,22 @@ the bridge closes the connection without truncating it or affecting gameplay.
 Clients that do not recognize the chat notification need an update before
 connecting to a chat-capable server.
 
+WIT v0.2 plugins with the `management.nation-chat.publish` permission can publish
+`pumpkin:notification/chat/nation` with
+`params: [{"nation_id":<u64>,"sender":"<sender>","message":"<message>"}]`
+through the v0.2 SDK's synchronous `Server` resource method, called as
+`server.publish_nation_chat(nation_id, sender, message)`. This notification
+is local-only and is not sent over the management WebSocket. The WIT host checks
+the permission and rejects an empty sender or message, control characters,
+senders over 256 UTF-8 bytes, messages over 2,000 characters, and any serialized
+frame that exceeds 2,048 bytes including LF. A successful call means best-effort
+acceptance by the bounded event stream, not delivery; missing subscribers, lag,
+or a slow reader can lose the event.
+
+The permission check applies only to this WIT v0.2 host call. Legacy native Rust
+ABI plugins are fully trusted and have full server access; they are outside this
+WIT permission boundary and are not restricted by this permission.
+
 This is a live, best-effort stream. The client sees only events published after
 it has been accepted and authenticated; in particular, a client can miss
 `server/started`. There is no player snapshot, replay, or guarantee that

@@ -84,6 +84,11 @@ enum EventParams {
         name: String,
         message: String,
     },
+    NationChat {
+        nation_id: u64,
+        sender: String,
+        message: String,
+    },
 }
 
 impl LocalEvent {
@@ -120,6 +125,37 @@ impl LocalEvent {
                 message: message.to_owned(),
             }]),
         })
+    }
+
+    pub(super) fn nation_chat(
+        nation_id: u64,
+        sender: &str,
+        message: &str,
+    ) -> Result<Self, &'static str> {
+        if sender.is_empty()
+            || sender.len() > MAX_PLAYER_NAME_BYTES
+            || sender.chars().any(char::is_control)
+            || message.is_empty()
+            || message.chars().count() > MAX_CHAT_MESSAGE_CHARS
+            || message.chars().any(char::is_control)
+        {
+            return Err("invalid nation-chat event");
+        }
+
+        let notification = Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/chat/nation",
+            params: Some([EventParams::NationChat {
+                nation_id,
+                sender: sender.to_owned(),
+                message: message.to_owned(),
+            }]),
+        };
+        let encoded = serde_json::to_vec(&notification).map_err(|_| "invalid nation-chat event")?;
+        if encoded.len() + 1 > MAX_FRAME_BYTES {
+            return Err("nation-chat event exceeds local event frame limit");
+        }
+        Ok(Self::Notification(notification))
     }
 }
 
@@ -1465,6 +1501,51 @@ mod tests {
         assert!(escaped_unicode.is_valid());
     }
 
+    #[test]
+    fn nation_chat_validation_bounds_the_serialized_frame() {
+        let valid = LocalEvent::nation_chat(42, "Alex", "hello").unwrap();
+        let LocalEvent::Notification(notification) = valid else {
+            panic!("valid nation chat must produce a notification");
+        };
+        assert_eq!(notification.method, "pumpkin:notification/chat/nation");
+        let json = serde_json::to_vec(&notification).unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(event["params"][0]["nation_id"], 42);
+        assert_eq!(event["params"][0]["sender"], "Alex");
+
+        assert_eq!(
+            LocalEvent::nation_chat(42, "", "hello").err(),
+            Some("invalid nation-chat event")
+        );
+        assert_eq!(
+            LocalEvent::nation_chat(42, "Alex", "line\nbreak").err(),
+            Some("invalid nation-chat event")
+        );
+
+        let mut message = String::new();
+        let mut largest_valid = None;
+        let mut first_invalid = None;
+        for _ in 0..MAX_CHAT_MESSAGE_CHARS {
+            message.push('😀');
+            if let Ok(event) = LocalEvent::nation_chat(42, "Alex", &message) {
+                largest_valid = Some(event);
+            } else {
+                first_invalid = Some(message.clone());
+                break;
+            }
+        }
+        let LocalEvent::Notification(event) = largest_valid.unwrap() else {
+            panic!("valid nation chat must produce a notification");
+        };
+        let encoded = serde_json::to_vec(&event).unwrap();
+        assert!(encoded.len() + 1 <= MAX_FRAME_BYTES);
+        let first_invalid = first_invalid.unwrap();
+        assert_eq!(
+            LocalEvent::nation_chat(42, "Alex", &first_invalid).err(),
+            Some("nation-chat event exceeds local event frame limit")
+        );
+    }
+
     #[tokio::test]
     async fn inbound_frame_reader_rejects_oversized_frames() {
         let (mut writer, reader) = UnixStream::pair().unwrap();
@@ -1602,6 +1683,34 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn nation_chat_is_local_only_and_preserves_u64_ids() {
+        let directory = private_tempdir();
+        let socket = directory.path().join(SOCKET_NAME);
+        let hub = hub();
+        let mut management = hub.subscribe();
+        assert_eq!(
+            hub.publish_local_nation_chat(1, "Alex", "hello"),
+            Err("no local event subscribers")
+        );
+        let bridge = LocalEventBridge::start(directory.path(), hub.clone()).unwrap();
+        let mut peer = connect_only_peer(&socket).await;
+        let nation_id = u64::MAX;
+
+        hub.publish_local_nation_chat(nation_id, "Alex", "hello")
+            .unwrap();
+        let mut line = String::new();
+        peer.read_line(&mut line).await.unwrap();
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["method"], "pumpkin:notification/chat/nation");
+        assert_eq!(event["params"][0]["nation_id"], u64::MAX);
+        assert!(matches!(
+            management.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        bridge.shutdown().await;
     }
 
     #[tokio::test]

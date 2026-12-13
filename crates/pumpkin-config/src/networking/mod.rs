@@ -80,4 +80,22 @@ pub struct NetworkingConfig {
     /// requires the server's UID.
     #[toml(default = false)]
     pub local_player_snapshot_enabled: bool,
+    /// Enables `console-command.sock` in `local_event_directory` on Linux. It
+    /// accepts one `{"command":"..."}\n` request (at most 4096 bytes) and
+    /// returns `{"status":"accepted"|"invalid"|"busy"}\n`. Commands must be
+    /// at most 2000 bytes and contain no control characters. `accepted` means
+    /// the console dispatcher was invoked, not that the command succeeded;
+    /// plugin-cancelled commands return `invalid`. Normal console feedback,
+    /// including any command text the dispatcher prints, is not captured by
+    /// this socket. Clients must keep the write half open through the response.
+    /// If the connection closes while waiting for command admission, processing
+    /// is cancelled; once `ServerCommandEvent` begins it is not cancelled by a
+    /// peer disconnect.
+    /// If the connection closes during processing, the result is unknown and
+    /// the client must not retry automatically. On shutdown, admitted work gets
+    /// five seconds to finish before it is aborted; aborting can leave plugin
+    /// side effects partial and the result is unknown. The socket requires the
+    /// server's UID.
+    #[toml(default = false)]
+    pub local_console_commands_enabled: bool,
 }

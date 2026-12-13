@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     ffi::CString,
     fs::{self, File, OpenOptions},
+    future::Future,
     io,
     os::{
         fd::AsRawFd,
@@ -34,6 +35,7 @@ use crate::net::java::play::ChatError;
 const SOCKET_NAME: &str = "events.sock";
 const CHAT_SOCKET_NAME: &str = "discord-chat.sock";
 const PLAYER_SNAPSHOT_SOCKET_NAME: &str = "players.sock";
+const CONSOLE_COMMAND_SOCKET_NAME: &str = "console-command.sock";
 const LISTEN_BACKLOG: u32 = 8;
 pub(super) const LOCAL_EVENT_CAPACITY: usize = 64;
 const MAX_PLAYER_NAME_BYTES: usize = 256;
@@ -49,6 +51,10 @@ const MAX_SNAPSHOT_PLAYERS: usize = 1024;
 const MAX_SNAPSHOT_FRAME_BYTES: usize = 128;
 const MAX_SNAPSHOT_NAME_BYTES: usize = 256;
 const MAX_SNAPSHOT_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_CONSOLE_COMMAND_FRAME_BYTES: usize = 4096;
+const MAX_CONSOLE_COMMAND_BYTES: usize = 2000;
+const MAX_CONCURRENT_CONSOLE_COMMAND_PEERS: usize = 4;
+const CONSOLE_COMMAND_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const INBOUND_CHAT_QUEUE_CAPACITY: usize = 64;
 const PALE_GRADIENT_MIX: f32 = 0.65;
@@ -158,6 +164,208 @@ pub struct LocalChatBridge {
 pub struct LocalPlayerSnapshotBridge {
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+pub struct LocalConsoleCommandBridge {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+struct ConsoleCommandEndpoint {
+    listener: UnixListener,
+    entry: SocketEntry,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleCommandRequest {
+    command: String,
+}
+
+#[derive(serde::Serialize)]
+struct ConsoleCommandResponse {
+    status: &'static str,
+}
+
+impl LocalConsoleCommandBridge {
+    pub fn start(directory: &Path, server: Arc<crate::server::Server>) -> io::Result<Self> {
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (listener, entry) = bind_endpoint(directory, uid, CONSOLE_COMMAND_SOCKET_NAME)?;
+        info!(
+            "Local console command bridge is listening at {:?}",
+            directory.join(CONSOLE_COMMAND_SOCKET_NAME)
+        );
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let task = tokio::spawn(async move {
+            if let Err(err) = serve_console_command_listener(
+                ConsoleCommandEndpoint { listener, entry },
+                shutdown,
+                server,
+            )
+            .await
+            {
+                warn!("Local console command bridge stopped: {err}");
+            }
+        });
+        Ok(Self { stop, task })
+    }
+
+    pub async fn shutdown(mut self) {
+        self.stop.cancel();
+        if let Err(err) = (&mut self.task).await {
+            warn!("Local console command bridge task failed: {err}");
+        }
+    }
+}
+
+impl Drop for LocalConsoleCommandBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_console_command_listener(
+    endpoint: ConsoleCommandEndpoint,
+    stop: CancellationToken,
+    server: Arc<crate::server::Server>,
+) -> io::Result<()> {
+    let ConsoleCommandEndpoint { listener, entry } = endpoint;
+    let uid = entry.uid;
+    let mut peers = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let drain_peers = async {
+                    while peers.join_next().await.is_some() {}
+                };
+                if timeout(CONSOLE_COMMAND_SHUTDOWN_GRACE, drain_peers)
+                    .await
+                    .is_err()
+                {
+                    peers.shutdown().await;
+                }
+                return Ok(());
+            }
+            Some(_) = peers.join_next(), if !peers.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                if peer_matches(&stream, uid) {
+                    if peers.len() >= MAX_CONCURRENT_CONSOLE_COMMAND_PEERS {
+                        let mut stream = stream;
+                        let _ = timeout(
+                            WRITE_TIMEOUT,
+                            stream.write_all(b"{\"status\":\"busy\"}\n"),
+                        )
+                        .await;
+                        continue;
+                    }
+                    let server = server.clone();
+                    let stop = stop.clone();
+                    peers.spawn(async move {
+                        serve_console_command_peer(stream, server, stop).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn serve_console_command_peer(
+    mut stream: UnixStream,
+    server: Arc<crate::server::Server>,
+    stop: CancellationToken,
+) {
+    let frame = tokio::select! {
+        biased;
+        () = stop.cancelled() => return,
+        frame = timeout(Duration::from_secs(2), read_console_command_frame(&mut stream)) => frame,
+    };
+    let status = match frame {
+        Ok(Ok(Some(frame))) => match parse_console_command(&frame) {
+            Some(command) => {
+                let command_server = server.clone();
+                match process_after_console_admission(
+                    &mut stream,
+                    &stop,
+                    server.console_command_lock.lock(),
+                    |guard| async move {
+                        let _guard = guard;
+                        crate::process_console_command_locked(&command_server, &command).await
+                    },
+                )
+                .await
+                {
+                    Some(true) => "accepted",
+                    Some(false) | None => "invalid",
+                }
+            }
+            None => "invalid",
+        },
+        _ => "invalid",
+    };
+    let response = ConsoleCommandResponse { status };
+    if let Ok(mut bytes) = serde_json::to_vec(&response) {
+        bytes.push(b'\n');
+        let _ = timeout(WRITE_TIMEOUT, stream.write_all(&bytes)).await;
+    }
+}
+
+async fn process_after_console_admission<A, F, Fut, T, R>(
+    stream: &mut UnixStream,
+    stop: &CancellationToken,
+    admission: A,
+    process: F,
+) -> Option<R>
+where
+    A: Future<Output = T>,
+    F: FnOnce(T) -> Fut,
+    Fut: Future<Output = R>,
+{
+    let admission = tokio::select! {
+        biased;
+        () = stop.cancelled() => return None,
+        _ = wait_for_console_peer_close(stream) => return None,
+        admission = admission => admission,
+    };
+    Some(process(admission).await)
+}
+
+async fn wait_for_console_peer_close(stream: &mut UnixStream) {
+    let mut byte = [0];
+    let _ = stream.read(&mut byte).await;
+}
+
+async fn read_console_command_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::with_capacity(MAX_CONSOLE_COMMAND_FRAME_BYTES);
+    loop {
+        let mut byte = [0];
+        match stream.read(&mut byte).await? {
+            0 => return Ok(None),
+            _ if byte[0] == b'\n' => return Ok(Some(frame)),
+            _ if frame.len() == MAX_CONSOLE_COMMAND_FRAME_BYTES - 1 => return Ok(None),
+            _ => frame.push(byte[0]),
+        }
+    }
+}
+
+fn parse_console_command(frame: &[u8]) -> Option<String> {
+    if frame.len() >= MAX_CONSOLE_COMMAND_FRAME_BYTES {
+        return None;
+    }
+    let request: ConsoleCommandRequest = serde_json::from_slice(frame).ok()?;
+    if request.command.len() > MAX_CONSOLE_COMMAND_BYTES
+        || request.command.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let command = request.command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    Some(command.to_owned())
 }
 
 impl LocalPlayerSnapshotBridge {
@@ -806,7 +1014,10 @@ impl Drop for SocketEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::{
+        os::unix::fs::symlink,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration};
     use tempfile::{Builder, TempDir};
@@ -829,6 +1040,114 @@ mod tests {
             &advanced,
             &advanced.networking.management,
         ))))
+    }
+
+    #[tokio::test]
+    async fn disconnected_console_peer_cancels_admission_wait() {
+        struct DropMarker(Arc<AtomicBool>);
+
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let marker = DropMarker(dropped.clone());
+        let process = async move {
+            let _marker = marker;
+            std::future::pending::<bool>().await
+        };
+        let stop = CancellationToken::new();
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            process_after_console_admission(
+                &mut server,
+                &task_stop,
+                std::future::pending::<()>(),
+                |_| process,
+            )
+            .await
+        });
+
+        drop(client);
+
+        assert_eq!(task.await.unwrap(), None);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_command_event_does_not_cancel_processing() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let stop = CancellationToken::new();
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            process_after_console_admission(
+                &mut server,
+                &task_stop,
+                std::future::ready(()),
+                |_| async move {
+                    let _ = started_tx.send(());
+                    let _ = finish_rx.await;
+                    true
+                },
+            )
+            .await
+        });
+
+        started_rx.await.unwrap();
+        drop(client);
+        stop.cancel();
+        finish_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Some(true));
+    }
+
+    #[test]
+    fn console_command_protocol_validates_bounded_plain_commands() {
+        assert_eq!(
+            parse_console_command(br#"{"command":"say hello"}"#).as_deref(),
+            Some("say hello")
+        );
+        assert!(parse_console_command(br#"{"command":"say\nhello"}"#).is_none());
+        assert!(parse_console_command(br#"{"command":"say hello","extra":true}"#).is_none());
+        assert!(parse_console_command(br#"{"command":"  "}"#).is_none());
+        let too_long = format!(
+            r#"{{"command":"{}"}}"#,
+            "x".repeat(MAX_CONSOLE_COMMAND_BYTES + 1)
+        );
+        assert!(parse_console_command(too_long.as_bytes()).is_none());
+        let oversized = format!(
+            r#"{{"command":"x"}}{}"#,
+            " ".repeat(MAX_CONSOLE_COMMAND_FRAME_BYTES)
+        );
+        assert!(parse_console_command(oversized.as_bytes()).is_none());
+    }
+
+    #[tokio::test]
+    async fn console_command_endpoint_keeps_its_socket_entry_until_shutdown() {
+        let directory = private_tempdir();
+        // SAFETY: geteuid takes no arguments and reads the caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let (listener, entry) =
+            bind_endpoint(directory.path(), uid, CONSOLE_COMMAND_SOCKET_NAME).unwrap();
+        let endpoint = ConsoleCommandEndpoint { listener, entry };
+        let socket = directory.path().join(CONSOLE_COMMAND_SOCKET_NAME);
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let task = tokio::spawn(async move {
+            let ConsoleCommandEndpoint { listener, entry } = endpoint;
+            let _listener = listener;
+            let _entry = entry;
+            shutdown.cancelled().await;
+        });
+
+        assert!(UnixStream::connect(&socket).await.is_ok());
+        stop.cancel();
+        task.await.unwrap();
+        assert!(!socket.exists());
     }
 
     #[tokio::test]

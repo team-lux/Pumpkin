@@ -811,14 +811,7 @@ fn setup_stdin_console(server: &Arc<Server>) {
             let Some(command) = command else {
                 break;
             };
-            let mut event = ServerCommandEvent::new(command.clone());
-            event = server_clone.plugin_manager.fire(&server_clone, event).await;
-            if !event.cancelled {
-                server_clone.command_dispatcher.load().handle_command(
-                    &command::CommandSender::Console.into_source(&server_clone),
-                    command.as_str(),
-                );
-            }
+            process_console_command(&server_clone, &command).await;
         }
     });
 }
@@ -883,14 +876,7 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
             };
 
             if let Some(line) = result {
-                let mut event = ServerCommandEvent::new(line.clone());
-                event = server.plugin_manager.fire(&server, event).await;
-                if !event.cancelled {
-                    server.command_dispatcher.load().handle_command(
-                        &command::CommandSender::Console.into_source(&server),
-                        &line,
-                    );
-                }
+                process_console_command(&server, &line).await;
                 let _ = tx_reply.send(1).await;
             } else {
                 break;
@@ -899,6 +885,26 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
         drop(rx);
         debug!("Stopped console commands task");
     });
+}
+
+pub(crate) async fn process_console_command(server: &Arc<Server>, command: &str) -> bool {
+    let _guard = server.console_command_lock.lock().await;
+    process_console_command_locked(server, command).await
+}
+
+pub(crate) async fn process_console_command_locked(server: &Arc<Server>, command: &str) -> bool {
+    let event = server
+        .plugin_manager
+        .fire(server, ServerCommandEvent::new(command.to_owned()))
+        .await;
+    if event.cancelled {
+        return false;
+    }
+    server.command_dispatcher.load().handle_command(
+        &command::CommandSender::Console.into_source(server),
+        command,
+    );
+    true
 }
 
 fn scrub_address(ip: &str) -> String {

@@ -11,7 +11,7 @@ use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
 #[cfg(target_os = "linux")]
 use crate::net::management::local_events::{
-    LocalChatBridge, LocalEventBridge, LocalPlayerSnapshotBridge,
+    LocalChatBridge, LocalConsoleCommandBridge, LocalEventBridge, LocalPlayerSnapshotBridge,
 };
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
@@ -181,6 +181,7 @@ pub struct Server {
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
     pub stop_token: CancellationToken,
+    pub(crate) console_command_lock: tokio::sync::Mutex<()>,
     /// Set once shutdown closes admission, so the shutdown kick pass sees every admitted player.
     admission_closed: std::sync::RwLock<bool>,
     /// Stores the latest available Pumpkin release if the startup update checker found a newer version.
@@ -195,6 +196,8 @@ pub struct Server {
     local_chat_bridge: std::sync::Mutex<Option<LocalChatBridge>>,
     #[cfg(target_os = "linux")]
     local_player_snapshot_bridge: std::sync::Mutex<Option<LocalPlayerSnapshotBridge>>,
+    #[cfg(target_os = "linux")]
+    local_console_command_bridge: std::sync::Mutex<Option<LocalConsoleCommandBridge>>,
 }
 
 fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
@@ -451,6 +454,7 @@ impl Server {
             perf_profiler: perf_profiler::PerfProfiler::default(),
             tasks: TaskTracker::new(),
             stop_token: crate::STOP_INTERRUPT.child_token(),
+            console_command_lock: tokio::sync::Mutex::new(()),
             admission_closed: std::sync::RwLock::new(false),
             runtime: tokio::runtime::Handle::current(),
             simulation_pool,
@@ -467,7 +471,10 @@ impl Server {
             local_event_bridge: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             local_chat_bridge: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
             local_player_snapshot_bridge: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            local_console_command_bridge: std::sync::Mutex::new(None),
         };
         let server = Arc::new(server);
 
@@ -1242,25 +1249,66 @@ impl Server {
             .advanced_config
             .networking
             .local_player_snapshot_enabled
+            && !self
+                .advanced_config
+                .networking
+                .local_console_commands_enabled
         {
             return;
         }
         if directory.is_empty() {
-            warn!("Local player snapshot bridge disabled: local_event_directory is empty");
+            if self
+                .advanced_config
+                .networking
+                .local_player_snapshot_enabled
+            {
+                warn!("Local player snapshot bridge disabled: local_event_directory is empty");
+            }
+            if self
+                .advanced_config
+                .networking
+                .local_console_commands_enabled
+            {
+                warn!("Local console command bridge disabled: local_event_directory is empty");
+            }
             return;
         }
-        #[cfg(target_os = "linux")]
-        match LocalPlayerSnapshotBridge::start(std::path::Path::new(directory), self.clone()) {
-            Ok(bridge) => {
-                *self
-                    .local_player_snapshot_bridge
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
+        if self
+            .advanced_config
+            .networking
+            .local_player_snapshot_enabled
+        {
+            #[cfg(target_os = "linux")]
+            match LocalPlayerSnapshotBridge::start(std::path::Path::new(directory), self.clone()) {
+                Ok(bridge) => {
+                    *self
+                        .local_player_snapshot_bridge
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
+                }
+                Err(err) => warn!("Local player snapshot bridge disabled: {err}"),
             }
-            Err(err) => warn!("Local player snapshot bridge disabled: {err}"),
+            #[cfg(not(target_os = "linux"))]
+            warn!("Local player snapshot bridge disabled: only available on Linux");
         }
-        #[cfg(not(target_os = "linux"))]
-        warn!("Local player snapshot bridge disabled: only available on Linux");
+        if self
+            .advanced_config
+            .networking
+            .local_console_commands_enabled
+        {
+            #[cfg(target_os = "linux")]
+            match LocalConsoleCommandBridge::start(std::path::Path::new(directory), self.clone()) {
+                Ok(bridge) => {
+                    *self
+                        .local_console_command_bridge
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
+                }
+                Err(err) => warn!("Local console command bridge disabled: {err}"),
+            }
+            #[cfg(not(target_os = "linux"))]
+            warn!("Local console command bridge disabled: only available on Linux");
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -1268,6 +1316,14 @@ impl Server {
 
         #[cfg(target_os = "linux")]
         {
+            let local_console_command_bridge = self
+                .local_console_command_bridge
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(bridge) = local_console_command_bridge {
+                bridge.shutdown().await;
+            }
             let local_chat_bridge = {
                 self.local_chat_bridge
                     .lock()

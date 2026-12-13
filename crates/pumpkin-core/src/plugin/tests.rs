@@ -2,6 +2,21 @@ use super::unload::Registrations;
 use super::*;
 use crate::plugin::api::PluginFuture;
 
+#[test]
+fn optional_nation_chat_permission_is_not_part_of_required_permission_prompt() {
+    let requested = vec![
+        permissions::FS_READ_DATA.to_string(),
+        permissions::MANAGEMENT_NATION_CHAT_PUBLISH.to_string(),
+        permissions::FS_WRITE_DATA.to_string(),
+    ];
+
+    assert_eq!(
+        required_permissions(&requested, |permission| permission
+            == permissions::FS_READ_DATA),
+        [permissions::FS_WRITE_DATA]
+    );
+}
+
 type Hook = Box<dyn Fn(Arc<Context>) -> PluginFuture<'static, Result<(), String>> + Send + Sync>;
 
 fn hook<F>(f: impl Fn(Arc<Context>) -> F + Send + Sync + 'static) -> Hook

@@ -1546,13 +1546,9 @@ impl PluginManager {
                 || plugin_override.is_some_and(|o| o.allowed_permissions.iter().any(|a| a == p))
         };
 
-        let effective_permissions: Vec<String> = metadata
-            .permissions
-            .iter()
-            .filter(|p| !is_blocked(p))
-            .cloned()
-            .collect();
+        let effective_permissions = required_permissions(&metadata.permissions, is_blocked);
 
+        // Nation-chat publishing stays denied unless explicitly allowlisted; it never blocks loading.
         // If all requested permissions are pre-allowed, grant without prompting
         if !effective_permissions.iter().any(|p| !is_pre_allowed(p)) {
             return (true, std::time::Duration::ZERO);
@@ -1561,7 +1557,7 @@ impl PluginManager {
         let hash = cache::calculate_hash(path).await.unwrap_or_default();
 
         if let Some(entry) = cache.entries.get(&hash)
-            && entry.permissions_requested == metadata.permissions
+            && entry.permissions_requested == effective_permissions
         {
             info!(
                 "Found cached permission decision for plugin \"{}\" (approved: {})",
@@ -1578,7 +1574,7 @@ impl PluginManager {
             cache.entries.insert(
                 hash,
                 cache::PermissionCacheEntry {
-                    permissions_requested: metadata.permissions.clone(),
+                    permissions_requested: effective_permissions.clone(),
                     approved: true,
                 },
             );
@@ -1586,12 +1582,16 @@ impl PluginManager {
             return (true, std::time::Duration::ZERO);
         }
 
-        let (allowed, wait_time, cacheable) = self.ask_permission_confirmation(metadata);
+        let mut required_metadata = metadata.clone();
+        required_metadata
+            .permissions
+            .clone_from(&effective_permissions);
+        let (allowed, wait_time, cacheable) = self.ask_permission_confirmation(&required_metadata);
         if cacheable {
             cache.entries.insert(
                 hash,
                 cache::PermissionCacheEntry {
-                    permissions_requested: metadata.permissions.clone(),
+                    permissions_requested: effective_permissions,
                     approved: allowed,
                 },
             );
@@ -2391,6 +2391,17 @@ impl PluginManager {
             Err(())
         }
     }
+}
+
+fn required_permissions(requested: &[String], is_blocked: impl Fn(&str) -> bool) -> Vec<String> {
+    requested
+        .iter()
+        .filter(|permission| {
+            !is_blocked(permission)
+                && permission.as_str() != permissions::MANAGEMENT_NATION_CHAT_PUBLISH
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

@@ -579,10 +579,18 @@ pub async fn on_load(
             || plugin_override.is_some_and(|o| o.blocked_permissions.iter().any(|b| b == p))
     };
 
+    let is_allowed = |p: &str| {
+        plugin_config.allowed_permissions.iter().any(|a| a == p)
+            || plugin_override.is_some_and(|o| o.allowed_permissions.iter().any(|a| a == p))
+    };
+
     let filtered_permissions: Vec<String> = metadata
         .permissions
         .iter()
-        .filter(|p| !is_blocked(p))
+        .filter(|p| {
+            !is_blocked(p)
+                && (p.as_str() != permissions::MANAGEMENT_NATION_CHAT_PUBLISH || is_allowed(p))
+        })
         .cloned()
         .collect();
 

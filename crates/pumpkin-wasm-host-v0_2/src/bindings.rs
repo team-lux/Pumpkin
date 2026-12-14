@@ -88,6 +88,7 @@ define_v0_2_bindings! {
         "pumpkin:plugin/world@0.2.0.[method]world.set-block-by-id": async | store | trappable,
         "pumpkin:plugin/world@0.2.0.[method]world.set-block-by-name": async | store | trappable,
         "pumpkin:plugin/world@0.2.0.[method]world.set-block-state": async | store | trappable,
+        "pumpkin:plugin/world@0.2.0.[method]world.set-block-state-if": async | store | trappable,
         "pumpkin:plugin/world@0.2.0.[method]world.set-raining": async | store | trappable,
         "pumpkin:plugin/world@0.2.0.[method]world.set-thundering": async | store | trappable,
         "pumpkin:plugin/world@0.2.0.[method]world.spawn-entity": async | store | trappable,

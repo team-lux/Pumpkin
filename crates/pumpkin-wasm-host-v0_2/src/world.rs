@@ -1866,6 +1866,36 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
         set_block_state_with_store(accessor, world, pos, state, update_flags).await
     }
 
+    async fn set_block_state_if(
+        accessor: &Accessor<PluginHostState, Self>,
+        world: Resource<World>,
+        pos: WitBlockPos,
+        expected_state: u16,
+        state: u16,
+        update_flags: WitBlockFlags,
+    ) -> wasmtime::Result<Result<Option<u16>, String>> {
+        let Some(expected_state) = BlockStateId::new(expected_state) else {
+            return Ok(Err("Invalid expected BlockStateId".to_string()));
+        };
+        let Some(state_id) = BlockStateId::new(state) else {
+            return Ok(Err("Invalid BlockStateId".to_string()));
+        };
+        let internal_pos = BlockPos::new(pos.x, pos.y, pos.z);
+        let internal_flags = from_wit_block_flags(update_flags);
+        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
+        if !world.is_in_build_limit(internal_pos) {
+            return Ok(Err("Position is outside the world build limit".to_string()));
+        }
+        run_blocking(accessor, move || -> Result<Option<u16>, String> {
+            Ok(world
+                .set_block_state_if(&internal_pos, state_id, internal_flags, |current| {
+                    current == expected_state
+                })
+                .map(BlockStateId::as_u16))
+        })
+        .await
+    }
+
     async fn is_chunk_generated(
         accessor: &Accessor<PluginHostState, Self>,
         world: Resource<World>,

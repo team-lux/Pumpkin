@@ -971,6 +971,34 @@ interface %world {
         /// Sets the block state at the specified position.
         set-block-state: async func(pos: block-pos, state: u16, update-flags: block-flags);
 
+        /// Atomically sets `state` only when the current block state equals
+        /// `expected-state`.
+        ///
+        /// `ok(some(previous))` means the condition matched and the state write ran;
+        /// `previous` is the state that was replaced and can equal `state`. `ok(none)`
+        /// means no state was written: either the current state did not match, or the
+        /// target chunk/section was unavailable when the write ran. Those cases are
+        /// intentionally not distinguished because the underlying write reports only
+        /// "no write"; a separate loaded precheck would not be atomic with the write.
+        ///
+        /// `err` reports an invalid expected/state id or a position outside the world
+        /// build height/coordinate limit.
+        ///
+        /// Atomicity covers only the state comparison and write for this one block. It
+        /// does not include block entity NBT; replacing a block can replace, drop, or
+        /// create a block entity through the normal callbacks after the write. Callbacks,
+        /// neighbor updates, client sync, lighting, and POI updates run after the chunk
+        /// write lock is released, are not part of the atomic section, may observe a
+        /// later write, and are controlled by `update-flags` exactly as in
+        /// `set-block-state`. This primitive does not run block place/break plugin events
+        /// or protected-region authorization, and it is not a multi-block transaction.
+        set-block-state-if: async func(
+            pos: block-pos,
+            expected-state: u16,
+            state: u16,
+            update-flags: block-flags,
+        ) -> result<option<u16>, string>;
+
         /// Breaks the block at the specified position, playing break particles/sounds and optionally dropping its loot.
         break-block: async func(pos: block-pos, drop-items: bool, update-flags: block-flags) -> bool;
 

@@ -39,6 +39,9 @@ const CONSOLE_COMMAND_SOCKET_NAME: &str = "console-command.sock";
 const LISTEN_BACKLOG: u32 = 8;
 pub(super) const LOCAL_EVENT_CAPACITY: usize = 64;
 const MAX_PLAYER_NAME_BYTES: usize = 256;
+const MAX_DEATH_MESSAGE_BYTES: usize = 512;
+const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
+const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
 const MAX_FRAME_BYTES: usize = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CHAT_FRAME_BYTES: usize = 32 * 1024;
@@ -89,6 +92,17 @@ enum EventParams {
         sender: String,
         message: String,
     },
+    PlayerDeath {
+        id: Uuid,
+        name: String,
+        message: String,
+    },
+    PlayerAdvancement {
+        id: Uuid,
+        name: String,
+        advancement_id: String,
+        title: String,
+    },
 }
 
 impl LocalEvent {
@@ -108,11 +122,7 @@ impl LocalEvent {
     }
 
     pub(super) fn global_chat(id: Uuid, name: &str, message: &str) -> Self {
-        if name.is_empty()
-            || name.len() > MAX_PLAYER_NAME_BYTES
-            || name.chars().any(char::is_control)
-            || ChatError::validate_plain_text(message).is_err()
-        {
+        if !is_valid_player_name(name) || ChatError::validate_plain_text(message).is_err() {
             return Self::Gap;
         }
 
@@ -125,6 +135,47 @@ impl LocalEvent {
                 message: message.to_owned(),
             }]),
         })
+    }
+
+    pub(super) fn player_death(id: Uuid, name: &str, message: &str) -> Result<Self, &'static str> {
+        if !is_valid_player_name(name) || !is_valid_event_text(message, MAX_DEATH_MESSAGE_BYTES) {
+            return Err("invalid player death event");
+        }
+
+        Ok(Self::Notification(Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/players/death",
+            params: Some([EventParams::PlayerDeath {
+                id,
+                name: name.to_owned(),
+                message: message.to_owned(),
+            }]),
+        }))
+    }
+
+    pub(super) fn player_advancement(
+        id: Uuid,
+        name: &str,
+        advancement_id: &str,
+        title: &str,
+    ) -> Result<Self, &'static str> {
+        if !is_valid_player_name(name)
+            || !is_valid_event_text(advancement_id, MAX_ADVANCEMENT_ID_BYTES)
+            || !is_valid_event_text(title, MAX_ADVANCEMENT_TITLE_BYTES)
+        {
+            return Err("invalid player advancement event");
+        }
+
+        Ok(Self::Notification(Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/players/advancement",
+            params: Some([EventParams::PlayerAdvancement {
+                id,
+                name: name.to_owned(),
+                advancement_id: advancement_id.to_owned(),
+                title: title.to_owned(),
+            }]),
+        }))
     }
 
     pub(super) fn nation_chat(
@@ -157,6 +208,18 @@ impl LocalEvent {
         }
         Ok(Self::Notification(notification))
     }
+}
+
+fn is_valid_player_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_PLAYER_NAME_BYTES && !name.chars().any(char::is_control)
+}
+
+fn is_valid_event_text(text: &str, max_bytes: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_bytes
+        && !text
+            .chars()
+            .any(|character| character.is_control() || character == '§')
 }
 
 pub struct LocalEventBridge {
@@ -1679,6 +1742,119 @@ mod tests {
                 assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
                 peer = connect_only_peer(&socket).await;
             }
+            bridge.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn player_death_and_advancement_events_reject_invalid_or_oversized_text() {
+        let id = Uuid::from_u128(1);
+        assert_eq!(
+            LocalEvent::player_death(id, "", "died").err(),
+            Some("invalid player death event")
+        );
+        assert_eq!(
+            LocalEvent::player_death(id, "Alex", "line\nbreak").err(),
+            Some("invalid player death event")
+        );
+        assert_eq!(
+            LocalEvent::player_death(id, "Alex", &"x".repeat(MAX_DEATH_MESSAGE_BYTES + 1)).err(),
+            Some("invalid player death event")
+        );
+        assert_eq!(
+            LocalEvent::player_advancement(id, "Alex", "minecraft:story/root", "").err(),
+            Some("invalid player advancement event")
+        );
+        assert_eq!(
+            LocalEvent::player_advancement(
+                id,
+                "Alex",
+                &"x".repeat(MAX_ADVANCEMENT_ID_BYTES + 1),
+                "Title"
+            )
+            .err(),
+            Some("invalid player advancement event")
+        );
+        assert_eq!(
+            LocalEvent::player_advancement(
+                id,
+                "Alex",
+                "minecraft:story/root",
+                &"x".repeat(MAX_ADVANCEMENT_TITLE_BYTES + 1)
+            )
+            .err(),
+            Some("invalid player advancement event")
+        );
+    }
+
+    #[test]
+    fn player_death_and_advancement_worst_cases_fit_one_frame() {
+        let id = Uuid::from_u128(1);
+        let name = "\"".repeat(MAX_PLAYER_NAME_BYTES);
+
+        let LocalEvent::Notification(death) =
+            LocalEvent::player_death(id, &name, &"\"".repeat(MAX_DEATH_MESSAGE_BYTES)).unwrap()
+        else {
+            panic!("valid death event must produce a notification");
+        };
+        assert!(serde_json::to_vec(&death).unwrap().len() < MAX_FRAME_BYTES);
+
+        let LocalEvent::Notification(advancement) = LocalEvent::player_advancement(
+            id,
+            &name,
+            &"\"".repeat(MAX_ADVANCEMENT_ID_BYTES),
+            &"\"".repeat(MAX_ADVANCEMENT_TITLE_BYTES),
+        )
+        .unwrap() else {
+            panic!("valid advancement event must produce a notification");
+        };
+        assert!(serde_json::to_vec(&advancement).unwrap().len() < MAX_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn death_and_advancement_are_local_only_with_stable_player_identity() {
+        timeout(Duration::from_secs(5), async {
+            let directory = private_tempdir();
+            let socket = directory.path().join(SOCKET_NAME);
+            let hub = hub();
+            let mut management = hub.subscribe();
+            let bridge = LocalEventBridge::start(directory.path(), hub.clone()).unwrap();
+            let mut peer = connect_only_peer(&socket).await;
+            let id = Uuid::from_u128(1);
+
+            hub.publish_local_player_death(id, "Alex", "Alex was slain by Zombie");
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"pumpkin:notification/players/death","params":[{"id":"00000000-0000-0000-0000-000000000001","name":"Alex","message":"Alex was slain by Zombie"}]}"#,
+                    "\n"
+                )
+            );
+
+            hub.publish_local_player_advancement(
+                id,
+                "Alex",
+                "minecraft:story/root",
+                "Minecraft",
+            );
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"pumpkin:notification/players/advancement","params":[{"id":"00000000-0000-0000-0000-000000000001","name":"Alex","advancement_id":"minecraft:story/root","title":"Minecraft"}]}"#,
+                    "\n"
+                )
+            );
+
+            assert!(matches!(
+                management.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
             bridge.shutdown().await;
         })
         .await

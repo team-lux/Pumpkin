@@ -644,6 +644,16 @@ impl PlayerAdvancement {
             );
 
             player.world().broadcast_editioned(&je_packet, &be_packet);
+
+            #[cfg(target_os = "linux")]
+            if let Some(server) = player.world().server.upgrade() {
+                server.management_hub.publish_local_player_advancement(
+                    player.gameprofile.id,
+                    &player.gameprofile.name,
+                    &advancement.id.to_string(),
+                    &display.get_title().get_text(),
+                );
+            }
         }
     }
 

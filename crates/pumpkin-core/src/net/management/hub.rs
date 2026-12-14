@@ -125,6 +125,30 @@ impl ManagementHub {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn publish_local_player_death(&self, id: uuid::Uuid, name: &str, message: &str) {
+        if self.local_sender.receiver_count() != 0
+            && let Ok(event) = LocalEvent::player_death(id, name, message)
+        {
+            let _ = self.local_sender.send(event);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_local_player_advancement(
+        &self,
+        id: uuid::Uuid,
+        name: &str,
+        advancement_id: &str,
+        title: &str,
+    ) {
+        if self.local_sender.receiver_count() != 0
+            && let Ok(event) = LocalEvent::player_advancement(id, name, advancement_id, title)
+        {
+            let _ = self.local_sender.send(event);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn publish_local_nation_chat(
         &self,
         nation_id: u64,

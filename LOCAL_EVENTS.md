@@ -76,6 +76,38 @@ the bridge closes the connection without truncating it or affecting gameplay.
 Clients that do not recognize the chat notification need an update before
 connecting to a chat-capable server.
 
+It also sends local-only `pumpkin:notification/players/death` with
+`params: [{"id":"<uuid>","name":"<player name>","message":"<death message>"}]`
+and `pumpkin:notification/players/advancement` with
+`params: [{"id":"<uuid>","name":"<player name>","advancement_id":"<advancement id>","title":"<title>"}]`.
+All fields are required. `id` and `name` are the player's game profile UUID and
+name, not a display name containing team or plugin formatting. `message` is the
+final player death message after plugin edits, and `title` is the English plain
+text of the announced advancement's title. `advancement_id` is the namespaced
+advancement identifier, for example `minecraft:story/root`.
+
+A death notification is published once for each player death whose message is
+broadcast in public chat. It uses the same `showDeathMessages` game rule as the
+public announcement, is skipped when a plugin cancels `PlayerDeathEvent`, and
+carries the final message after plugin edits. An advancement notification is
+published only when the advancement is announced in public chat: it needs
+display data, `announce_to_chat`, and the `showAdvancementMessages` game rule.
+Advancement grants that are not announced, including hidden or recipe
+advancements, are not published.
+
+For these two notifications, `name` must be nonempty, at most 256 UTF-8 bytes,
+and contain no control characters. `message`, `advancement_id`, and `title`
+must be nonempty and contain no control characters or `§`; they are limited to
+512, 256, and 128 UTF-8 bytes respectively. Those limits keep the largest
+escaping case inside the 2,048-byte frame limit including LF. If a death or
+advancement notification cannot meet these bounds, it is dropped without closing
+the stream or affecting gameplay. Neither notification is sent over the
+management WebSocket. Treat every text field as untrusted literal text.
+
+These two notifications are additions to the stream. A strict client that does
+not recognize them stops reading at the first one, so upgrade the consumer
+before the host starts publishing them, or deploy both sides together.
+
 WIT v0.2 plugins with the `management.nation-chat.publish` permission can publish
 `pumpkin:notification/chat/nation` with
 `params: [{"nation_id":<u64>,"sender":"<sender>","message":"<message>"}]`

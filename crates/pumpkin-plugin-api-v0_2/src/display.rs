@@ -1,8 +1,17 @@
-//! Display resources and transformation builders.
+//! Display resources, transformation builders, and runtime-only display creation.
+//!
+//! [`prepare`] creates one host-owned text, block, or item display without adding it to
+//! the world. Configure it through the type-specific resources reached from
+//! [`RuntimeDisplay::get_entity`], then `publish` it. The body is live-only: no save
+//! path writes it to chunk data, a chunk that stops being retained removes it, and
+//! dropping the handle or tearing down the plugin store removes the exact entity.
+//! Creation and removal fire no entity events. Recreate the body after a reload or a
+//! chunk unload; `is_alive` reports whether it still exists.
 
 pub use crate::wit::pumpkin::plugin::display::{
-    BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayTransformation, InteractionEntity,
-    ItemDisplayEntity, ItemDisplayMode, Quaternionf, TextAlignment, TextDisplayEntity, Vector3f,
+    BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayKind, DisplayTransformation,
+    InteractionEntity, ItemDisplayEntity, ItemDisplayMode, Quaternionf, RuntimeDisplay,
+    TextAlignment, TextDisplayEntity, Vector3f, prepare,
 };
 
 pub use crate::ext::display::{DisplayEntityExt, EntityDisplayExt, TextDisplayEntityExt};

@@ -1761,6 +1761,9 @@ pub struct Entity {
     pub push_impulse: AtomicCell<Vector3<f64>>,
     /// Set when an Entity is to be removed but could still be referenced
     pub removed: AtomicBool,
+    /// Live-only entity: never written to chunk data and removed when its chunk stops
+    /// being retained. Set by host-owned runtime bodies such as plugin displays.
+    pub runtime_only: AtomicBool,
     /// The last sent yaw value (encoded as u8) for change detection
     pub last_sent_yaw: AtomicU8,
     /// The last sent pitch value (encoded as u8) for change detection
@@ -2033,6 +2036,7 @@ impl Entity {
             sync_velocity: AtomicBool::new(false),
             push_impulse: AtomicCell::new(Vector3::default()),
             removed: AtomicBool::new(false),
+            runtime_only: AtomicBool::new(false),
             last_sent_yaw: AtomicU8::new(0),
             last_sent_pitch: AtomicU8::new(0),
             last_sent_head_yaw: AtomicU8::new(0),
@@ -5293,6 +5297,17 @@ impl Entity {
 
     pub fn is_alive(&self) -> bool {
         !self.is_removed()
+    }
+
+    /// Marks this entity as live-only: save paths skip it and a chunk that stops being
+    /// retained removes it.
+    pub fn mark_runtime_only(&self) {
+        self.runtime_only.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_runtime_only(&self) -> bool {
+        self.runtime_only.load(Ordering::Relaxed)
     }
 
     #[must_use]

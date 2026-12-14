@@ -1020,7 +1020,7 @@ impl World {
             let base_entity = entity.get_entity();
             if base_entity.is_removed()
                 || is_saved_as_passenger(entity.as_ref())
-                || is_core_slime(entity.as_ref())
+                || is_live_only(entity.as_ref())
             {
                 continue;
             }
@@ -6419,20 +6419,20 @@ impl World {
             return;
         }
         let mut entities_to_remove = Vec::new();
-        let mut core_candidates = Vec::new();
+        let mut guarded_candidates = Vec::new();
 
         self.entities.rcu(|current_entities| {
             entities_to_remove.clear();
-            core_candidates.clear();
+            guarded_candidates.clear();
             let mut new_entities = (**current_entities).clone();
             new_entities.retain(|entity| {
                 let pos = saved_chunk_pos(entity.as_ref());
                 if chunks_set.contains(&pos) {
-                    if is_core_slime(entity.as_ref()) {
-                        // Keep cores until the guarded removal below. A core published
-                        // after the candidate snapshot is not in this list, so that
-                        // removal cannot catch it.
-                        core_candidates.push(entity.clone());
+                    if is_live_only(entity.as_ref()) {
+                        // Keep live-only bodies until the guarded removal below. A body
+                        // published after the candidate snapshot is not in this list, so
+                        // that removal cannot catch it.
+                        guarded_candidates.push(entity.clone());
                         true
                     } else {
                         entities_to_remove.push(entity.clone());
@@ -6448,22 +6448,23 @@ impl World {
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
 
-        // Remove cores inside the same retention serialization as publication. The
-        // watcher entry guard holds the shard even when the key is absent, so retention
-        // cannot return between the decision and the exact-body removal. Tracker cleanup
-        // runs after the guard, keyed by this body's id, which is never reused.
-        for core in core_candidates {
-            let pos = saved_chunk_pos(core.as_ref());
+        // Remove live-only bodies inside the same retention serialization as
+        // publication. The watcher entry guard holds the shard even when the key is
+        // absent, so retention cannot return between the decision and the exact-body
+        // removal. Tracker cleanup runs after the guard, keyed by this body's id, which
+        // is never reused.
+        for candidate in guarded_candidates {
+            let pos = saved_chunk_pos(candidate.as_ref());
             let removed = self.level.with_chunk_retention(&pos, |retained| {
                 if retained {
                     return false;
                 }
                 self.entities.rcu(|current_entities| {
                     let mut new_entities = (**current_entities).clone();
-                    new_entities.retain(|entity| !Arc::ptr_eq(entity, &core));
+                    new_entities.retain(|entity| !Arc::ptr_eq(entity, &candidate));
                     new_entities
                 });
-                let base = core.get_entity();
+                let base = candidate.get_entity();
                 if base
                     .removal_reason
                     .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
@@ -6476,9 +6477,9 @@ impl World {
             if !removed {
                 continue;
             }
-            self.entity_tracker.remove_entity(core.as_ref(), self);
-            self.spawn_state.load().remove_entity(self, core.as_ref());
-            if let Some(mob) = core.get_mob() {
+            self.entity_tracker.remove_entity(candidate.as_ref(), self);
+            self.spawn_state.load().remove_entity(self, candidate.as_ref());
+            if let Some(mob) = candidate.get_mob() {
                 mob.get_mob_entity().finish_removal(mob);
             }
         }
@@ -9594,6 +9595,12 @@ fn is_core_slime(entity: &dyn EntityBase) -> bool {
         .cast_any()
         .downcast_ref::<crate::entity::mob::slime::SlimeEntity>()
         .is_some_and(crate::entity::mob::slime::SlimeEntity::is_core)
+}
+
+/// Live-only entities are never written to chunk data and are removed with their chunk
+/// when it stops being retained. This covers core hitboxes and host-owned display bodies.
+fn is_live_only(entity: &dyn EntityBase) -> bool {
+    entity.get_entity().is_runtime_only() || is_core_slime(entity)
 }
 
 fn saved_chunk_pos(entity: &dyn EntityBase) -> Vector2<i32> {

@@ -9,7 +9,7 @@ use pumpkin_util::math::vector3::Vector3;
 use crate::{
     pumpkin::plugin::{
         display::{
-            BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayTransformation, Host,
+            BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayTransformation,
             HostBlockDisplayEntity, HostDisplayEntity, HostInteractionEntity,
             HostItemDisplayEntity, HostTextDisplayEntity, InteractionEntity, ItemDisplayEntity,
             ItemDisplayMode, Quaternionf, TextAlignment, TextDisplayEntity, Vector3f,
@@ -26,8 +26,6 @@ use pumpkin_core::entity::decoration::display::{
     ItemDisplayEntity as InternalItemDisplayEntity, TextDisplayEntity as InternalTextDisplayEntity,
 };
 use pumpkin_wasm_host_common::state::PluginHostState;
-
-impl Host for PluginHostState {}
 
 const fn map_billboard_mode(mode: u8) -> BillboardMode {
     match mode {

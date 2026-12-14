@@ -1761,8 +1761,8 @@ pub struct Entity {
     pub push_impulse: AtomicCell<Vector3<f64>>,
     /// Set when an Entity is to be removed but could still be referenced
     pub removed: AtomicBool,
-    /// Live-only entity: never written to chunk data and removed when its chunk stops
-    /// being retained. Set by host-owned runtime bodies such as plugin displays.
+    /// Runtime-only entity: never written to chunk data and removed when its chunk
+    /// stops being retained. Set by host-owned runtime bodies such as plugin displays.
     pub runtime_only: AtomicBool,
     /// The last sent yaw value (encoded as u8) for change detection
     pub last_sent_yaw: AtomicU8,
@@ -5299,7 +5299,7 @@ impl Entity {
         !self.is_removed()
     }
 
-    /// Marks this entity as live-only: save paths skip it and a chunk that stops being
+    /// Marks this entity as runtime-only: save paths skip it and a chunk that stops being
     /// retained removes it.
     pub fn mark_runtime_only(&self) {
         self.runtime_only.store(true, Ordering::Relaxed);
@@ -6236,6 +6236,14 @@ impl Entity {
         passenger: Arc<dyn EntityBase>,
         force: bool,
     ) -> bool {
+        // Runtime-only bodies own their lifecycle and are never serialized. Refusing both
+        // roles keeps them from being written through a vehicle or stranding a passenger.
+        if self.is_runtime_only()
+            || vehicle.get_entity().is_runtime_only()
+            || passenger.get_entity().is_runtime_only()
+        {
+            return false;
+        }
         if !force && !vehicle.can_add_passenger(passenger.as_ref()) {
             return false;
         }
@@ -6411,6 +6419,14 @@ impl Entity {
         vehicle: Arc<dyn EntityBase>,
         passenger: Arc<dyn EntityBase>,
     ) {
+        // The silent boundary is used by loads and teleports; it refuses runtime-only
+        // bodies for the same reason as `add_passenger_with_force`.
+        if self.is_runtime_only()
+            || vehicle.get_entity().is_runtime_only()
+            || passenger.get_entity().is_runtime_only()
+        {
+            return;
+        }
         let passenger_entity = passenger.get_entity();
         if let Some(old_vehicle) = passenger_entity.get_vehicle() {
             if old_vehicle.get_entity().entity_id == self.entity_id {
@@ -6438,6 +6454,47 @@ impl Entity {
         drop(passengers);
     }
 
+    /// Clears passenger links in both directions without events or broadcasts.
+    ///
+    /// Used when an unpersisted body is removed without the normal discard path, which
+    /// would otherwise leave a removed entity in another vehicle's passenger list.
+    pub(crate) fn detach_passenger_links(&self) {
+        let vehicle = self
+            .vehicle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .and_then(|vehicle| vehicle.upgrade());
+        if let Some(vehicle) = vehicle {
+            vehicle
+                .get_entity()
+                .passengers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|passenger| passenger.get_entity().entity_id != self.entity_id);
+        }
+
+        let mut passengers = self
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for passenger in passengers.iter() {
+            let mut link = passenger
+                .get_entity()
+                .vehicle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if link
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|current| current.get_entity().entity_id == self.entity_id)
+            {
+                *link = None;
+            }
+        }
+        passengers.clear();
+    }
+
     fn write_passengers(&self, nbt: &mut NbtCompound) {
         let passengers = self
             .passengers
@@ -6447,7 +6504,9 @@ impl Entity {
         let passengers: Vec<NbtTag> = passengers
             .iter()
             .filter(|passenger| {
-                passenger.get_player().is_none() && !passenger.get_entity().is_removed()
+                passenger.get_player().is_none()
+                    && !passenger.get_entity().is_removed()
+                    && !passenger.get_entity().is_runtime_only()
             })
             .map(|passenger| {
                 let mut tag = NbtCompound::new();

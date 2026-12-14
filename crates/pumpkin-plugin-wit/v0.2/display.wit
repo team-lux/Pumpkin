@@ -192,6 +192,10 @@ interface display {
     /// means. Releasing a body never removes a different entity that reused the runtime
     /// id: ownership is checked against the exact entity instance and UUID.
     ///
+    /// Runtime bodies do not participate in passenger relationships: a mount is
+    /// refused when either side is a runtime body, so a body is never written through a
+    /// vehicle and a persistent passenger is never stranded on one.
+    ///
     /// No entity spawn event is fired for a body, and no entity-removal callback is
     /// delivered when the host removes it. World chunk events are unaffected. A guest
     /// that needs spawn admission must use `world.spawn-entity` instead, which creates
@@ -228,8 +232,9 @@ interface display {
         /// loading ticket; otherwise it returns a retryable error and releases the
         /// prepared body. Idempotent once published: later calls return ok without
         /// spawning again. Returns an error while another publication is in progress,
-        /// after the body was released, or when the spawn fails. A failed publication
-        /// releases the prepared body, so prepare a replacement.
+        /// after the body was released or removed before registration, or when the spawn
+        /// fails. A failed publication releases the prepared body, so prepare a
+        /// replacement.
         publish: async func() -> result<_, string>;
     }
 
@@ -242,7 +247,7 @@ interface display {
     /// displays have no physics or collision and cannot be pushed or take damage. This
     /// is supported in every dimension.
     ///
-    /// The body is marked live-only before it is returned. Creation does not fire an
+    /// The body is marked runtime-only before it is returned. Creation does not fire an
     /// entity spawn event, and neither the handle nor the store teardown writes the
     /// entity to chunk data. Keep the returned handle alive for as long as the display
     /// should exist: dropping it before publication discards the prepared entity, and

@@ -2,11 +2,12 @@
 //!
 //! [`prepare`] creates one host-owned text, block, or item display without adding it to
 //! the world. Configure it through the type-specific resources reached from
-//! [`RuntimeDisplay::get_entity`], then `publish` it. The body is live-only: no save
+//! [`RuntimeDisplay::get_entity`], then `publish` it. The body is runtime-only: no save
 //! path writes it to chunk data, a chunk that stops being retained removes it, and
 //! dropping the handle or tearing down the plugin store removes the exact entity.
-//! Creation and removal fire no entity events. Recreate the body after a reload or a
-//! chunk unload; `is_alive` reports whether it still exists.
+//! Runtime bodies cannot be a vehicle or a passenger, and their links are never
+//! serialized. Creation and removal fire no entity events. Recreate the body after a
+//! reload or a chunk unload; `is_alive` reports whether it still exists.
 
 pub use crate::wit::pumpkin::plugin::display::{
     BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayKind, DisplayTransformation,

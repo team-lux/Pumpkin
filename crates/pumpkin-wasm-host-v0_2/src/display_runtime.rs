@@ -10,10 +10,11 @@
 //! across the synchronous spawn in the blocking worker, never across the store's await
 //! or a guest callback, so reentrant callbacks cannot deadlock publication.
 //!
-//! The body is marked live-only: every world save path skips it, and a chunk that
-//! stops being retained removes it instead of writing it to chunk data. This mirrors
-//! the core hitbox lifecycle; no entity spawn or removal event is fired, and the guest
-//! observes removal through `is-alive`.
+//! The body is marked runtime-only: every world save path skips it, and a chunk that
+//! stops being retained removes it instead of writing it to chunk data. It cannot be a
+//! vehicle or a passenger, so nothing can serialize it through a vehicle or strand a
+//! persistent passenger on it. This mirrors the core hitbox lifecycle; no entity spawn
+//! or removal event is fired, and the guest observes removal through `is-alive`.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -43,6 +44,7 @@ const MAX_ABSOLUTE_COORDINATE: f64 = 30_000_000.0;
 enum SpawnOutcome {
     Published,
     Released,
+    Refused,
     Unavailable,
 }
 
@@ -268,10 +270,11 @@ impl HostRuntimeDisplayWithStore<PluginHostState> for HasSelf<PluginHostState> {
             }
         };
 
-        // `init_data_tracker` only writes synced data and `spawn_entity_non_save` fires
-        // no plugin event, so the blocking worker cannot re-enter the guest. Reentrant
-        // callbacks from the tick still run through the store executor while this future
-        // awaits, which is why the spawn runs off the accessor.
+        // `init_data_tracker` only writes synced data and `add_entity_silent` fires no
+        // plugin event; it also re-checks removal after insertion, so a concurrent guest
+        // removal cannot leave a registered body. Reentrant callbacks from the tick
+        // still run through the store executor while this future awaits, which is why
+        // the spawn runs off the accessor.
         //
         // The chunk guard makes checking and spawning one step. A publication that
         // starts after the guest's loaded probe but after the chunk stopped being
@@ -291,18 +294,25 @@ impl HostRuntimeDisplayWithStore<PluginHostState> for HasSelf<PluginHostState> {
             }
             let world = spawn_entity.get_entity().world.load_full();
             let chunk_pos = spawn_entity.get_entity().chunk_pos.load();
-            let published = world
+            let added = world
                 .level
                 .with_loaded_retained_chunk(&chunk_pos, || {
                     spawn_entity.init_data_tracker();
-                    world.spawn_entity_non_save(Arc::clone(&spawn_entity));
-                })
-                .is_some();
-            finalize_publication(&finalize, !published);
-            if published {
-                SpawnOutcome::Published
-            } else {
-                SpawnOutcome::Unavailable
+                    world.add_entity_silent(Arc::clone(&spawn_entity))
+                });
+            match added {
+                Some(true) => {
+                    finalize_publication(&finalize, false);
+                    SpawnOutcome::Published
+                }
+                Some(false) => {
+                    finalize_publication(&finalize, true);
+                    SpawnOutcome::Refused
+                }
+                None => {
+                    finalize_publication(&finalize, true);
+                    SpawnOutcome::Unavailable
+                }
             }
         })
         .await;
@@ -327,6 +337,9 @@ fn finish_publication(
         }
         Ok(SpawnOutcome::Released) => {
             Err("display body was released during publication".to_string())
+        }
+        Ok(SpawnOutcome::Refused) => {
+            Err("display body could not be registered; prepare a replacement".to_string())
         }
         Ok(SpawnOutcome::Unavailable) => Err(
             "display body chunk is not loaded or is unloading; retry when it is loaded".to_string(),

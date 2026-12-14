@@ -415,7 +415,9 @@ interface %world {
         get-pitch: func() -> f32;
         get-head-yaw: func() -> f32;
 
+        /// Moves within a world. A runtime-only entity cannot transfer to another world.
         teleport: async func(pos: position, world-ref: %world);
+        /// Moves within a world. A runtime-only entity cannot transfer to another world.
         teleport-with-rotation: async func(pos: position, yaw: f32, pitch: f32, world-ref: %world);
         set-velocity: func(velocity: position);
         get-velocity: func() -> position;
@@ -483,8 +485,11 @@ interface %world {
         get-nearby-entities: func(x: f64, y: f64, z: f64) -> list<entity>;
 
         get-vehicle: func() -> option<entity>;
+        /// Replaces this entity's vehicle; none dismounts. A runtime-only body cannot be
+        /// a vehicle or passenger: the mount is refused and the current vehicle is kept.
         set-vehicle: async func(vehicle: option<entity>);
         get-passengers: func() -> list<entity>;
+        /// Adds a passenger. Refused when either entity is runtime-only.
         add-passenger: async func(passenger: entity);
         remove-passenger: async func(passenger: entity);
         eject-passengers: async func();

@@ -57,7 +57,7 @@ use crate::{
     },
     command::client_suggestions,
     entity::{
-        Entity, EntityBase, RemovalReason,
+        Entity, EntityBase, RemovalReason, is_core_slime, is_unpersisted,
         player::Player,
         r#type::{load_entity_from_nbt, load_static_entity_from_nbt, self_and_passengers},
     },
@@ -9621,22 +9621,6 @@ fn saving_vehicle(entity: &dyn EntityBase) -> Option<Arc<dyn EntityBase>> {
 
 fn is_saved_as_passenger(entity: &dyn EntityBase) -> bool {
     saving_vehicle(entity).is_some()
-}
-
-/// Core slimes are disposable live-only hitboxes: never written to chunk data and not
-/// removed by a Peaceful difficulty sweep.
-fn is_core_slime(entity: &dyn EntityBase) -> bool {
-    entity
-        .cast_any()
-        .downcast_ref::<crate::entity::mob::slime::SlimeEntity>()
-        .is_some_and(crate::entity::mob::slime::SlimeEntity::is_core)
-}
-
-/// Unpersisted entities are never written to chunk data and are removed with their
-/// chunk when it stops being retained. This covers core hitboxes and host-owned display
-/// bodies.
-fn is_unpersisted(entity: &dyn EntityBase) -> bool {
-    entity.get_entity().is_runtime_only() || is_core_slime(entity)
 }
 
 fn saved_chunk_pos(entity: &dyn EntityBase) -> Vector2<i32> {

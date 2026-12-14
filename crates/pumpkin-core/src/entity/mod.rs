@@ -423,7 +423,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     /// Vanilla `Entity.canUsePortal(false)`: whether this entity may enter a portal.
     fn can_use_portal(&self) -> bool {
         let entity = self.get_entity();
-        if entity.is_removed() || entity.has_vehicle() {
+        if entity.is_removed() || entity.has_vehicle() || entity.is_runtime_only() {
             return false;
         }
         self.get_living_entity()
@@ -1394,6 +1394,21 @@ impl RemovalReason {
             Self::UnloadedToChunk => true,
         }
     }
+}
+
+/// Returns whether this entity is a disposable core hitbox rather than an ordinary slime.
+pub(crate) fn is_core_slime(entity: &dyn EntityBase) -> bool {
+    entity
+        .cast_any()
+        .downcast_ref::<mob::slime::SlimeEntity>()
+        .is_some_and(mob::slime::SlimeEntity::is_core)
+}
+
+/// Unpersisted entities are never written to chunk data and are removed with their
+/// chunk when it stops being retained. This covers core hitboxes and host-owned display
+/// bodies.
+pub(crate) fn is_unpersisted(entity: &dyn EntityBase) -> bool {
+    entity.get_entity().is_runtime_only() || is_core_slime(entity)
 }
 
 // IMPORTANT: have that 1 and not 0 because fetch_add returns previous value and 0 would be invalid
@@ -5001,6 +5016,8 @@ impl Entity {
         }
     }
 
+    /// Moves the entity. A runtime-only entity is refused a cross-world transfer and
+    /// stays in its current world.
     pub fn teleport(
         &self,
         position: Vector3<f64>,
@@ -5083,6 +5100,16 @@ impl Entity {
         pitch: Option<f32>,
         as_passenger: bool,
     ) -> Option<Arc<dyn EntityBase>> {
+        // A runtime-only body is never written to chunk data; recreating it in another
+        // world from NBT would silently make it persistent. Refuse before any mutation.
+        if self.is_runtime_only() {
+            tracing::debug!(
+                entity_id = self.entity_id,
+                "Refusing cross-world transfer of a runtime-only entity"
+            );
+            return None;
+        }
+
         if self.is_removed()
             || self.entity_type == &EntityType::PLAYER
             || self.entity_type == &EntityType::ENDER_DRAGON
@@ -6209,6 +6236,15 @@ impl Entity {
         }
     }
 
+    /// Whether this entity may be attached to `vehicle`. `None` always admits clearing
+    /// the current vehicle; a runtime-only body cannot be a vehicle or a passenger.
+    #[must_use]
+    pub fn can_set_vehicle(&self, vehicle: Option<&dyn EntityBase>) -> bool {
+        vehicle.is_none_or(|vehicle| {
+            !self.is_runtime_only() && !vehicle.get_entity().is_runtime_only()
+        })
+    }
+
     pub fn add_passenger(
         &self,
         vehicle: Arc<dyn EntityBase>,
@@ -6506,7 +6542,7 @@ impl Entity {
             .filter(|passenger| {
                 passenger.get_player().is_none()
                     && !passenger.get_entity().is_removed()
-                    && !passenger.get_entity().is_runtime_only()
+                    && !is_unpersisted(passenger.as_ref())
             })
             .map(|passenger| {
                 let mut tag = NbtCompound::new();

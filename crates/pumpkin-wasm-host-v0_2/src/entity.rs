@@ -891,10 +891,17 @@ async fn teleport_entity(
         let entity = state.get(&entity)?.clone();
         Ok((entity, world))
     })?;
-    if entity.get_player().is_none() && !Arc::ptr_eq(&entity.get_entity().world.load(), &world) {
-        return Err(wasmtime::Error::msg(
-            "Cross-world teleport is not supported for non-player entities",
-        ));
+    if !Arc::ptr_eq(&entity.get_entity().world.load(), &world) {
+        if entity.get_entity().is_runtime_only() {
+            return Err(wasmtime::Error::msg(
+                "Cross-world teleport is not supported for runtime-only entities",
+            ));
+        }
+        if entity.get_player().is_none() {
+            return Err(wasmtime::Error::msg(
+                "Cross-world teleport is not supported for non-player entities",
+            ));
+        }
     }
     let pos = Vector3::new(pos.0, pos.1, pos.2);
     run_blocking(accessor, move || entity.teleport(pos, yaw, pitch, world)).await
@@ -958,6 +965,12 @@ impl HostEntityWithStore<PluginHostState> for HasSelf<PluginHostState> {
             Ok((entity, vehicle))
         })?;
         run_blocking(accessor, move || {
+            if !entity
+                .get_entity()
+                .can_set_vehicle(vehicle.as_deref())
+            {
+                return;
+            }
             if let Some(current_vehicle) = entity.get_entity().get_vehicle() {
                 current_vehicle
                     .get_entity()

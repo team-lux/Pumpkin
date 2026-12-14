@@ -765,6 +765,13 @@ impl crate::pumpkin::plugin::world::HostEntityWithStore<PluginHostState>
             (entity, world, active_plugin(state)?)
         };
         let pos = Vector3::new(pos.0, pos.1, pos.2);
+        if entity.get_entity().is_runtime_only()
+            && !Arc::ptr_eq(&entity.get_entity().world.load(), &world)
+        {
+            return Err(wasmtime::Error::msg(
+                "Cross-world teleport is not supported for runtime-only entities",
+            ));
+        }
         plugin
             .store
             .pump_blocking(&mut host, move || entity.teleport(pos, None, None, world))
@@ -802,6 +809,12 @@ impl crate::pumpkin::plugin::world::HostEntityWithStore<PluginHostState>
         plugin
             .store
             .pump_blocking(&mut host, move || {
+                if !entity
+                    .get_entity()
+                    .can_set_vehicle(vehicle.as_deref())
+                {
+                    return;
+                }
                 if let Some(current_vehicle) = entity.get_entity().get_vehicle() {
                     current_vehicle
                         .get_entity()

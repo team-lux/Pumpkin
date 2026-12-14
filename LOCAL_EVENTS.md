@@ -108,6 +108,44 @@ These two notifications are additions to the stream. A strict client that does
 not recognize them stops reading at the first one, so upgrade the consumer
 before the host starts publishing them, or deploy both sides together.
 
+It also sends local-only `pumpkin:notification/commands/dispatched` with
+`params: [{"source":"player","id":"<uuid>","name":"<player name>","command":"<command>"}]`
+for a player command and `params: [{"source":"console","command":"<command>"}]`
+for a console command. The console form omits `id` and `name`. A player
+notification is published after `PlayerCommandPreprocessEvent` passes without
+cancellation and the command dispatcher has been invoked. A console
+notification is published after `ServerCommandEvent` passes without
+cancellation and the dispatcher has been invoked; this covers commands typed at
+stdin, the server terminal, and the local console-command socket. The
+notification reports that dispatch was attempted, not that the command
+succeeded or matched. Commands from command blocks, signs, datapacks, and
+plugins are not published, so this is not a complete command record.
+
+`command` carries only the command root: the first whitespace-separated token
+of the text handed to the dispatcher after plugin edits. It keeps any leading
+slashes the dispatcher received, so a double-slash command appears as `//set`.
+All arguments are discarded before the notification is built. If the dispatched
+text had at least one further token, the root is followed by the exact marker
+` [arguments omitted]`; a bare command is published as its root with no marker.
+For example, `/execute run nc <message>` is published as
+`execute [arguments omitted]` and a private nation-chat message never appears.
+This rule is independent of command names and aliases, so nested wrappers,
+namespaced forms, and plugin rewrites of the command text cannot expose
+arguments. `source` is the literal `"player"` or `"console"`. `id` and `name`
+are the player's game profile UUID and name.
+
+The published `command` must be nonempty, contain no control characters, and be
+at most 512 UTF-8 bytes; `name` must be nonempty, at most 256 UTF-8 bytes, and
+contain no control characters. Those limits keep the largest escaping case
+inside the 2,048-byte frame limit including LF. If a command notification cannot
+meet these bounds or fit the frame limit, it is dropped without closing the
+stream or affecting gameplay. It is not sent over the management WebSocket.
+Treat every text field as untrusted literal text.
+
+This notification is an addition to the stream. A strict client that does not
+recognize it stops reading at the first one, so upgrade the consumer before the
+host starts publishing it, or deploy both sides together.
+
 WIT v0.2 plugins with the `management.nation-chat.publish` permission can publish
 `pumpkin:notification/chat/nation` with
 `params: [{"nation_id":<u64>,"sender":"<sender>","message":"<message>"}]`

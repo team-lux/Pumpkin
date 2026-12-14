@@ -904,6 +904,8 @@ pub(crate) async fn process_console_command_locked(server: &Arc<Server>, command
         &command::CommandSender::Console.into_source(server),
         command,
     );
+    #[cfg(target_os = "linux")]
+    server.management_hub.publish_local_console_command(command);
     true
 }
 

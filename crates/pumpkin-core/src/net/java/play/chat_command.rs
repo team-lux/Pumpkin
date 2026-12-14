@@ -68,6 +68,13 @@ impl JavaClient {
                     &command,
                 );
 
+                #[cfg(target_os = "linux")]
+                server.management_hub.publish_local_player_command(
+                    player.gameprofile.id,
+                    &player.gameprofile.name,
+                    &command,
+                );
+
                 if server.advanced_config.commands.log_console {
                     info!(
                         "Player ({}): executed command /{}",

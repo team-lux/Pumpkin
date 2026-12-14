@@ -149,6 +149,24 @@ impl ManagementHub {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn publish_local_player_command(&self, id: uuid::Uuid, name: &str, command: &str) {
+        if self.local_sender.receiver_count() != 0
+            && let Ok(event) = LocalEvent::player_command(id, name, command)
+        {
+            let _ = self.local_sender.send(event);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_local_console_command(&self, command: &str) {
+        if self.local_sender.receiver_count() != 0
+            && let Ok(event) = LocalEvent::console_command(command)
+        {
+            let _ = self.local_sender.send(event);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn publish_local_nation_chat(
         &self,
         nation_id: u64,

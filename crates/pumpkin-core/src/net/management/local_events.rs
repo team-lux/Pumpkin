@@ -42,6 +42,8 @@ const MAX_PLAYER_NAME_BYTES: usize = 256;
 const MAX_DEATH_MESSAGE_BYTES: usize = 512;
 const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
 const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
+const MAX_COMMAND_BYTES: usize = 512;
+const COMMAND_ARGUMENTS_OMITTED: &str = " [arguments omitted]";
 const MAX_FRAME_BYTES: usize = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CHAT_FRAME_BYTES: usize = 32 * 1024;
@@ -102,6 +104,14 @@ enum EventParams {
         name: String,
         advancement_id: String,
         title: String,
+    },
+    CommandDispatched {
+        source: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        command: String,
     },
 }
 
@@ -178,6 +188,43 @@ impl LocalEvent {
         }))
     }
 
+    pub(super) fn player_command(
+        id: Uuid,
+        name: &str,
+        command: &str,
+    ) -> Result<Self, &'static str> {
+        let command = command_summary(command).ok_or("invalid player command event")?;
+        if !is_valid_player_name(name) {
+            return Err("invalid player command event");
+        }
+
+        Ok(Self::Notification(Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/commands/dispatched",
+            params: Some([EventParams::CommandDispatched {
+                source: "player",
+                id: Some(id),
+                name: Some(name.to_owned()),
+                command,
+            }]),
+        }))
+    }
+
+    pub(super) fn console_command(command: &str) -> Result<Self, &'static str> {
+        let command = command_summary(command).ok_or("invalid console command event")?;
+
+        Ok(Self::Notification(Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/commands/dispatched",
+            params: Some([EventParams::CommandDispatched {
+                source: "console",
+                id: None,
+                name: None,
+                command,
+            }]),
+        }))
+    }
+
     pub(super) fn nation_chat(
         nation_id: u64,
         sender: &str,
@@ -220,6 +267,27 @@ fn is_valid_event_text(text: &str, max_bytes: usize) -> bool {
         && !text
             .chars()
             .any(|character| character.is_control() || character == '§')
+}
+
+/// Reduces a dispatched command to its root token, dropping every argument.
+///
+/// Wrapper arguments can hold private text, for example `execute run nc <message>`,
+/// so only the first whitespace-separated token is published.
+fn command_summary(command: &str) -> Option<String> {
+    let mut tokens = command.split_whitespace();
+    let root = tokens.next()?;
+    let summary = if tokens.next().is_some() {
+        format!("{root}{COMMAND_ARGUMENTS_OMITTED}")
+    } else {
+        root.to_owned()
+    };
+    is_valid_command(&summary).then_some(summary)
+}
+
+fn is_valid_command(command: &str) -> bool {
+    !command.is_empty()
+        && command.len() <= MAX_COMMAND_BYTES
+        && !command.chars().any(char::is_control)
 }
 
 pub struct LocalEventBridge {
@@ -1847,6 +1915,162 @@ mod tests {
                 line,
                 concat!(
                     r#"{"jsonrpc":"2.0","method":"pumpkin:notification/players/advancement","params":[{"id":"00000000-0000-0000-0000-000000000001","name":"Alex","advancement_id":"minecraft:story/root","title":"Minecraft"}]}"#,
+                    "\n"
+                )
+            );
+
+            assert!(matches!(
+                management.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            bridge.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn command_events_publish_only_the_root_name() {
+        let id = Uuid::from_u128(1);
+        let event = |command: &str| {
+            let LocalEvent::Notification(notification) =
+                LocalEvent::player_command(id, "Alex", command).unwrap()
+            else {
+                panic!("valid player command must produce a notification");
+            };
+            serde_json::to_string(&notification).unwrap()
+        };
+
+        assert_eq!(
+            event("/execute run nc secret"),
+            r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"player","id":"00000000-0000-0000-0000-000000000001","name":"Alex","command":"/execute [arguments omitted]"}]}"#
+        );
+        assert_eq!(
+            event("lux-nations-internal-chat secret"),
+            r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"player","id":"00000000-0000-0000-0000-000000000001","name":"Alex","command":"lux-nations-internal-chat [arguments omitted]"}]}"#
+        );
+        assert_eq!(
+            event("help"),
+            r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"player","id":"00000000-0000-0000-0000-000000000001","name":"Alex","command":"help"}]}"#
+        );
+
+        let LocalEvent::Notification(console) = LocalEvent::console_command("say hi").unwrap()
+        else {
+            panic!("valid console command must produce a notification");
+        };
+        assert_eq!(
+            serde_json::to_string(&console).unwrap(),
+            r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"console","command":"say [arguments omitted]"}]}"#
+        );
+    }
+
+    #[test]
+    fn command_events_reject_invalid_or_oversized_text() {
+        let id = Uuid::from_u128(1);
+        assert_eq!(
+            LocalEvent::player_command(id, "Alex", "").err(),
+            Some("invalid player command event")
+        );
+        assert_eq!(
+            LocalEvent::player_command(id, "Alex", "   ").err(),
+            Some("invalid player command event")
+        );
+        assert_eq!(
+            LocalEvent::player_command(id, "Alex", "say\u{7}hello").err(),
+            Some("invalid player command event")
+        );
+        assert_eq!(
+            LocalEvent::player_command(id, "", "say hi").err(),
+            Some("invalid player command event")
+        );
+        assert_eq!(
+            LocalEvent::console_command("").err(),
+            Some("invalid console command event")
+        );
+        assert_eq!(
+            LocalEvent::console_command("say\u{7}hello").err(),
+            Some("invalid console command event")
+        );
+        assert_eq!(
+            LocalEvent::console_command(&"x".repeat(MAX_COMMAND_BYTES + 1)).err(),
+            Some("invalid console command event")
+        );
+    }
+
+    #[test]
+    fn command_worst_cases_fit_one_frame() {
+        let id = Uuid::from_u128(1);
+        let name = "\"".repeat(MAX_PLAYER_NAME_BYTES);
+        let bare = "\"".repeat(MAX_COMMAND_BYTES);
+        let with_arguments = format!(
+            "{} argument",
+            "\"".repeat(MAX_COMMAND_BYTES - COMMAND_ARGUMENTS_OMITTED.len())
+        );
+
+        let LocalEvent::Notification(player) =
+            LocalEvent::player_command(id, &name, &bare).unwrap()
+        else {
+            panic!("valid player command must produce a notification");
+        };
+        assert!(serde_json::to_vec(&player).unwrap().len() < MAX_FRAME_BYTES);
+
+        let LocalEvent::Notification(player) =
+            LocalEvent::player_command(id, &name, &with_arguments).unwrap()
+        else {
+            panic!("valid player command must produce a notification");
+        };
+        assert!(serde_json::to_vec(&player).unwrap().len() < MAX_FRAME_BYTES);
+
+        let LocalEvent::Notification(console) =
+            LocalEvent::console_command(&with_arguments).unwrap()
+        else {
+            panic!("valid console command must produce a notification");
+        };
+        assert!(serde_json::to_vec(&console).unwrap().len() < MAX_FRAME_BYTES);
+    }
+
+    #[tokio::test]
+    async fn commands_are_local_only_and_never_carry_arguments() {
+        timeout(Duration::from_secs(5), async {
+            let directory = private_tempdir();
+            let socket = directory.path().join(SOCKET_NAME);
+            let hub = hub();
+            let mut management = hub.subscribe();
+            let bridge = LocalEventBridge::start(directory.path(), hub.clone()).unwrap();
+            let mut peer = connect_only_peer(&socket).await;
+            let id = Uuid::from_u128(1);
+
+            hub.publish_local_player_command(id, "Alex", "/execute run nc secret");
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"player","id":"00000000-0000-0000-0000-000000000001","name":"Alex","command":"/execute [arguments omitted]"}]}"#,
+                    "\n"
+                )
+            );
+            assert!(!line.contains("secret"));
+
+            hub.publish_local_console_command("say hi");
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"console","command":"say [arguments omitted]"}]}"#,
+                    "\n"
+                )
+            );
+
+            hub.publish_local_player_command(id, "Alex", &"x".repeat(MAX_COMMAND_BYTES + 1));
+            hub.publish_local_console_command("stop");
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"pumpkin:notification/commands/dispatched","params":[{"source":"console","command":"stop"}]}"#,
                     "\n"
                 )
             );

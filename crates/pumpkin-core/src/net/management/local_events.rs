@@ -43,6 +43,8 @@ const MAX_DEATH_MESSAGE_BYTES: usize = 512;
 const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
 const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
 const MAX_COMMAND_BYTES: usize = 512;
+const MAX_NATION_ACTION_TEXT_BYTES: usize = 256;
+const MAX_NATION_ACTION_KIND_BYTES: usize = 64;
 const COMMAND_ARGUMENTS_OMITTED: &str = " [arguments omitted]";
 const MAX_FRAME_BYTES: usize = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -93,6 +95,13 @@ enum EventParams {
         nation_id: u64,
         sender: String,
         message: String,
+    },
+    NationAction {
+        nation: String,
+        actor: String,
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     PlayerDeath {
         id: Uuid,
@@ -252,6 +261,39 @@ impl LocalEvent {
         let encoded = serde_json::to_vec(&notification).map_err(|_| "invalid nation-chat event")?;
         if encoded.len() + 1 > MAX_FRAME_BYTES {
             return Err("nation-chat event exceeds local event frame limit");
+        }
+        Ok(Self::Notification(notification))
+    }
+
+    pub(super) fn nation_action(
+        nation: &str,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        if !is_valid_event_text(nation, MAX_NATION_ACTION_TEXT_BYTES)
+            || !is_valid_event_text(actor, MAX_NATION_ACTION_TEXT_BYTES)
+            || !is_valid_event_text(action, MAX_NATION_ACTION_KIND_BYTES)
+            || target
+                .is_some_and(|target| !is_valid_event_text(target, MAX_NATION_ACTION_TEXT_BYTES))
+        {
+            return Err("invalid nation-action event");
+        }
+
+        let notification = Notification {
+            jsonrpc: JSON_RPC_VERSION,
+            method: "pumpkin:notification/nations/action",
+            params: Some([EventParams::NationAction {
+                nation: nation.to_owned(),
+                actor: actor.to_owned(),
+                action: action.to_owned(),
+                target: target.map(str::to_owned),
+            }]),
+        };
+        let encoded =
+            serde_json::to_vec(&notification).map_err(|_| "invalid nation-action event")?;
+        if encoded.len() + 1 > MAX_FRAME_BYTES {
+            return Err("nation-action event exceeds local event frame limit");
         }
         Ok(Self::Notification(notification))
     }
@@ -1677,6 +1719,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nation_action_validation_bounds_the_serialized_frame() {
+        let valid = LocalEvent::nation_action("North", "Alex", "invite", Some("Sam")).unwrap();
+        let LocalEvent::Notification(notification) = valid else {
+            panic!("valid nation action must produce a notification");
+        };
+        assert_eq!(notification.method, "pumpkin:notification/nations/action");
+        let json = serde_json::to_vec(&notification).unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(event["params"][0]["nation"], "North");
+        assert_eq!(event["params"][0]["actor"], "Alex");
+        assert_eq!(event["params"][0]["action"], "invite");
+        assert_eq!(event["params"][0]["target"], "Sam");
+
+        let without_target = LocalEvent::nation_action("North", "Alex", "disband", None).unwrap();
+        let LocalEvent::Notification(notification) = without_target else {
+            panic!("valid nation action must produce a notification");
+        };
+        let json = serde_json::to_vec(&notification).unwrap();
+        let event: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(event["params"][0].get("target").is_none());
+
+        for (nation, actor, action, target) in [
+            ("", "Alex", "invite", None),
+            ("North", "", "invite", None),
+            ("North", "Alex", "", None),
+            ("North", "Alex", "invite", Some("")),
+            ("bad\nnation", "Alex", "invite", None),
+            ("North", "bad\nactor", "invite", None),
+            ("North", "Alex", "bad\naction", None),
+            ("North", "Alex", "invite", Some("bad\ntarget")),
+            ("§cNorth", "Alex", "invite", None),
+            ("North", "Alex", "§cinvite", None),
+        ] {
+            assert_eq!(
+                LocalEvent::nation_action(nation, actor, action, target).err(),
+                Some("invalid nation-action event"),
+                "{nation:?} {actor:?} {action:?} {target:?}"
+            );
+        }
+
+        let over_text = "a".repeat(MAX_NATION_ACTION_TEXT_BYTES + 1);
+        let over_kind = "a".repeat(MAX_NATION_ACTION_KIND_BYTES + 1);
+        assert_eq!(
+            LocalEvent::nation_action(&over_text, "Alex", "invite", None).err(),
+            Some("invalid nation-action event")
+        );
+        assert_eq!(
+            LocalEvent::nation_action("North", &over_text, "invite", None).err(),
+            Some("invalid nation-action event")
+        );
+        assert_eq!(
+            LocalEvent::nation_action("North", "Alex", &over_kind, None).err(),
+            Some("invalid nation-action event")
+        );
+        assert_eq!(
+            LocalEvent::nation_action("North", "Alex", "invite", Some(&over_text)).err(),
+            Some("invalid nation-action event")
+        );
+
+        let escaped = "\"".repeat(MAX_NATION_ACTION_TEXT_BYTES);
+        let kind = "\"".repeat(MAX_NATION_ACTION_KIND_BYTES);
+        let LocalEvent::Notification(event) =
+            LocalEvent::nation_action(&escaped, &escaped, &kind, Some(&escaped)).unwrap()
+        else {
+            panic!("valid nation action must produce a notification");
+        };
+        let encoded = serde_json::to_vec(&event).unwrap();
+        assert!(encoded.len() < MAX_FRAME_BYTES);
+    }
+
     #[tokio::test]
     async fn inbound_frame_reader_rejects_oversized_frames() {
         let (mut writer, reader) = UnixStream::pair().unwrap();
@@ -2106,6 +2219,50 @@ mod tests {
         let event: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(event["method"], "pumpkin:notification/chat/nation");
         assert_eq!(event["params"][0]["nation_id"], u64::MAX);
+        assert!(matches!(
+            management.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn nation_action_is_local_only_and_omits_absent_target() {
+        let directory = private_tempdir();
+        let socket = directory.path().join(SOCKET_NAME);
+        let hub = hub();
+        let mut management = hub.subscribe();
+        assert_eq!(
+            hub.publish_local_nation_action("North", "Alex", "invite", None),
+            Err("no local event subscribers")
+        );
+        let bridge = LocalEventBridge::start(directory.path(), hub.clone()).unwrap();
+        let mut peer = connect_only_peer(&socket).await;
+
+        hub.publish_local_nation_action("North", "Alex", "invite", None)
+            .unwrap();
+        let mut line = String::new();
+        peer.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"jsonrpc":"2.0","method":"pumpkin:notification/nations/action","params":[{"nation":"North","actor":"Alex","action":"invite"}]}"#,
+                "\n"
+            )
+        );
+
+        hub.publish_local_nation_action("North", "Alex", "kick", Some("Sam"))
+            .unwrap();
+        line.clear();
+        peer.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"jsonrpc":"2.0","method":"pumpkin:notification/nations/action","params":[{"nation":"North","actor":"Alex","action":"kick","target":"Sam"}]}"#,
+                "\n"
+            )
+        );
+
         assert!(matches!(
             management.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)

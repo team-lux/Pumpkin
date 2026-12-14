@@ -158,9 +158,25 @@ frame that exceeds 2,048 bytes including LF. A successful call means best-effort
 acceptance by the bounded event stream, not delivery; missing subscribers, lag,
 or a slow reader can lose the event.
 
+The same permission and SDK resource can publish
+`pumpkin:notification/nations/action` with
+`params: [{"nation":"<nation>","actor":"<actor>","action":"<action>"}]`, adding
+`"target":"<target>"` only when a target is supplied, through
+`server.publish_nation_action(nation, actor, action, target)`. This notification
+is local-only and is not sent over the management WebSocket. `action` is an open,
+bounded identifier chosen by the plugin, for example `invite`, not a closed enum.
+The WIT host rejects an empty or control-bearing field, `§` in any field, `nation`,
+`actor`, or `target` over 256 UTF-8 bytes, and `action` over 64 UTF-8 bytes. Those
+bounds keep the largest escaped frame inside the 2,048-byte limit including LF.
+Success has the same best-effort meaning as nation chat.
+
 The permission check applies only to this WIT v0.2 host call. Legacy native Rust
 ABI plugins are fully trusted and have full server access; they are outside this
 WIT permission boundary and are not restricted by this permission.
+
+The nation-action notification is an addition to the stream. A strict client that
+does not recognize it stops reading at the first one, so upgrade the consumer
+before the host starts publishing it, or deploy both sides together.
 
 This is a live, best-effort stream. The client sees only events published after
 it has been accepted and authenticated; in particular, a client can miss

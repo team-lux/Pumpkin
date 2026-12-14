@@ -68,7 +68,7 @@ pub const SYS_INFO_OS: &str = "sys.info.os";
 /// Allows the plugin to initiate a server shutdown.
 pub const SERVER_SHUTDOWN: &str = "server.shutdown";
 
-/// Allows publishing nation-chat events to the local management event stream.
+/// Allows publishing nation-chat and nation-action events to the local management event stream.
 pub const MANAGEMENT_NATION_CHAT_PUBLISH: &str = "management.nation-chat.publish";
 
 #[must_use]
@@ -109,9 +109,9 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
         SYS_INFO_RAM => Some("Allows the plugin to read RAM information."),
         SYS_INFO_OS => Some("Allows the plugin to read OS information."),
         SERVER_SHUTDOWN => Some("Allows the plugin to initiate a server shutdown."),
-        MANAGEMENT_NATION_CHAT_PUBLISH => {
-            Some("Allows publishing nation-chat events to the local management event stream.")
-        }
+        MANAGEMENT_NATION_CHAT_PUBLISH => Some(
+            "Allows publishing nation-chat and nation-action events to the local management event stream.",
+        ),
         p if p.starts_with(SYS_ENV_PREFIX) => {
             Some("Allows the plugin to read specific environment variables.")
         }

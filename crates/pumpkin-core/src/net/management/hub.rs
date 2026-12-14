@@ -183,6 +183,24 @@ impl ManagementHub {
             .map_err(|_| "no local event subscribers")
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn publish_local_nation_action(
+        &self,
+        nation: &str,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let event = LocalEvent::nation_action(nation, actor, action, target)?;
+        if self.local_sender.receiver_count() == 0 {
+            return Err("no local event subscribers");
+        }
+        self.local_sender
+            .send(event)
+            .map(|_| ())
+            .map_err(|_| "no local event subscribers")
+    }
+
     fn broadcast(&self, notification: &RpcNotification) {
         if self.sender.receiver_count() == 0 {
             return;

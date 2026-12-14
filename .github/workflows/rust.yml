@@ -160,7 +160,7 @@ jobs:
         with:
           python-version: "3.x"
       - run: rustup update ${{ env.CI_RUST_TOOLCHAIN_VER }} && rustup default ${{ env.CI_RUST_TOOLCHAIN_VER }}
-      # The guest SDK tests build a fixture component for this target
+      # The guest SDK and mailbox ABI tests build fixtures for this target.
       - run: rustup target add wasm32-wasip3
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
@@ -170,6 +170,12 @@ jobs:
         run: >-
           python .github/scripts/ci_packages.py run --
           cargo nextest run --verbose --no-tests=pass
+      - name: Test v0.2 mailbox ABI
+        if: >-
+          runner.os == 'Linux' &&
+          (contains(fromJSON(env.CI_AFFECTED_PACKAGES), 'pumpkin-wasm-host') ||
+          contains(fromJSON(env.CI_AFFECTED_PACKAGES), 'pumpkin-plugin-api-v0_2'))
+        run: cargo test --locked -p pumpkin-wasm-host --features v0_2 --test mailbox_abi
       - name: Test affected package documentation
         run: >-
           python .github/scripts/ci_packages.py run --

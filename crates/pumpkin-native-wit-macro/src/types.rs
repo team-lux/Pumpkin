@@ -167,6 +167,16 @@ impl TypeInfo {
     }
 }
 
+pub fn resolve_alias(resolve: &Resolve, mut ty: Type) -> Type {
+    while let Type::Id(id) = ty {
+        match &resolve.types[id].kind {
+            TypeDefKind::Type(inner) => ty = *inner,
+            _ => break,
+        }
+    }
+    ty
+}
+
 pub fn dealias_id(resolve: &Resolve, mut id: TypeId) -> TypeId {
     while let TypeDefKind::Type(Type::Id(inner)) = resolve.types[id].kind {
         id = inner;

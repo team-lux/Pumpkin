@@ -54,6 +54,7 @@ fn bindgen_impl(input: TokenStream2) -> Result<TokenStream2> {
         concurrent: config.concurrent,
         default_import: config.default_import,
         imports: config.imports,
+        list_preflights: config.list_preflights,
     };
 
     let mut code = opts
@@ -83,6 +84,7 @@ struct BindgenConfig {
     concurrent: bool,
     default_import: ImportMode,
     imports: HashMap<String, ImportMode>,
+    list_preflights: HashMap<String, String>,
 }
 
 impl Parse for BindgenConfig {
@@ -96,6 +98,7 @@ impl Parse for BindgenConfig {
         let mut concurrent = false;
         let mut default_import = ImportMode::default();
         let mut imports = HashMap::new();
+        let mut list_preflights = HashMap::new();
 
         while !content.is_empty() {
             let key: Ident = content.parse()?;
@@ -140,6 +143,19 @@ impl Parse for BindgenConfig {
                         }
                     }
                 }
+                "list_preflights" => {
+                    let inner;
+                    braced!(inner in content);
+                    while !inner.is_empty() {
+                        let name = inner.parse::<LitStr>()?.value();
+                        inner.parse::<Token![:]>()?;
+                        let path = quote_path(&inner.parse::<syn::Path>()?);
+                        list_preflights.insert(name, path);
+                        if !inner.is_empty() {
+                            inner.parse::<Token![,]>()?;
+                        }
+                    }
+                }
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
@@ -166,6 +182,7 @@ impl Parse for BindgenConfig {
             concurrent,
             default_import,
             imports,
+            list_preflights,
         })
     }
 }

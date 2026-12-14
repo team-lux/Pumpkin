@@ -7,4 +7,41 @@ interface ipc {
     /// The message is transferred by value. The call may suspend while the
     /// recipient runs or waits on host work.
     send-ipc-message: async func(recipient: plugin-id, message: ipc-message) -> result<result<ipc-message, string>>;
+
+    record mailbox-message {
+        sender: plugin-id,
+        message: ipc-message,
+    }
+
+    enum mailbox-error {
+        /// The registry was contended. Nothing changed; retry later.
+        busy,
+        /// The caller's load does not support this operation in its current state.
+        caller-unavailable,
+        /// The recipient is absent, inactive, or has not opted in.
+        recipient-unavailable,
+        /// The caller has not registered its own mailbox before polling it.
+        not-registered,
+        /// A plugin ID is empty, exceeds 256 bytes, or is not UTF-8.
+        invalid-plugin-id,
+        message-too-large,
+        full,
+    }
+
+    /// Opts this load into receiving posts from active plugins. May be called
+    /// during on-load; the mailbox becomes reachable once loading succeeds.
+    /// Calling again preserves queued messages.
+    register-mailbox: func() -> result<_, mailbox-error>;
+
+    /// Enqueues bytes without invoking the recipient. Success means queued, not delivered.
+    /// Both plugins must be active. `recipient` is the exact plugin name encoded
+    /// as 1 to 256 UTF-8 bytes.
+    /// Each mailbox holds at most 64 messages of up to 16 KiB each. Full mailboxes
+    /// reject new posts.
+    post-message: func(recipient: list<u8>, message: ipc-message) -> result<_, mailbox-error>;
+
+    /// Removes the oldest message from this active load's own mailbox, or returns
+    /// none if empty. The host supplies the sender from the posting plugin's identity.
+    /// Unloading either plugin discards its pending messages. There is no persistence.
+    poll-message: func() -> result<option<mailbox-message>, mailbox-error>;
 }

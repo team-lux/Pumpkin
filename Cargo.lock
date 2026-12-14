@@ -3411,6 +3411,7 @@ dependencies = [
 name = "pumpkin-wasm-host"
 version = "0.2.2+26.3-26.70"
 dependencies = [
+ "pumpkin-config",
  "pumpkin-core",
  "pumpkin-native-wit",
  "pumpkin-plugin-runtime",

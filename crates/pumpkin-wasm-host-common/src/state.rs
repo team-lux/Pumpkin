@@ -10,7 +10,7 @@ use wasmtime_wasi_http::{
 };
 
 use crate::plugin::WasmPlugin;
-use pumpkin_core::{entity::player::Player, server::Server, world::World};
+use pumpkin_core::{entity::player::Player, plugin::Context, server::Server, world::World};
 
 pub struct WasmCommand {
     pub names: Vec<String>,
@@ -130,6 +130,7 @@ pub struct PluginHostState {
     pub resource_table: ResourceTable,
     pub limits: wasmtime::StoreLimits,
     pub plugin: Option<Weak<WasmPlugin>>,
+    pub mailbox_context: Option<Weak<Context>>,
     pub server: Option<Arc<Server>>,
     pub permissions: Vec<String>,
     pub name: Option<String>,
@@ -158,6 +159,7 @@ impl PluginHostState {
             resource_table,
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             plugin: None,
+            mailbox_context: None,
             server: None,
             permissions: Vec::new(),
             name: None,

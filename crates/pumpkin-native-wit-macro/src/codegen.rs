@@ -17,7 +17,7 @@ use wit_parser::{
 use crate::abi_gen;
 use crate::rust::{RustGenerator, TypeNames, render_type, to_rust_ident, to_rust_upper_camel_case};
 use crate::symbol_name;
-use crate::types::{TypeInfo, Types, dealias_id};
+use crate::types::{TypeInfo, Types, dealias_id, resolve_alias};
 
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ImportMode {
@@ -32,6 +32,7 @@ pub struct Opts {
     pub concurrent: bool,
     pub default_import: ImportMode,
     pub imports: HashMap<String, ImportMode>,
+    pub list_preflights: HashMap<String, String>,
 }
 
 impl Opts {
@@ -184,6 +185,11 @@ impl Generator {
         self.emit_reliable_type_aliases(resolve);
         self.emit_type_conversion_fns(resolve);
         self.generate_import_callbacks(resolve, world_id)?;
+        anyhow::ensure!(
+            self.opts.list_preflights.is_empty(),
+            "unmatched native list preflights: {:?}",
+            self.opts.list_preflights.keys()
+        );
         self.emit_task_return_callbacks(resolve);
         self.generate_plugin_struct(resolve, world_id);
 
@@ -621,7 +627,7 @@ impl Generator {
                         &wasmtime_path,
                         &iface_key_str,
                         &import_fns,
-                    );
+                    )?;
                 }
             }
 
@@ -653,7 +659,7 @@ impl Generator {
                     &wasmtime_path,
                     &iface_key_str,
                     &import_fns,
-                );
+                )?;
             }
         }
 
@@ -765,7 +771,7 @@ impl Generator {
         wasmtime_path: &str,
         iface_key_str: &str,
         fns: &[ImportFn],
-    ) {
+    ) -> anyhow::Result<()> {
         let mut out = String::new();
         let mut regs = Vec::with_capacity(fns.len());
 
@@ -782,7 +788,7 @@ impl Generator {
                 f,
                 &helper_name,
             );
-            self.emit_import_cabi_wrapper(&mut out, resolve, f, &helper_name, &cb_name, false);
+            self.emit_import_cabi_wrapper(&mut out, resolve, f, &helper_name, &cb_name, false)?;
 
             regs.push(ImportRegistration {
                 callback: cb_name,
@@ -800,7 +806,7 @@ impl Generator {
                     &helper_name,
                     &async_cb_name,
                     true,
-                );
+                )?;
                 regs.push(ImportRegistration {
                     callback: async_cb_name,
                     module: f.module.clone(),
@@ -812,6 +818,7 @@ impl Generator {
 
         self.src.push_str(&out);
         self.import_registrations.extend(regs);
+        Ok(())
     }
 
     fn build_wt_args(&self, resolve: &Resolve, f: &ImportFn) -> Vec<String> {
@@ -1090,14 +1097,14 @@ impl Generator {
         reason = "Emits one import wrapper whose generated code is a single template"
     )]
     fn emit_import_cabi_wrapper(
-        &self,
+        &mut self,
         out: &mut String,
         resolve: &Resolve,
         f: &ImportFn,
         helper_name: &str,
         cb_name: &str,
         is_async_lower: bool,
-    ) {
+    ) -> anyhow::Result<()> {
         let store_data = &self.opts.store_data;
         let import_label = format!("{}#{}", f.module, f.name);
         if let Some(func) = f.source.as_ref() {
@@ -1127,7 +1134,7 @@ impl Generator {
                 *last = format!("arg{last_idx}: *mut u8");
             }
             let args: Vec<String> = (0..cabi_params.len()).map(|i| format!("arg{i}")).collect();
-            let body = if is_async_lower {
+            let mut body = if is_async_lower {
                 abi_gen::generate_async_import_body(
                     resolve,
                     self.world_id,
@@ -1146,6 +1153,22 @@ impl Generator {
                     helper_name.to_string(),
                 )
             };
+            if let Some(preflight) = self
+                .opts
+                .list_preflights
+                .remove(&format!("{}.{}", f.module, f.name))
+            {
+                let guard = abi_gen::generate_list_preflight(
+                    resolve,
+                    self.world_id,
+                    &self.sizes,
+                    func,
+                    &sig,
+                    &preflight,
+                )
+                .map_err(|error| anyhow::anyhow!("{import_label}: {error}"))?;
+                body.insert_str(0, &guard);
+            }
             if self.opts.concurrent && !f.is_resource_method {
                 let inner_params = if cabi_params.is_empty() {
                     "__plugin_id: u8".to_string()
@@ -1219,6 +1242,7 @@ impl Generator {
                  }}"
             );
         }
+        Ok(())
     }
 
     fn generate_plugin_struct(&mut self, resolve: &Resolve, world_id: WorldId) {
@@ -2234,16 +2258,6 @@ fn find_world_owned_named_type(
         | TypeDefKind::Resource
         | TypeDefKind::Unknown => None,
     }
-}
-
-fn resolve_alias(resolve: &Resolve, mut ty: Type) -> Type {
-    while let Type::Id(id) = ty {
-        match &resolve.types[id].kind {
-            TypeDefKind::Type(inner) => ty = *inner,
-            _ => break,
-        }
-    }
-    ty
 }
 
 fn conv_fn_suffix(resolve: &Resolve, id: TypeId) -> String {

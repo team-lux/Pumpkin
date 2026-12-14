@@ -715,7 +715,11 @@ pub async fn on_load(
                     PluginApiVersion::V0_2 => {
                         let plugin =
                             guest_exports::<pumpkin_wasm_host_v0_2::Plugin>(&plugin_instance)?;
-                        let context_res = guest.with(|mut store| store.data_mut().add(context))?;
+                        let context_res = guest.with(|mut store| {
+                            let state = store.data_mut();
+                            state.mailbox_context = Some(Arc::downgrade(&context));
+                            state.add(context)
+                        })?;
 
                         plugin.call_on_load(&mut guest, context_res).await
                     }

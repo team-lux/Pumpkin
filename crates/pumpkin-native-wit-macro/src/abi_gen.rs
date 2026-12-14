@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use heck::ToUpperCamelCase;
 use wit_bindgen_core::abi::{AbiVariant, Bindgen, Bitcast, Instruction, LiftLower, WasmType};
+use wit_parser::abi::WasmSignature;
 use wit_parser::{
     Alignment, ArchitectureSize, Function, Resolve, SizeAlign, Type, TypeDefKind, TypeId,
     TypeOwner, WorldId,
@@ -11,6 +12,7 @@ use wit_parser::{
 
 use crate::rust::{TypeNames, render_type, to_rust_ident, to_rust_upper_camel_case};
 use crate::symbol_name::{canonical_export_name, export_field, post_return_field};
+use crate::types::resolve_alias;
 
 const PTR_SIZE_EXPR: &str = "::core::mem::size_of::<*const u8>()";
 
@@ -948,4 +950,69 @@ pub fn generate_async_import_body(
     }
     let _ = writeln!(bindgen.src, "2u32");
     bindgen.src
+}
+
+pub fn generate_list_preflight(
+    resolve: &Resolve,
+    world: WorldId,
+    sizes: &SizeAlign,
+    func: &Function,
+    sig: &WasmSignature,
+    preflight: &str,
+) -> anyhow::Result<String> {
+    let (retptr, params) = sig
+        .params
+        .split_last()
+        .ok_or_else(|| anyhow::anyhow!("list preflight requires a return pointer"))?;
+    anyhow::ensure!(
+        matches!(func.kind, wit_parser::FunctionKind::Freestanding)
+            && !sig.indirect_params
+            && sig.retptr
+            && *retptr == WasmType::Pointer
+            && params.len() == func.params.len() * 2
+            && params
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| *pair == [WasmType::Pointer, WasmType::Length])
+            && func.params.iter().all(|param| {
+                matches!(
+                    resolve_alias_kind(resolve, param.ty),
+                    Some(TypeDefKind::List(Type::U8))
+                )
+            }),
+        "list preflight requires synchronous flat list<u8> arguments and an indirect result"
+    );
+    let result = func
+        .result
+        .filter(|ty| matches!(resolve_alias_kind(resolve, *ty), Some(TypeDefKind::Result(result)) if result.err.is_some()))
+        .ok_or_else(|| anyhow::anyhow!("list preflight requires a result with an error type"))?;
+    let lengths = (1..params.len())
+        .step_by(2)
+        .map(|index| format!("arg{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut bindgen = NativeBindgen::new(sizes, Vec::new(), false, None, None, false);
+    wit_bindgen_core::abi::lower_to_memory(
+        resolve,
+        world,
+        &mut bindgen,
+        format!("arg{}", params.len()),
+        "__rejection".to_string(),
+        &result,
+    );
+    let rejection = bindgen.src;
+    let result_ty = rust_type_for_native(resolve, &result);
+    Ok(format!(
+        "if let Some(__error) = {preflight}({lengths}) {{ \
+         let __rejection: {result_ty} = ::core::result::Result::Err(__error); \
+         {rejection} return; }}\n"
+    ))
+}
+
+fn resolve_alias_kind(resolve: &Resolve, ty: Type) -> Option<&TypeDefKind> {
+    match resolve_alias(resolve, ty) {
+        Type::Id(id) => Some(&resolve.types[id].kind),
+        _ => None,
+    }
 }

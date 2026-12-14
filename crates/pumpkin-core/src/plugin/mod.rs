@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 pub mod api;
 pub mod cache;
 pub mod loader;
+pub mod mailbox;
 /// Constants for plugin permissions.
 ///
 /// Plugins can request these permissions in their metadata to access specific
@@ -581,6 +582,7 @@ struct LoadedPlugin {
     unloading: bool,
     context: Arc<Context>,
     path: PathBuf,
+    mailbox: Option<mailbox::Mailbox>,
 }
 
 /// Error types for plugin management
@@ -1014,6 +1016,7 @@ impl PluginManager {
                     unloading: false,
                     context: context.clone(),
                     path,
+                    mailbox: None,
                 });
                 states.insert(metadata.name.clone(), PluginState::Loading);
                 Ok(())
@@ -1131,7 +1134,10 @@ impl PluginManager {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .iter_mut()
                             .find(|p| p.token == token)
-                            .map(|p| p.unloading = true)
+                            .map(|p| {
+                                p.unloading = true;
+                                p.mailbox = None;
+                            })
                             .is_some();
                         if held {
                             states.insert(

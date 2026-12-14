@@ -876,7 +876,11 @@ impl pumpkin::plugin::entity_statuses::Host for PluginHostState {}
 
 pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
     bindings::Plugin::add_to_linker::<_, HasSelf<_>>(linker, |state: &mut PluginHostState| state)?;
-    Ok(())
+    // Keep the generated native trait but replace Wasm's eager list lifts for this import.
+    linker.allow_shadowing(true);
+    let result = ipc::add_post_to_linker(linker);
+    linker.allow_shadowing(false);
+    result
 }
 
 pub fn prepare_plugin(

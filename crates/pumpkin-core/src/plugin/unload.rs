@@ -348,15 +348,21 @@ impl PluginManager {
                 .ok_or_else(|| ManagerError::PluginNotFound(name.to_string()))?;
             plugin.is_active = false;
             plugin.unloading = true;
+            plugin.mailbox = None;
             states.remove(name);
-            break (
-                plugin.token,
+            let token = plugin.token;
+            let claimed = (
+                token,
                 plugin.instance.take(),
                 Arc::clone(&plugin.context),
                 Arc::clone(&plugin.loader),
                 plugin.metadata.clone(),
                 plugin.path.clone(),
             );
+            for mailbox in plugins.iter_mut().filter_map(|p| p.mailbox.as_mut()) {
+                mailbox.retain(|(sender, _)| *sender != token);
+            }
+            break claimed;
         };
 
         // Nothing frees a claimed record but this unload, so it runs on even if the caller is

@@ -18,6 +18,9 @@ macro_rules! define_v0_2_bindings {
                 concurrent: true,
                 store_data: pumpkin_wasm_host_common::state::PluginHostState,
                 imports: { $($imports)* },
+                list_preflights: {
+                    "pumpkin:plugin/ipc@0.2.0.post-message": crate::ipc::native_post_preflight,
+                },
             });
         }
     };

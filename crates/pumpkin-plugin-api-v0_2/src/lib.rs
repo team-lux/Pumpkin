@@ -6,6 +6,10 @@
 //!
 //! Generated imports are available through [`host`]. Their signatures follow the WIT:
 //! await async calls. Constructors and event/task registration remain synchronous.
+//! For fire-and-forget IPC, opt in with [`ipc::register_mailbox`] during `on_load`,
+//! then use [`ipc::post_message`] and [`ipc::poll_message`] once the plugin is active.
+//! These calls are synchronous and can return [`MailboxError::Busy`] without changing
+//! the queue. Polling removes one message, and posting does not run a guest callback.
 //! Recipe and enchantment registration helpers are async, as are the typed methods on
 //! [`PersistentDataHolder`]. Initialization installs the SDK's `tracing` subscriber.
 //! The synchronous `Server::publish_nation_chat` and `Server::publish_nation_action`
@@ -38,6 +42,7 @@ pub mod enchantment;
 mod ext;
 pub mod forms;
 pub mod inventory;
+pub mod ipc;
 pub mod item;
 mod keys;
 pub mod logging;
@@ -111,9 +116,9 @@ pub use wit::pumpkin::plugin::{
     entity_statuses as entity_statuses_wit,
     entity_types::EntityType,
     event as events_wit, game_events as game_events_wit, gui, i18n, inventory as inventory_wit,
-    ipc, item_stack, java_dialogs, java_packets, particles, permission, player,
-    potions as potions_wit, recipe as recipe_wit, scoreboard, screens as screens_wit, server,
-    statistics as statistics_wit, uuid, world,
+    item_stack, java_dialogs, java_packets, particles, permission, player, potions as potions_wit,
+    recipe as recipe_wit, scoreboard, screens as screens_wit, server, statistics as statistics_wit,
+    uuid, world,
 };
 
 // Convenience re-exports of commonly-used plugin types so plugin authors can
@@ -186,7 +191,7 @@ pub mod java_dialog {
 pub use host::{
     context::Context,
     event::{Event, EventPriority, EventType},
-    ipc::{IpcMessage, PluginId},
+    ipc::{IpcMessage, MailboxError, MailboxMessage, PluginId},
     server::Server,
     text::{self, TextComponent},
     world::Entity,

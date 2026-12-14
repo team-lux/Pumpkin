@@ -28,6 +28,11 @@ name = "component_fixture"
 path = "tests/fixture/component.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "mailbox_fixture"
+path = "tests/fixture/mailbox.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
 

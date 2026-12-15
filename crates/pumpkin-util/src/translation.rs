@@ -281,6 +281,38 @@ pub fn translation_to_pretty<P: Into<Cow<'static, str>>>(
     result
 }
 
+pub(crate) fn resolve_translation_text<P, F>(
+    namespaced_key: P,
+    locale: Locale,
+    with: Vec<TextComponentBase>,
+    render_substitution: F,
+) -> String
+where
+    P: Into<Cow<'static, str>>,
+    F: Fn(TextComponentBase) -> String,
+{
+    let translation = get_translation(&namespaced_key.into(), locale);
+    if with.is_empty() || !translation.contains('%') {
+        return translation;
+    }
+
+    let (substitutions, indices) = reorder_substitutions(&translation, with);
+    let mut result = String::new();
+    let mut pos = 0;
+
+    for (idx, &range) in indices.iter().enumerate() {
+        let sub_idx = idx.clamp(0, substitutions.len() - 1);
+        let substitution = render_substitution(substitutions[sub_idx].clone());
+
+        result.push_str(&translation[pos..range.start]);
+        result.push_str(&substitution);
+        pos = range.end + 1;
+    }
+
+    result.push_str(&translation[pos..]);
+    result
+}
+
 /// Resolves a translation into plain text.
 ///
 /// # Arguments
@@ -295,26 +327,29 @@ pub fn get_translation_text<P: Into<Cow<'static, str>>>(
     locale: Locale,
     with: Vec<TextComponentBase>,
 ) -> String {
-    let translation = get_translation(&namespaced_key.into(), locale);
-    if with.is_empty() || !translation.contains('%') {
-        return translation;
-    }
+    resolve_translation_text(namespaced_key, locale, with, |substitution| {
+        substitution.get_text(locale)
+    })
+}
 
-    let (substitutions, indices) = reorder_substitutions(&translation, with);
-    let mut result = String::new();
-    let mut pos = 0;
-
-    for (idx, &range) in indices.iter().enumerate() {
-        let sub_idx = idx.clamp(0, substitutions.len() - 1);
-        let substitution = substitutions[sub_idx].clone().get_text(locale);
-
-        result.push_str(&translation[pos..range.start]);
-        result.push_str(&substitution);
-        pos = range.end + 1;
-    }
-
-    result.push_str(&translation[pos..]);
-    result
+/// Resolves a Java translation into plain text, ignoring Bedrock-only keys.
+///
+/// # Arguments
+/// * `namespaced_key`: The fully qualified `namespace:key`.
+/// * `locale`: The requested locale.
+/// * `with`: Substitution components used to replace placeholders.
+///
+/// # Returns
+/// The resolved Java translation as plain text, recursively resolving nested
+/// components through their Java translation keys.
+pub fn get_java_translation_text<P: Into<Cow<'static, str>>>(
+    namespaced_key: P,
+    locale: Locale,
+    with: Vec<TextComponentBase>,
+) -> String {
+    resolve_translation_text(namespaced_key, locale, with, |substitution| {
+        substitution.get_text_java(locale)
+    })
 }
 
 pub static TRANSLATIONS: LazyLock<Mutex<[HashMap<String, String>; Locale::COUNT]>> =
@@ -796,6 +831,62 @@ mod tests {
             with: vec![arg("7")],
         });
         assert_eq!(message.0.to_bedrock_legacy(Locale::EnUs), "7");
+    }
+
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "Exercise the runtime constructor used by death messages"
+    )]
+    fn java_plain_text_uses_java_keys_in_each_nested_translation() {
+        let nested = TextComponent::translate_cross(
+            "death.attack.cactus.player",
+            "death.attack.trident",
+            [TextComponent::text("Bob"), TextComponent::text("Carol")],
+        );
+        let message = TextComponent::translate_cross(
+            "death.attack.trident",
+            "death.attack.cactus.player",
+            [TextComponent::text("Alex"), nested],
+        );
+
+        assert_eq!(
+            message.clone().get_text_java(),
+            "Alex was impaled by Bob walked into a cactus while trying to escape Carol"
+        );
+        assert_eq!(
+            message.get_text(),
+            "Alex walked into a cactus while trying to escape Bob was impaled by Carol"
+        );
+
+        add_translation(
+            "plain_text_locale_test",
+            "message",
+            "Hallo %s",
+            Locale::DeDe,
+        );
+        add_translation(
+            "minecraft",
+            "plain_text_locale_test.nested",
+            "Welt %s",
+            Locale::DeDe,
+        );
+        add_translation(
+            "minecraft",
+            "plain_text_locale_test.nested",
+            "World %s",
+            Locale::EnUs,
+        );
+        let custom = TextComponent::custom(
+            "plain_text_locale_test",
+            "message",
+            Locale::DeDe,
+            [TextComponent::translate(
+                "plain_text_locale_test.nested",
+                [TextComponent::text("!")],
+            )],
+        );
+        assert_eq!(custom.get_text_java(), "Hallo World !");
     }
 
     #[test]

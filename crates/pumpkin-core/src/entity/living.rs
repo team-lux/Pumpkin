@@ -3159,10 +3159,17 @@ impl LivingEntity {
                 for recipient in server.get_all_players() {
                     recipient.send_system_message(&final_death_message);
                 }
+                let message = final_death_message.get_text_java();
                 #[cfg(target_os = "linux")]
                 if let Some(player) = player {
-                    let message = final_death_message.get_text();
                     server.management_hub.publish_local_player_death(
+                        player.gameprofile.id,
+                        &player.gameprofile.name,
+                        &message,
+                    );
+                }
+                if let Some(player) = player {
+                    server.publish_plugin_player_death(
                         player.gameprofile.id,
                         &player.gameprofile.name,
                         &message,

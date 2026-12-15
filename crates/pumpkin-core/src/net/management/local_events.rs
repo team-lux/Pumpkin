@@ -33,6 +33,7 @@ use super::{
     dto::PlayerDto,
     hub::ManagementHub,
     notifications::{
+        MAX_ADVANCEMENT_ID_BYTES, MAX_ADVANCEMENT_TITLE_BYTES, MAX_DEATH_MESSAGE_BYTES,
         MAX_PLAYER_NAME_BYTES, command_summary, is_valid_chat_body, is_valid_event_text,
         is_valid_player_name,
     },
@@ -46,9 +47,6 @@ const PLAYER_SNAPSHOT_SOCKET_NAME: &str = "players.sock";
 const CONSOLE_COMMAND_SOCKET_NAME: &str = "console-command.sock";
 const LISTEN_BACKLOG: u32 = 8;
 pub(super) const LOCAL_EVENT_CAPACITY: usize = 64;
-const MAX_DEATH_MESSAGE_BYTES: usize = 512;
-const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
-const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
 const MAX_NATION_ACTION_TEXT_BYTES: usize = 256;
 const MAX_NATION_ACTION_KIND_BYTES: usize = 64;
 const MAX_FRAME_BYTES: usize = MAX_HOST_MESSAGE_BYTES + 1;

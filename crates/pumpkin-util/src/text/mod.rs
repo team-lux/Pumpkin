@@ -1,7 +1,8 @@
 use crate::identifier::Identifier;
 use crate::text::color::{ARGBColor, hsv_to_rgb};
 use crate::translation::{
-    Locale, get_translation, get_translation_text, reorder_substitutions, translation_to_pretty,
+    Locale, get_java_translation_text, get_translation, get_translation_text,
+    reorder_substitutions, resolve_translation_text, translation_to_pretty,
 };
 use crate::version::JavaMinecraftVersion;
 use click::ClickEvent;
@@ -1204,6 +1205,49 @@ impl TextComponentBase {
         text
     }
 
+    /// Extracts plain text using Java translation keys, ignoring Bedrock-only keys.
+    ///
+    /// A custom component resolves its own template with its stored locale, like
+    /// [`Self::to_translated`]; nested ordinary Java translations use `locale`.
+    ///
+    /// # Arguments
+    /// - `locale` – The locale to use for ordinary Java translations.
+    ///
+    /// # Returns
+    /// The plain Java text content of the component, including nested components.
+    #[must_use]
+    pub fn get_text_java(self, locale: Locale) -> String {
+        let mut text = match *self.content {
+            TextContent::Text { text } => text.into_owned(),
+            TextContent::Translate {
+                translate, with, ..
+            } => get_java_translation_text(format!("minecraft:{translate}"), locale, with),
+            TextContent::EntityNames {
+                selector,
+                separator: _,
+            } => selector.into_owned(),
+            TextContent::Keybind { keybind } => keybind.into_owned(),
+            TextContent::Custom {
+                key,
+                with,
+                locale: custom_locale,
+            } => resolve_translation_text(key, custom_locale, with, |substitution| {
+                substitution.get_text_java(locale)
+            }),
+            TextContent::PlayerSprite { profile, .. } => profile
+                .0
+                .get_string("name")
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        };
+
+        for child in self.extra {
+            text += &child.get_text_java(locale);
+        }
+
+        text
+    }
+
     /// Converts this component by resolving all translations.
     ///
     /// # Returns
@@ -1560,6 +1604,16 @@ impl TextComponent {
     #[must_use]
     pub fn get_text(self) -> String {
         self.0.get_text(Locale::EnUs)
+    }
+
+    /// Extracts the plain Java text content for English (US).
+    ///
+    /// # Returns
+    /// The Java-rendered plain text content, defaulting to English (US);
+    /// custom component templates keep their stored locale.
+    #[must_use]
+    pub fn get_text_java(self) -> String {
+        self.0.get_text_java(Locale::EnUs)
     }
 
     /// Creates a chat message with formatting placeholders replaced.

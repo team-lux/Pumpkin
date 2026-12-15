@@ -82,18 +82,25 @@ and `pumpkin:notification/players/advancement` with
 `params: [{"id":"<uuid>","name":"<player name>","advancement_id":"<advancement id>","title":"<title>"}]`.
 All fields are required. `id` and `name` are the player's game profile UUID and
 name, not a display name containing team or plugin formatting. `message` is the
-final player death message after plugin edits, and `title` is the English plain
-text of the announced advancement's title. `advancement_id` is the namespaced
-advancement identifier, for example `minecraft:story/root`.
+final player death component after plugin edits, rendered as plain Java text
+through the existing translation table, defaulting to English (US). A custom
+component's own template uses its stored locale, while nested ordinary Java
+translations use the requested locale (English US by default) and all nested
+translation substitutions are rendered recursively. Bedrock-only translation
+keys are ignored, and unknown keys use the existing translation-key fallback.
+`title` is the English plain text of the announced advancement's title.
+`advancement_id` is the namespaced advancement identifier, for example
+`minecraft:story/root`.
 
 A death notification is published once for each player death whose message is
 broadcast in public chat. It uses the same `showDeathMessages` game rule as the
 public announcement, is skipped when a plugin cancels `PlayerDeathEvent`, and
-carries the final message after plugin edits. An advancement notification is
-published only when the advancement is announced in public chat: it needs
-display data, `announce_to_chat`, and the `showAdvancementMessages` game rule.
-Advancement grants that are not announced, including hidden or recipe
-advancements, are not published.
+carries the final message rendered with Java translation keys, English (US) by
+default, after plugin edits. An advancement notification is published only when
+the advancement is announced in public chat: it needs display data,
+`announce_to_chat`, and the `showAdvancementMessages` game rule. Advancement
+grants that are not announced, including hidden or recipe advancements, are not
+published.
 
 For these two notifications, `name` must be nonempty, at most 256 UTF-8 bytes,
 and contain no control characters. `message`, `advancement_id`, and `title`
@@ -191,13 +198,14 @@ the current player roster as unknown.
 ## Plugin mailbox notifications
 
 Independently of this local event socket, the cross-platform host can enqueue
-the same public-chat and redacted-command notifications into an opted-in
-plugin's existing mailbox without invoking the plugin. Two optional permissions
-gate receipt and never prompt for confirmation:
+public-chat, redacted-command, and player event notifications into an opted-in
+plugin's existing mailbox without invoking the plugin. Three optional
+permissions gate receipt and never prompt for confirmation:
 
 - `management.global-chat.receive` gates `global_chat` notifications.
 - `management.commands.receive` gates `command_dispatched` notifications.
-- `management.player-notices.receive` gates `player_join` notifications.
+- `management.player-notices.receive` gates `player_join`, `player_death`,
+  and `player_advancement` notifications.
 
 A permission is granted only when the plugin requests it in its metadata and
 the server configuration explicitly allowlists it for that plugin or globally.
@@ -242,6 +250,37 @@ are not part of this contract. Every text field is untrusted literal text.
   drops the notice. The existing local management
   `minecraft:notification/players/joined` event and its earlier timing are
   unchanged. No plugin event handler is added or called by this notice.
+- Player death:
+  `{"v":1,"op":"player_death","id":"<uuid>","name":"<player name>","message":"<death message>","timestamp_ms":<u64>}`
+  Published after the public death-message broadcast, only when
+  `showDeathMessages` is enabled and `PlayerDeathEvent` was not cancelled.
+  `id` and `name` are the dead player's game profile UUID and name; `message`
+  is the final death component after plugin edits, rendered as plain Java text
+  through the existing translation table, defaulting to English (US). A custom
+  component's own template uses its stored locale, while nested ordinary Java
+  translations use the requested locale (English US by default) and all nested
+  translation substitutions are rendered recursively. Bedrock-only translation
+  keys are ignored, and unknown keys use the existing translation-key fallback.
+  No plugin event handler is added or called by this notice.
+- Player advancement:
+  `{"v":1,"op":"player_advancement","id":"<uuid>","name":"<player name>","advancement_id":"<advancement id>","title":"<title>","icon":"<item id>","timestamp_ms":<u64>}`
+  Published after the public advancement broadcast, only when the advancement
+  has display data, `announce_to_chat`, and `showAdvancementMessages`. `id` and
+  `name` are the player's game profile UUID and name; `advancement_id` is the
+  namespaced advancement identifier; `title` is the English plain text of the
+  advancement's display title. `icon` is the namespaced item identifier from
+  the advancement display's item icon, and is omitted only when no actual
+  display item icon is available. No plugin event handler is added or called
+  by this notice.
+
+For the player notices, `timestamp_ms` has the same checked UTC Unix-epoch
+millisecond meaning as `player_join`; a clock before the epoch or an
+out-of-range value drops the notice. `name` must be nonempty, at most 256 UTF-8
+bytes, and contain no control characters. `message`, `advancement_id`, `title`,
+and optional `icon` must be nonempty and contain no control characters or `§`,
+limited to 512, 256, 128, and 256 UTF-8 bytes respectively. A notice that cannot
+meet these bounds or fit the 2,047-byte payload limit is dropped without
+affecting gameplay. The fields are untrusted literal text.
 
 The command `summary` uses the same redaction as the local event stream: only
 the first whitespace-separated token of the text handed to the dispatcher after
@@ -267,4 +306,5 @@ is no replay, snapshot, persistence, or acknowledgement. Pending host
 notifications are discarded when the recipient unloads; unloading another plugin
 leaves them queued. Both queues are drained in enqueue order by `poll-message`,
 so ordering is FIFO per recipient mailbox only; there is no total order across
-concurrent players, chat versus commands, joins, or this local event stream.
+concurrent players, chat versus commands, joins, deaths, advancements, or this
+local event stream.

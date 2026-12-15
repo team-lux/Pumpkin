@@ -1,4 +1,5 @@
-//! Host-originated mailbox notifications for public chat and dispatched commands.
+//! Host-originated mailbox notifications for public chat, dispatched commands,
+//! and player notices.
 //!
 //! The host posts JSON envelopes with sender [`crate::plugin::mailbox::HOST_SENDER`]
 //! and no trailing newline. The exact version 1 contract is:
@@ -7,10 +8,13 @@
 //! - `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<name>","command":"<summary>"}`
 //! - `{"v":1,"op":"command_dispatched","source":"console","command":"<summary>"}`
 //! - `{"v":1,"op":"player_join","id":"<uuid>","name":"<name>","timestamp_ms":<u64>}`
+//! - `{"v":1,"op":"player_death","id":"<uuid>","name":"<name>","message":"<death message>","timestamp_ms":<u64>}`
+//! - `{"v":1,"op":"player_advancement","id":"<uuid>","name":"<name>","advancement_id":"<advancement id>","title":"<title>","icon":"<item id>","timestamp_ms":<u64>}`
 //!
-//! `timestamp_ms` is the checked UTC Unix-epoch millisecond time when the join
-//! notice is published. It is wall-clock time, not a shared monotonic clock;
-//! consumers coalescing intervals must tolerate clock steps.
+//! `timestamp_ms` is the checked UTC Unix-epoch millisecond time when the notice
+//! is published. It is wall-clock time, not a shared monotonic clock; consumers
+//! coalescing intervals must tolerate clock steps. `icon` is omitted when no
+//! actual display item icon is available.
 //!
 //! `command` is the root token only, followed by ` [arguments omitted]` when the
 //! dispatched text had further tokens. Envelopes are UTF-8 JSON of at most
@@ -29,10 +33,16 @@ use crate::{
 const HOST_NOTIFICATION_VERSION: u8 = 1;
 pub(super) const MAX_PLAYER_NAME_BYTES: usize = 256;
 pub(super) const MAX_COMMAND_BYTES: usize = 512;
+pub(super) const MAX_DEATH_MESSAGE_BYTES: usize = 512;
+pub(super) const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
+pub(super) const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
+const MAX_ADVANCEMENT_ICON_BYTES: usize = 256;
 pub(super) const COMMAND_ARGUMENTS_OMITTED: &str = " [arguments omitted]";
 const OP_GLOBAL_CHAT: &str = "global_chat";
 const OP_COMMAND_DISPATCHED: &str = "command_dispatched";
 const OP_PLAYER_JOIN: &str = "player_join";
+const OP_PLAYER_DEATH: &str = "player_death";
+const OP_PLAYER_ADVANCEMENT: &str = "player_advancement";
 
 #[derive(Serialize)]
 struct GlobalChatEnvelope<'a> {
@@ -49,6 +59,29 @@ struct PlayerJoinEnvelope<'a> {
     op: &'static str,
     id: Uuid,
     name: &'a str,
+    timestamp_ms: u64,
+}
+
+#[derive(Serialize)]
+struct PlayerDeathEnvelope<'a> {
+    v: u8,
+    op: &'static str,
+    id: Uuid,
+    name: &'a str,
+    message: &'a str,
+    timestamp_ms: u64,
+}
+
+#[derive(Serialize)]
+struct PlayerAdvancementEnvelope<'a> {
+    v: u8,
+    op: &'static str,
+    id: Uuid,
+    name: &'a str,
+    advancement_id: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<&'a str>,
     timestamp_ms: u64,
 }
 
@@ -132,6 +165,47 @@ fn encode_player_join(id: Uuid, name: &str, timestamp_ms: u64) -> Option<Vec<u8>
     })
 }
 
+fn encode_player_death(id: Uuid, name: &str, message: &str, timestamp_ms: u64) -> Option<Vec<u8>> {
+    if !is_valid_player_name(name) || !is_valid_event_text(message, MAX_DEATH_MESSAGE_BYTES) {
+        return None;
+    }
+    bounded(&PlayerDeathEnvelope {
+        v: HOST_NOTIFICATION_VERSION,
+        op: OP_PLAYER_DEATH,
+        id,
+        name,
+        message,
+        timestamp_ms,
+    })
+}
+
+fn encode_player_advancement(
+    id: Uuid,
+    name: &str,
+    advancement_id: &str,
+    title: &str,
+    icon: Option<&str>,
+    timestamp_ms: u64,
+) -> Option<Vec<u8>> {
+    if !is_valid_player_name(name)
+        || !is_valid_event_text(advancement_id, MAX_ADVANCEMENT_ID_BYTES)
+        || !is_valid_event_text(title, MAX_ADVANCEMENT_TITLE_BYTES)
+        || icon.is_some_and(|icon| !is_valid_event_text(icon, MAX_ADVANCEMENT_ICON_BYTES))
+    {
+        return None;
+    }
+    bounded(&PlayerAdvancementEnvelope {
+        v: HOST_NOTIFICATION_VERSION,
+        op: OP_PLAYER_ADVANCEMENT,
+        id,
+        name,
+        advancement_id,
+        title,
+        icon,
+        timestamp_ms,
+    })
+}
+
 fn current_epoch_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,6 +266,43 @@ impl Server {
         );
     }
 
+    pub(crate) fn publish_plugin_player_death(&self, id: Uuid, name: &str, message: &str) {
+        let Some(timestamp_ms) = current_epoch_ms() else {
+            return;
+        };
+        let Some(payload) = encode_player_death(id, name, message, timestamp_ms) else {
+            return;
+        };
+        self.plugin_manager.publish_host_mailbox_message(
+            &self.advanced_config.plugins,
+            permissions::MANAGEMENT_PLAYER_NOTICES_RECEIVE,
+            &payload,
+        );
+    }
+
+    pub(crate) fn publish_plugin_player_advancement(
+        &self,
+        id: Uuid,
+        name: &str,
+        advancement_id: &str,
+        title: &str,
+        icon: Option<&str>,
+    ) {
+        let Some(timestamp_ms) = current_epoch_ms() else {
+            return;
+        };
+        let Some(payload) =
+            encode_player_advancement(id, name, advancement_id, title, icon, timestamp_ms)
+        else {
+            return;
+        };
+        self.plugin_manager.publish_host_mailbox_message(
+            &self.advanced_config.plugins,
+            permissions::MANAGEMENT_PLAYER_NOTICES_RECEIVE,
+            &payload,
+        );
+    }
+
     pub(crate) fn publish_plugin_player_command(&self, id: Uuid, name: &str, command: &str) {
         let Some(payload) = encode_player_command(id, name, command) else {
             return;
@@ -239,6 +350,44 @@ mod tests {
             String::from_utf8(encode_player_join(id, "Alex", 1_700_000_000_123).unwrap()).unwrap(),
             r#"{"v":1,"op":"player_join","id":"00000000-0000-0000-0000-000000000001","name":"Alex","timestamp_ms":1700000000123}"#
         );
+        assert_eq!(
+            String::from_utf8(
+                encode_player_death(id, "Alex", "Alex was slain by Zombie", 1_700_000_000_123)
+                    .unwrap()
+            )
+            .unwrap(),
+            r#"{"v":1,"op":"player_death","id":"00000000-0000-0000-0000-000000000001","name":"Alex","message":"Alex was slain by Zombie","timestamp_ms":1700000000123}"#
+        );
+        assert_eq!(
+            String::from_utf8(
+                encode_player_advancement(
+                    id,
+                    "Alex",
+                    "minecraft:story/root",
+                    "Minecraft",
+                    Some("minecraft:map"),
+                    1_700_000_000_123,
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            r#"{"v":1,"op":"player_advancement","id":"00000000-0000-0000-0000-000000000001","name":"Alex","advancement_id":"minecraft:story/root","title":"Minecraft","icon":"minecraft:map","timestamp_ms":1700000000123}"#
+        );
+        assert_eq!(
+            String::from_utf8(
+                encode_player_advancement(
+                    id,
+                    "Alex",
+                    "minecraft:story/root",
+                    "Minecraft",
+                    None,
+                    1_700_000_000_123,
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            r#"{"v":1,"op":"player_advancement","id":"00000000-0000-0000-0000-000000000001","name":"Alex","advancement_id":"minecraft:story/root","title":"Minecraft","timestamp_ms":1700000000123}"#
+        );
     }
 
     #[test]
@@ -253,5 +402,71 @@ mod tests {
         assert!(encode_player_join(id, "Alex\nJoin", 1).is_none());
         assert!(encode_console_command("say\u{7}hi").is_none());
         assert!(encode_console_command(&"x".repeat(MAX_COMMAND_BYTES + 1)).is_none());
+        assert!(encode_player_death(id, "", "died", 1).is_none());
+        assert!(encode_player_death(id, "Alex", "line\nbreak", 1).is_none());
+        assert!(
+            encode_player_death(id, "Alex", &"x".repeat(MAX_DEATH_MESSAGE_BYTES + 1), 1).is_none()
+        );
+        assert!(
+            encode_player_advancement(id, "Alex", "minecraft:story/root", "", None, 1).is_none()
+        );
+        assert!(
+            encode_player_advancement(
+                id,
+                "Alex",
+                &"x".repeat(MAX_ADVANCEMENT_ID_BYTES + 1),
+                "Title",
+                None,
+                1
+            )
+            .is_none()
+        );
+        assert!(
+            encode_player_advancement(
+                id,
+                "Alex",
+                "minecraft:story/root",
+                &"x".repeat(MAX_ADVANCEMENT_TITLE_BYTES + 1),
+                None,
+                1
+            )
+            .is_none()
+        );
+        assert!(
+            encode_player_advancement(
+                id,
+                "Alex",
+                "minecraft:story/root",
+                "Title",
+                Some(&"x".repeat(MAX_ADVANCEMENT_ICON_BYTES + 1)),
+                1
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn player_notice_worst_cases_fit_host_limit() {
+        let id = Uuid::from_u128(1);
+        let name = "\"".repeat(MAX_PLAYER_NAME_BYTES);
+        assert!(
+            encode_player_death(id, &name, &"\"".repeat(MAX_DEATH_MESSAGE_BYTES), u64::MAX)
+                .unwrap()
+                .len()
+                <= MAX_HOST_MESSAGE_BYTES
+        );
+        assert!(
+            encode_player_advancement(
+                id,
+                &name,
+                &"\"".repeat(MAX_ADVANCEMENT_ID_BYTES),
+                &"\"".repeat(MAX_ADVANCEMENT_TITLE_BYTES),
+                Some(&"\"".repeat(MAX_ADVANCEMENT_ICON_BYTES)),
+                u64::MAX,
+            )
+            .unwrap()
+            .len()
+                <= MAX_HOST_MESSAGE_BYTES
+        );
     }
 }

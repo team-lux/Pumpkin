@@ -645,13 +645,25 @@ impl PlayerAdvancement {
 
             player.world().broadcast_editioned(&je_packet, &be_packet);
 
+            let advancement_id = advancement.id.to_string();
+            let title = display.get_title().get_text();
             #[cfg(target_os = "linux")]
             if let Some(server) = player.world().server.upgrade() {
                 server.management_hub.publish_local_player_advancement(
                     player.gameprofile.id,
                     &player.gameprofile.name,
-                    &advancement.id.to_string(),
-                    &display.get_title().get_text(),
+                    &advancement_id,
+                    &title,
+                );
+            }
+            if let Some(server) = player.world().server.upgrade() {
+                let icon = format!("minecraft:{}", display.item_icon.item.registry_key);
+                server.publish_plugin_player_advancement(
+                    player.gameprofile.id,
+                    &player.gameprofile.name,
+                    &advancement_id,
+                    &title,
+                    Some(&icon),
                 );
             }
         }

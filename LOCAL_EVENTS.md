@@ -198,7 +198,7 @@ the current player roster as unknown.
 ## Plugin mailbox notifications
 
 Independently of this local event socket, the cross-platform host can enqueue
-public-chat, redacted-command, player event, and console output notifications
+public-chat, dispatched-command, player event, and console output notifications
 into an opted-in plugin's existing mailbox without invoking the plugin. Four
 optional permissions gate receipt and never prompt for confirmation:
 
@@ -230,11 +230,11 @@ are not part of this contract. Every text field is untrusted literal text.
   code units, no `§`, ASCII control characters, or DEL). Bedrock chat, nation
   chat, and `/nc` lines are excluded.
 - Player command:
-  `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<player name>","command":"<summary>"}`
+  `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<player name>","command":"<command>"}`
   Published after `PlayerCommandPreprocessEvent` passes without cancellation
   and the dispatcher has been invoked for a Java or Bedrock player command.
 - Console command:
-  `{"v":1,"op":"command_dispatched","source":"console","command":"<summary>"}`
+  `{"v":1,"op":"command_dispatched","source":"console","command":"<command>"}`
   Published after `ServerCommandEvent` passes without cancellation and the
   dispatcher has been invoked. This covers stdin, the server terminal, and the
   local console-command socket.
@@ -324,13 +324,27 @@ limited to 512, 256, 128, and 256 UTF-8 bytes respectively. A notice that cannot
 meet these bounds or fit the 2,047-byte payload limit is dropped without
 affecting gameplay. The fields are untrusted literal text.
 
-The command `summary` uses the same redaction as the local event stream: only
-the first whitespace-separated token of the text handed to the dispatcher after
-plugin edits, plus the exact marker ` [arguments omitted]` when further tokens
-were present. It is nonempty, at most 512 UTF-8 bytes, and contains no control
-characters. Commands from command blocks, signs, datapacks, and plugins are not
-published; routed nation chat and the bare `/nc` toggle return before dispatch
-and are not published. Invalid or oversized notifications are dropped.
+For command notifications, `command` is the full text handed to the dispatcher
+including arguments (for player commands, after `PlayerCommandPreprocessEvent`
+plugin edits). It is not trimmed, reduced to the command root, or matched
+against command names, so it can contain private
+content: direct or nested nation-chat messages such as `/nc <message>` and
+`/execute run nc <message>`, other command arguments, and secrets all appear
+verbatim in the mailbox notification. Grant `management.commands.receive` only
+to trusted staff-log consumers. The separate local event stream's
+`pumpkin:notification/commands/dispatched` notification keeps its root-only
+` [arguments omitted]` redaction and is unchanged.
+
+The command must be nonempty and contain no control characters. It is included
+in full when the serialized envelope fits the 2,047-byte payload limit. If the
+full command would not fit, the host keeps the longest UTF-8 character-boundary
+prefix for which the envelope still fits with the exact suffix ` [truncated]`
+appended, using the actual player identity and JSON escaping to compute the
+available budget; it never truncates inside a UTF-8 code point. A command that
+contains a control character, is empty, or leaves no room for its prefix and the
+suffix is dropped. Commands from command blocks, signs, datapacks, and plugins
+are not published; routed nation chat lines and the bare `/nc` toggle return
+before dispatch and are not published. Invalid notifications are dropped.
 
 Publication is synchronous and nonblocking. Each registered plugin load keeps
 three bounded queues: its existing plugin-to-plugin mailbox of at most 64

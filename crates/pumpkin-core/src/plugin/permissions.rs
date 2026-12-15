@@ -74,7 +74,8 @@ pub const MANAGEMENT_NATION_CHAT_PUBLISH: &str = "management.nation-chat.publish
 /// Allows receiving host-published Java global chat notifications through a mailbox.
 pub const MANAGEMENT_GLOBAL_CHAT_RECEIVE: &str = "management.global-chat.receive";
 
-/// Allows receiving host-published redacted command notifications through a mailbox.
+/// Allows receiving host-published dispatched command notifications, including
+/// arguments, through a mailbox.
 pub const MANAGEMENT_COMMANDS_RECEIVE: &str = "management.commands.receive";
 
 /// Allows receiving host-published player notices through a mailbox.
@@ -178,7 +179,7 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
             "Allows receiving host-published Java global chat notifications through a mailbox.",
         ),
         MANAGEMENT_COMMANDS_RECEIVE => Some(
-            "Allows receiving host-published redacted command notifications through a mailbox.",
+            "Allows receiving host-published dispatched command notifications, including arguments, through a mailbox.",
         ),
         MANAGEMENT_PLAYER_NOTICES_RECEIVE => {
             Some("Allows receiving host-published player notices through a mailbox.")

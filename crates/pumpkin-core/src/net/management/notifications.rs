@@ -5,8 +5,8 @@
 //! and no trailing newline. The exact version 1 contract is:
 //!
 //! - `{"v":1,"op":"global_chat","id":"<uuid>","name":"<name>","message":"<message>"}`
-//! - `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<name>","command":"<summary>"}`
-//! - `{"v":1,"op":"command_dispatched","source":"console","command":"<summary>"}`
+//! - `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<name>","command":"<command>"}`
+//! - `{"v":1,"op":"command_dispatched","source":"console","command":"<command>"}`
 //! - `{"v":1,"op":"player_join","id":"<uuid>","name":"<name>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_death","id":"<uuid>","name":"<name>","message":"<death message>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_advancement","id":"<uuid>","name":"<name>","advancement_id":"<advancement id>","title":"<title>","icon":"<item id>","timestamp_ms":<u64>}`
@@ -16,9 +16,13 @@
 //! coalescing intervals must tolerate clock steps. `icon` is omitted when no
 //! actual display item icon is available.
 //!
-//! `command` is the root token only, followed by ` [arguments omitted]` when the
-//! dispatched text had further tokens. Envelopes are UTF-8 JSON of at most
-//! 2,047 bytes.
+//! `command` is the full string handed to the dispatcher, including any
+//! arguments and player preprocess-event edits. It is not redacted and can
+//! contain private text such as nation-chat messages. If the envelope would
+//! exceed 2,047 bytes it is truncated on a UTF-8 character boundary with the
+//! exact suffix ` [truncated]` appended, using the actual envelope fields to
+//! choose the cut; the separate local event stream retains its root-only
+//! redaction. Envelopes are UTF-8 JSON of at most 2,047 bytes.
 
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,6 +42,7 @@ pub(super) const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
 pub(super) const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
 const MAX_ADVANCEMENT_ICON_BYTES: usize = 256;
 pub(super) const COMMAND_ARGUMENTS_OMITTED: &str = " [arguments omitted]";
+const COMMAND_TRUNCATED_SUFFIX: &str = " [truncated]";
 const OP_GLOBAL_CHAT: &str = "global_chat";
 const OP_COMMAND_DISPATCHED: &str = "command_dispatched";
 const OP_PLAYER_JOIN: &str = "player_join";
@@ -113,10 +118,10 @@ pub(super) fn is_valid_chat_body(message: &str) -> bool {
     ChatError::validate_plain_text(message).is_ok()
 }
 
-/// Reduces a dispatched command to its root token, dropping every argument.
+/// Reduces a dispatched command to its root token for the legacy local event stream.
 ///
 /// Wrapper arguments can hold private text, for example `execute run nc <message>`,
-/// so only the first whitespace-separated token is published.
+/// so only the first whitespace-separated token is published there.
 pub(super) fn command_summary(command: &str) -> Option<String> {
     let mut tokens = command.split_whitespace();
     let root = tokens.next()?;
@@ -213,31 +218,66 @@ fn current_epoch_ms() -> Option<u64> {
         .and_then(|duration| u64::try_from(duration.as_millis()).ok())
 }
 
+const fn json_escaped_char_len(character: char) -> usize {
+    match character {
+        '"' | '\\' => 2,
+        _ => character.len_utf8(),
+    }
+}
+
+fn command_json_len(command: &str) -> usize {
+    command.chars().map(json_escaped_char_len).sum()
+}
+
+fn encode_command_dispatched(
+    source: &'static str,
+    id: Option<Uuid>,
+    name: Option<&str>,
+    command: &str,
+) -> Option<Vec<u8>> {
+    if command.is_empty() || command.chars().any(char::is_control) {
+        return None;
+    }
+    let mut envelope = CommandDispatchedEnvelope {
+        v: HOST_NOTIFICATION_VERSION,
+        op: OP_COMMAND_DISPATCHED,
+        source,
+        id,
+        name,
+        command: String::new(),
+    };
+    let base_len = serde_json::to_vec(&envelope).ok()?.len();
+    let budget = MAX_HOST_MESSAGE_BYTES.checked_sub(base_len)?;
+    if command_json_len(command) <= budget {
+        command.clone_into(&mut envelope.command);
+    } else {
+        let content_budget = budget.checked_sub(command_json_len(COMMAND_TRUNCATED_SUFFIX))?;
+        let mut used = 0;
+        let mut end = 0;
+        for (index, character) in command.char_indices() {
+            let next = used + json_escaped_char_len(character);
+            if next > content_budget {
+                break;
+            }
+            used = next;
+            end = index + character.len_utf8();
+        }
+        envelope.command = String::with_capacity(end + COMMAND_TRUNCATED_SUFFIX.len());
+        envelope.command.push_str(&command[..end]);
+        envelope.command.push_str(COMMAND_TRUNCATED_SUFFIX);
+    }
+    bounded(&envelope)
+}
+
 fn encode_player_command(id: Uuid, name: &str, command: &str) -> Option<Vec<u8>> {
-    let command = command_summary(command)?;
     if !is_valid_player_name(name) {
         return None;
     }
-    bounded(&CommandDispatchedEnvelope {
-        v: HOST_NOTIFICATION_VERSION,
-        op: OP_COMMAND_DISPATCHED,
-        source: "player",
-        id: Some(id),
-        name: Some(name),
-        command,
-    })
+    encode_command_dispatched("player", Some(id), Some(name), command)
 }
 
 fn encode_console_command(command: &str) -> Option<Vec<u8>> {
-    let command = command_summary(command)?;
-    bounded(&CommandDispatchedEnvelope {
-        v: HOST_NOTIFICATION_VERSION,
-        op: OP_COMMAND_DISPATCHED,
-        source: "console",
-        id: None,
-        name: None,
-        command,
-    })
+    encode_command_dispatched("console", None, None, command)
 }
 
 impl Server {
@@ -340,11 +380,11 @@ mod tests {
         assert_eq!(
             String::from_utf8(encode_player_command(id, "Alex", "/execute run nc secret").unwrap())
                 .unwrap(),
-            r#"{"v":1,"op":"command_dispatched","source":"player","id":"00000000-0000-0000-0000-000000000001","name":"Alex","command":"/execute [arguments omitted]"}"#
+            r#"{"v":1,"op":"command_dispatched","source":"player","id":"00000000-0000-0000-0000-000000000001","name":"Alex","command":"/execute run nc secret"}"#
         );
         assert_eq!(
             String::from_utf8(encode_console_command("say hi").unwrap()).unwrap(),
-            r#"{"v":1,"op":"command_dispatched","source":"console","command":"say [arguments omitted]"}"#
+            r#"{"v":1,"op":"command_dispatched","source":"console","command":"say hi"}"#
         );
         assert_eq!(
             String::from_utf8(encode_player_join(id, "Alex", 1_700_000_000_123).unwrap()).unwrap(),
@@ -401,7 +441,17 @@ mod tests {
         assert!(encode_player_join(id, "", 1).is_none());
         assert!(encode_player_join(id, "Alex\nJoin", 1).is_none());
         assert!(encode_console_command("say\u{7}hi").is_none());
-        assert!(encode_console_command(&"x".repeat(MAX_COMMAND_BYTES + 1)).is_none());
+        let full = format!("say {}", "x".repeat(MAX_COMMAND_BYTES));
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&encode_console_command(&full).unwrap()).unwrap();
+        assert_eq!(decoded["command"], full);
+        let truncated: serde_json::Value = serde_json::from_slice(
+            &encode_console_command(&"é".repeat(MAX_HOST_MESSAGE_BYTES)).unwrap(),
+        )
+        .unwrap();
+        let command = truncated["command"].as_str().unwrap();
+        assert!(command.ends_with(COMMAND_TRUNCATED_SUFFIX));
+        assert!(serde_json::to_vec(&truncated).unwrap().len() <= MAX_HOST_MESSAGE_BYTES);
         assert!(encode_player_death(id, "", "died", 1).is_none());
         assert!(encode_player_death(id, "Alex", "line\nbreak", 1).is_none());
         assert!(

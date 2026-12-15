@@ -657,8 +657,13 @@ pub async fn on_load(
         }
 
         if has_permission(permissions::FS_READ_CONFIG) {
-            let config_folder = Path::new("config").join(&metadata.name);
-            if config_folder.is_dir() {
+            let config_root = Path::new("config");
+            let config_folder = config_root.join(&metadata.name);
+            let is_real_dir = |path: &Path| {
+                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+            };
+            // preopened_dir opens the host path by name and follows symlinks.
+            if is_real_dir(config_root) && is_real_dir(&config_folder) {
                 builder.preopened_dir(config_folder, "config", FsPerms::ReadOnly)?;
             }
         }

@@ -7,6 +7,9 @@ fn optional_nation_chat_permission_is_not_part_of_required_permission_prompt() {
     let requested = vec![
         permissions::FS_READ_DATA.to_string(),
         permissions::MANAGEMENT_NATION_CHAT_PUBLISH.to_string(),
+        permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE.to_string(),
+        permissions::MANAGEMENT_COMMANDS_RECEIVE.to_string(),
+        permissions::MANAGEMENT_PLAYER_NOTICES_RECEIVE.to_string(),
         permissions::FS_WRITE_DATA.to_string(),
     ];
 
@@ -15,6 +18,55 @@ fn optional_nation_chat_permission_is_not_part_of_required_permission_prompt() {
             == permissions::FS_READ_DATA),
         [permissions::FS_WRITE_DATA]
     );
+}
+
+#[test]
+fn receive_permissions_require_request_and_allowlist_with_blocked_winning() {
+    let metadata = PluginMetadata {
+        name: "observer".to_string(),
+        version: "1".to_string(),
+        authors: Vec::new(),
+        description: String::new(),
+        dependencies: Vec::new(),
+        permissions: vec![
+            permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE.to_string(),
+            permissions::MANAGEMENT_COMMANDS_RECEIVE.to_string(),
+            permissions::MANAGEMENT_PLAYER_NOTICES_RECEIVE.to_string(),
+        ],
+    };
+    let allowed = pumpkin_config::PluginsConfig {
+        allowed_permissions: metadata.permissions.clone(),
+        ..Default::default()
+    };
+    assert!(permissions::optional_permission_granted(
+        &allowed,
+        &metadata,
+        permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE
+    ));
+    let blocked = pumpkin_config::PluginsConfig {
+        blocked_permissions: vec![permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE.to_string()],
+        ..allowed.clone()
+    };
+    assert!(!permissions::optional_permission_granted(
+        &blocked,
+        &metadata,
+        permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE
+    ));
+    assert!(permissions::optional_permission_granted(
+        &blocked,
+        &metadata,
+        permissions::MANAGEMENT_COMMANDS_RECEIVE
+    ));
+
+    let mut unrequested = metadata;
+    unrequested
+        .permissions
+        .retain(|p| p != permissions::MANAGEMENT_COMMANDS_RECEIVE);
+    assert!(!permissions::optional_permission_granted(
+        &allowed,
+        &unrequested,
+        permissions::MANAGEMENT_COMMANDS_RECEIVE
+    ));
 }
 
 type Hook = Box<dyn Fn(Arc<Context>) -> PluginFuture<'static, Result<(), String>> + Send + Sync>;

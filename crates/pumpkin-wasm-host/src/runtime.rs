@@ -574,23 +574,10 @@ pub async fn on_load(
     let plugin_config = &context.server.advanced_config.plugins;
     let plugin_override = plugin_config.overrides.get(&metadata.name);
 
-    let is_blocked = |p: &str| {
-        plugin_config.blocked_permissions.iter().any(|b| b == p)
-            || plugin_override.is_some_and(|o| o.blocked_permissions.iter().any(|b| b == p))
-    };
-
-    let is_allowed = |p: &str| {
-        plugin_config.allowed_permissions.iter().any(|a| a == p)
-            || plugin_override.is_some_and(|o| o.allowed_permissions.iter().any(|a| a == p))
-    };
-
     let filtered_permissions: Vec<String> = metadata
         .permissions
         .iter()
-        .filter(|p| {
-            !is_blocked(p)
-                && (p.as_str() != permissions::MANAGEMENT_NATION_CHAT_PUBLISH || is_allowed(p))
-        })
+        .filter(|p| permissions::plugin_permission_granted(plugin_config, metadata, p))
         .cloned()
         .collect();
 

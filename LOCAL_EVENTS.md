@@ -187,3 +187,84 @@ continuing an incomplete stream. On graceful shutdown, Pumpkin makes a bounded
 attempt to send queued frames before closing the socket. After an EOF, error,
 or partial frame, reconnect with backoff and treat the missing interval and
 the current player roster as unknown.
+
+## Plugin mailbox notifications
+
+Independently of this local event socket, the cross-platform host can enqueue
+the same public-chat and redacted-command notifications into an opted-in
+plugin's existing mailbox without invoking the plugin. Two optional permissions
+gate receipt and never prompt for confirmation:
+
+- `management.global-chat.receive` gates `global_chat` notifications.
+- `management.commands.receive` gates `command_dispatched` notifications.
+- `management.player-notices.receive` gates `player_join` notifications.
+
+A permission is granted only when the plugin requests it in its metadata and
+the server configuration explicitly allowlists it for that plugin or globally.
+`blocked_permissions`, at either level, always wins over an allowlist entry.
+The plugin must also call `register-mailbox`; only active, non-unloading
+plugins receive posts. The reserved sender identity is `"pumpkin"`, which
+cannot be registered or posted by a plugin. These notifications are local and
+are not sent over the management WebSocket.
+
+Each mailbox payload is UTF-8 JSON with no trailing newline, at most 2,047
+bytes, and the exact version 1 contract below. Unknown keys or another version
+are not part of this contract. Every text field is untrusted literal text.
+
+- Global chat:
+  `{"v":1,"op":"global_chat","id":"<uuid>","name":"<player name>","message":"<message>"}`
+  Published only for an ordinary Java public chat line that was not cancelled
+  or rate-limited, after plugin and seasonal edits, before chat formatting, in
+  the non-secure `allow_chat_reports = false` path, after the broadcast call,
+  with no plugin-specified audience and an unchanged sender. `message` is the
+  plain chat body and satisfies the Java plain-text checks (at most 256 UTF-16
+  code units, no `§`, ASCII control characters, or DEL). Bedrock chat, nation
+  chat, and `/nc` lines are excluded.
+- Player command:
+  `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<player name>","command":"<summary>"}`
+  Published after `PlayerCommandPreprocessEvent` passes without cancellation
+  and the dispatcher has been invoked for a Java or Bedrock player command.
+- Console command:
+  `{"v":1,"op":"command_dispatched","source":"console","command":"<summary>"}`
+  Published after `ServerCommandEvent` passes without cancellation and the
+  dispatcher has been invoked. This covers stdin, the server terminal, and the
+  local console-command socket.
+- Player join:
+  `{"v":1,"op":"player_join","id":"<uuid canonical>","name":"<player name>","timestamp_ms":<u64>}`
+  Published after the awaited `PlayerJoinEvent` handlers finish and the event
+  was not cancelled, after the join broadcast and log line, for Java, Bedrock,
+  and simulated player joins through `World::announce_player_join`. A cancelled
+  `PlayerJoinEvent` suppresses this notice. `id` and `name` are the joining
+  player's game profile UUID and name. `timestamp_ms` is the checked UTC
+  Unix-epoch millisecond time when this notice is published. It is wall-clock
+  time rather than a shared monotonic clock, so consumers coalescing a window
+  must tolerate clock steps; a clock before the epoch or an out-of-range value
+  drops the notice. The existing local management
+  `minecraft:notification/players/joined` event and its earlier timing are
+  unchanged. No plugin event handler is added or called by this notice.
+
+The command `summary` uses the same redaction as the local event stream: only
+the first whitespace-separated token of the text handed to the dispatcher after
+plugin edits, plus the exact marker ` [arguments omitted]` when further tokens
+were present. It is nonempty, at most 512 UTF-8 bytes, and contains no control
+characters. Commands from command blocks, signs, datapacks, and plugins are not
+published; routed nation chat and the bare `/nc` toggle return before dispatch
+and are not published. Invalid or oversized notifications are dropped.
+
+Publication is synchronous and nonblocking. Each registered plugin load keeps
+two bounded queues: its existing plugin-to-plugin mailbox of at most 64 messages
+of up to 16 KiB each, and a distinct host-notification queue of at most 64
+payloads of at most 2,047 bytes each. Host notifications can therefore never
+consume or displace pending plugin-to-plugin messages. The registry is read with
+a nonblocking try-read and each recipient queue with a nonblocking try-lock;
+absence, missing permission or mailbox registration, a full host queue, busy
+registry or queue contention, or a recipient unload drops the notification
+without affecting gameplay. Host-side loss counters cover registry-busy,
+recipient-busy, and recipient-full drops; the first drop in each category logs
+one warning and later drops only increment the counter. These counters are not
+visible through the current WIT API. Success means queued, not delivered. There
+is no replay, snapshot, persistence, or acknowledgement. Pending host
+notifications are discarded when the recipient unloads; unloading another plugin
+leaves them queued. Both queues are drained in enqueue order by `poll-message`,
+so ordering is FIFO per recipient mailbox only; there is no total order across
+concurrent players, chat versus commands, joins, or this local event stream.

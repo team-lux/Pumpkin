@@ -1,15 +1,25 @@
 use std::{
     collections::VecDeque,
-    sync::{RwLockWriteGuard, TryLockError},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use super::{Context, LoadedPlugin};
+use super::{Context, LoadedPlugin, PluginManager};
+use crate::plugin::permissions;
+use pumpkin_config::PluginsConfig;
 
 /// Maximum UTF-8 byte length of a mailbox plugin ID.
 pub const MAX_PLUGIN_ID_BYTES: usize = 256;
 /// Maximum byte length of a mailbox payload.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+/// Reserved sender identity for host-originated mailbox messages.
+pub const HOST_SENDER: &str = "pumpkin";
+/// Maximum byte length of a host-originated mailbox payload.
+pub const MAX_HOST_MESSAGE_BYTES: usize = 2047;
 const MAX_MESSAGES: usize = 64;
+const MAX_HOST_MESSAGES: usize = 64;
 
 /// Why a mailbox operation was rejected.
 #[derive(Debug, Clone, Copy)]
@@ -23,7 +33,111 @@ pub enum MailboxError {
     Full,
 }
 
-pub(super) type Mailbox = VecDeque<(u64, MailboxMessage)>;
+pub(super) enum MailboxOrigin {
+    Plugin(u64),
+    Host,
+}
+
+struct QueuedMessage {
+    sequence: u64,
+    origin: MailboxOrigin,
+    message: MailboxMessage,
+}
+
+/// Two bounded FIFO queues per plugin load: plugin-to-plugin IPC keeps its 64-slot
+/// reservation, while host notifications use a separate 64-slot queue and can never
+/// displace pending IPC messages. Both are drained in enqueue order by `poll-message`.
+#[derive(Default)]
+pub(super) struct Mailbox {
+    ipc: VecDeque<QueuedMessage>,
+    host: VecDeque<QueuedMessage>,
+    next_sequence: u64,
+}
+
+impl Mailbox {
+    fn next_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        sequence
+    }
+
+    fn push_ipc(&mut self, token: u64, message: MailboxMessage) -> Result<(), MailboxError> {
+        if self.ipc.len() >= MAX_MESSAGES {
+            return Err(MailboxError::Full);
+        }
+        let sequence = self.next_sequence();
+        self.ipc.push_back(QueuedMessage {
+            sequence,
+            origin: MailboxOrigin::Plugin(token),
+            message,
+        });
+        Ok(())
+    }
+
+    fn push_host(&mut self, message: MailboxMessage) -> Result<(), MailboxError> {
+        if self.host.len() >= MAX_HOST_MESSAGES {
+            return Err(MailboxError::Full);
+        }
+        let sequence = self.next_sequence();
+        self.host.push_back(QueuedMessage {
+            sequence,
+            origin: MailboxOrigin::Host,
+            message,
+        });
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<MailboxMessage> {
+        let take_ipc = match (self.ipc.front(), self.host.front()) {
+            (Some(ipc), Some(host)) => ipc.sequence <= host.sequence,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        if take_ipc {
+            self.ipc.pop_front().map(|queued| queued.message)
+        } else {
+            self.host.pop_front().map(|queued| queued.message)
+        }
+    }
+
+    pub(super) fn remove_sender(&mut self, token: u64) {
+        self.ipc.retain(
+            |queued| !matches!(queued.origin, MailboxOrigin::Plugin(sender) if sender == token),
+        );
+    }
+}
+
+/// Bounded host-notification drop counters. A single warning per category makes
+/// the first drop visible without logging every event on a hot path.
+#[derive(Default)]
+pub(crate) struct HostMailboxLosses {
+    registry_busy: AtomicU64,
+    recipient_busy: AtomicU64,
+    recipient_full: AtomicU64,
+}
+
+impl HostMailboxLosses {
+    fn record(counter: &AtomicU64, reason: &'static str) {
+        if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                "Host mailbox notification dropped ({reason}); further drops are counted"
+            );
+        }
+    }
+
+    fn registry_busy(&self) {
+        Self::record(&self.registry_busy, "mailbox registry busy");
+    }
+
+    fn recipient_busy(&self) {
+        Self::record(&self.recipient_busy, "recipient mailbox busy");
+    }
+
+    fn recipient_full(&self) {
+        Self::record(&self.recipient_full, "recipient host queue full");
+    }
+}
 
 /// A dequeued message with a host-supplied sender.
 pub struct MailboxMessage {
@@ -35,9 +149,11 @@ impl Context {
     /// Opens a mailbox for this load, preserving any posts already queued.
     pub fn register_mailbox(&self) -> Result<(), MailboxError> {
         validate_plugin_id(&self.get_metadata().name)?;
-        let mut plugins = self.try_mailbox_registry()?;
-        let caller = self.mailbox_caller(&mut plugins)?;
-        caller.mailbox.get_or_insert_with(VecDeque::new);
+        let mut plugins = try_write_plugins(&self.plugin_manager)?;
+        let index = self.mailbox_caller_index(&plugins)?;
+        plugins[index]
+            .mailbox
+            .get_or_insert_with(|| Mutex::new(Mailbox::default()));
         Ok(())
     }
 
@@ -54,67 +170,187 @@ impl Context {
             return Err(MailboxError::MessageTooLarge);
         }
 
-        let mut plugins = self.try_mailbox_registry()?;
-        let caller = self.mailbox_caller(&mut plugins)?;
+        let plugins = try_read_plugins(&self.plugin_manager)?;
+        let caller = &plugins[self.mailbox_caller_index(&plugins)?];
         if !caller.is_active {
             return Err(MailboxError::CallerUnavailable);
         }
         let token = caller.token;
-        let mailbox = plugins
-            .iter_mut()
+        let target = plugins
+            .iter()
             .find(|p| p.is_active && p.metadata.name == recipient)
-            .and_then(|p| p.mailbox.as_mut())
+            .and_then(|p| p.mailbox.as_ref())
             .ok_or(MailboxError::RecipientUnavailable)?;
-        if mailbox.len() == MAX_MESSAGES {
-            return Err(MailboxError::Full);
-        }
-        mailbox.push_back((
+        let mut mailbox = try_lock_mailbox(target)?;
+        mailbox.push_ipc(
             token,
             MailboxMessage {
                 sender: sender.clone(),
                 message: message.to_vec(),
             },
-        ));
-        Ok(())
+        )
     }
 
     /// Removes the oldest message queued for this active load.
     pub fn poll_mailbox_message(&self) -> Result<Option<MailboxMessage>, MailboxError> {
-        let mut plugins = self.try_mailbox_registry()?;
-        let caller = self.mailbox_caller(&mut plugins)?;
+        let plugins = try_read_plugins(&self.plugin_manager)?;
+        let caller = &plugins[self.mailbox_caller_index(&plugins)?];
         if !caller.is_active {
             return Err(MailboxError::CallerUnavailable);
         }
-        let mailbox = caller.mailbox.as_mut().ok_or(MailboxError::NotRegistered)?;
-        Ok(mailbox.pop_front().map(|(_, message)| message))
+        let slot = caller.mailbox.as_ref().ok_or(MailboxError::NotRegistered)?;
+        Ok(try_lock_mailbox(slot)?.pop())
     }
 
-    fn try_mailbox_registry(
-        &self,
-    ) -> Result<RwLockWriteGuard<'_, Vec<LoadedPlugin>>, MailboxError> {
-        match self.plugin_manager.plugins.try_write() {
-            Ok(plugins) => Ok(plugins),
-            Err(TryLockError::WouldBlock) => Err(MailboxError::Busy),
-            Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
-        }
-    }
-
-    fn mailbox_caller<'a>(
-        &self,
-        plugins: &'a mut [LoadedPlugin],
-    ) -> Result<&'a mut LoadedPlugin, MailboxError> {
+    fn mailbox_caller_index(&self, plugins: &[LoadedPlugin]) -> Result<usize, MailboxError> {
         // A retired store can outlive its load; matching the name would give it the new queue.
         plugins
-            .iter_mut()
-            .find(|p| !p.unloading && std::ptr::eq(p.context.as_ref(), self) && !self.is_closed())
+            .iter()
+            .position(|p| {
+                !p.unloading && std::ptr::eq(p.context.as_ref(), self) && !self.is_closed()
+            })
             .ok_or(MailboxError::CallerUnavailable)
     }
 }
 
-const fn validate_plugin_id(id: &str) -> Result<(), MailboxError> {
-    if id.is_empty() || id.len() > MAX_PLUGIN_ID_BYTES {
+impl PluginManager {
+    /// Enqueues a host-originated notification for every active, opted-in plugin whose
+    /// metadata requests `permission` and whose configuration explicitly allows it.
+    pub(crate) fn publish_host_mailbox_message(
+        &self,
+        plugins_config: &PluginsConfig,
+        permission: &str,
+        message: &[u8],
+    ) -> usize {
+        if !permissions::is_optional_permission(permission)
+            || message.len() > MAX_HOST_MESSAGE_BYTES
+        {
+            return 0;
+        }
+        let plugins = match try_read_plugins(self) {
+            Ok(plugins) => plugins,
+            Err(_) => {
+                self.host_mailbox_losses.registry_busy();
+                return 0;
+            }
+        };
+        let mut delivered = 0;
+        for plugin in plugins.iter() {
+            if !plugin.is_active || plugin.unloading {
+                continue;
+            }
+            let Some(slot) = plugin.mailbox.as_ref() else {
+                continue;
+            };
+            if !permissions::optional_permission_granted(
+                plugins_config,
+                &plugin.metadata,
+                permission,
+            ) {
+                continue;
+            }
+            let mut mailbox = match slot.try_lock() {
+                Ok(mailbox) => mailbox,
+                Err(TryLockError::WouldBlock) => {
+                    self.host_mailbox_losses.recipient_busy();
+                    continue;
+                }
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            };
+            match mailbox.push_host(MailboxMessage {
+                sender: HOST_SENDER.to_owned(),
+                message: message.to_vec(),
+            }) {
+                Ok(()) => delivered += 1,
+                Err(MailboxError::Full) => self.host_mailbox_losses.recipient_full(),
+                Err(_) => {}
+            }
+        }
+        delivered
+    }
+}
+
+fn try_lock_mailbox(
+    slot: &Mutex<Mailbox>,
+) -> Result<std::sync::MutexGuard<'_, Mailbox>, MailboxError> {
+    match slot.try_lock() {
+        Ok(mailbox) => Ok(mailbox),
+        Err(TryLockError::WouldBlock) => Err(MailboxError::Busy),
+        Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+    }
+}
+
+fn try_read_plugins(
+    manager: &PluginManager,
+) -> Result<std::sync::RwLockReadGuard<'_, Vec<LoadedPlugin>>, MailboxError> {
+    match manager.plugins.try_read() {
+        Ok(plugins) => Ok(plugins),
+        Err(TryLockError::WouldBlock) => Err(MailboxError::Busy),
+        Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+    }
+}
+
+fn try_write_plugins(
+    manager: &PluginManager,
+) -> Result<std::sync::RwLockWriteGuard<'_, Vec<LoadedPlugin>>, MailboxError> {
+    match manager.plugins.try_write() {
+        Ok(plugins) => Ok(plugins),
+        Err(TryLockError::WouldBlock) => Err(MailboxError::Busy),
+        Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+    }
+}
+
+fn validate_plugin_id(id: &str) -> Result<(), MailboxError> {
+    if id.is_empty() || id.len() > MAX_PLUGIN_ID_BYTES || id == HOST_SENDER {
         Err(MailboxError::InvalidPluginId)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(sender: &str, body: &[u8]) -> MailboxMessage {
+        MailboxMessage {
+            sender: sender.to_owned(),
+            message: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn host_and_ipc_queues_are_bounded_separately_and_keep_enqueue_order() {
+        let mut mailbox = Mailbox::default();
+        for _ in 0..MAX_HOST_MESSAGES {
+            assert!(mailbox.push_host(message(HOST_SENDER, b"h")).is_ok());
+        }
+        assert!(matches!(
+            mailbox.push_host(message(HOST_SENDER, b"h")),
+            Err(MailboxError::Full)
+        ));
+        for _ in 0..MAX_MESSAGES {
+            assert!(mailbox.push_ipc(7, message("plugin", b"p")).is_ok());
+        }
+        assert!(matches!(
+            mailbox.push_ipc(7, message("plugin", b"p")),
+            Err(MailboxError::Full)
+        ));
+        mailbox.remove_sender(7);
+        assert!(mailbox.ipc.is_empty());
+        assert_eq!(mailbox.host.len(), MAX_HOST_MESSAGES);
+
+        let mut mailbox = Mailbox::default();
+        mailbox.push_host(message(HOST_SENDER, b"h1")).unwrap();
+        mailbox.push_ipc(1, message("plugin", b"p1")).unwrap();
+        mailbox.push_host(message(HOST_SENDER, b"h2")).unwrap();
+        assert_eq!(
+            [
+                mailbox.pop().unwrap().message,
+                mailbox.pop().unwrap().message,
+                mailbox.pop().unwrap().message,
+            ],
+            [b"h1".to_vec(), b"p1".to_vec(), b"h2".to_vec()]
+        );
     }
 }

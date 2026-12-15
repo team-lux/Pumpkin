@@ -4,6 +4,7 @@ pub mod handlers;
 pub mod hub;
 #[cfg(target_os = "linux")]
 pub(crate) mod local_events;
+mod notifications;
 pub mod rpc;
 
 use std::{

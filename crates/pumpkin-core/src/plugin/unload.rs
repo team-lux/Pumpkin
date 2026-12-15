@@ -359,8 +359,10 @@ impl PluginManager {
                 plugin.metadata.clone(),
                 plugin.path.clone(),
             );
-            for mailbox in plugins.iter_mut().filter_map(|p| p.mailbox.as_mut()) {
-                mailbox.retain(|(sender, _)| *sender != token);
+            for slot in plugins.iter().filter_map(|p| p.mailbox.as_ref()) {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_sender(token);
             }
             break claimed;
         };

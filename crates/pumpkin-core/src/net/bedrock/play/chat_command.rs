@@ -36,6 +36,11 @@ impl BedrockClient {
                     &player.gameprofile.name,
                     &command,
                 );
+                server.publish_plugin_player_command(
+                    player.gameprofile.id,
+                    &player.gameprofile.name,
+                    &command,
+                );
 
                 if server.advanced_config.commands.log_console {
                     info!(

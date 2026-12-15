@@ -104,9 +104,14 @@ impl JavaClient {
                         None,
                     );
                     // Plugins may specify an audience even though this broadcaster ignores it.
-                    #[cfg(target_os = "linux")]
                     if event.recipients.is_empty() && Arc::ptr_eq(player, &event.player) {
+                        #[cfg(target_os = "linux")]
                         server.management_hub.publish_local_global_chat(
+                            gameprofile.id,
+                            &gameprofile.name,
+                            outgoing.signed_content(),
+                        );
+                        server.publish_plugin_global_chat(
                             gameprofile.id,
                             &gameprofile.name,
                             outgoing.signed_content(),

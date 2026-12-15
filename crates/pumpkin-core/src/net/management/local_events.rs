@@ -29,8 +29,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::{dto::PlayerDto, hub::ManagementHub, rpc::JSON_RPC_VERSION};
-use crate::net::java::play::ChatError;
+use super::{
+    dto::PlayerDto,
+    hub::ManagementHub,
+    notifications::{
+        MAX_PLAYER_NAME_BYTES, command_summary, is_valid_chat_body, is_valid_event_text,
+        is_valid_player_name,
+    },
+    rpc::JSON_RPC_VERSION,
+};
+use crate::plugin::mailbox::MAX_HOST_MESSAGE_BYTES;
 
 const SOCKET_NAME: &str = "events.sock";
 const CHAT_SOCKET_NAME: &str = "discord-chat.sock";
@@ -38,15 +46,12 @@ const PLAYER_SNAPSHOT_SOCKET_NAME: &str = "players.sock";
 const CONSOLE_COMMAND_SOCKET_NAME: &str = "console-command.sock";
 const LISTEN_BACKLOG: u32 = 8;
 pub(super) const LOCAL_EVENT_CAPACITY: usize = 64;
-const MAX_PLAYER_NAME_BYTES: usize = 256;
 const MAX_DEATH_MESSAGE_BYTES: usize = 512;
 const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
 const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
-const MAX_COMMAND_BYTES: usize = 512;
 const MAX_NATION_ACTION_TEXT_BYTES: usize = 256;
 const MAX_NATION_ACTION_KIND_BYTES: usize = 64;
-const COMMAND_ARGUMENTS_OMITTED: &str = " [arguments omitted]";
-const MAX_FRAME_BYTES: usize = 2048;
+const MAX_FRAME_BYTES: usize = MAX_HOST_MESSAGE_BYTES + 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CHAT_FRAME_BYTES: usize = 32 * 1024;
 const MAX_CHAT_NAME_CHARS: usize = 16;
@@ -141,7 +146,7 @@ impl LocalEvent {
     }
 
     pub(super) fn global_chat(id: Uuid, name: &str, message: &str) -> Self {
-        if !is_valid_player_name(name) || ChatError::validate_plain_text(message).is_err() {
+        if !is_valid_player_name(name) || !is_valid_chat_body(message) {
             return Self::Gap;
         }
 
@@ -297,39 +302,6 @@ impl LocalEvent {
         }
         Ok(Self::Notification(notification))
     }
-}
-
-fn is_valid_player_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_PLAYER_NAME_BYTES && !name.chars().any(char::is_control)
-}
-
-fn is_valid_event_text(text: &str, max_bytes: usize) -> bool {
-    !text.is_empty()
-        && text.len() <= max_bytes
-        && !text
-            .chars()
-            .any(|character| character.is_control() || character == '§')
-}
-
-/// Reduces a dispatched command to its root token, dropping every argument.
-///
-/// Wrapper arguments can hold private text, for example `execute run nc <message>`,
-/// so only the first whitespace-separated token is published.
-fn command_summary(command: &str) -> Option<String> {
-    let mut tokens = command.split_whitespace();
-    let root = tokens.next()?;
-    let summary = if tokens.next().is_some() {
-        format!("{root}{COMMAND_ARGUMENTS_OMITTED}")
-    } else {
-        root.to_owned()
-    };
-    is_valid_command(&summary).then_some(summary)
-}
-
-fn is_valid_command(command: &str) -> bool {
-    !command.is_empty()
-        && command.len() <= MAX_COMMAND_BYTES
-        && !command.chars().any(char::is_control)
 }
 
 pub struct LocalEventBridge {
@@ -1233,7 +1205,10 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     use super::*;
-    use crate::net::management::hub::ManagementSettings;
+    use crate::net::management::{
+        hub::ManagementSettings,
+        notifications::{COMMAND_ARGUMENTS_OMITTED, MAX_COMMAND_BYTES},
+    };
 
     fn private_tempdir() -> TempDir {
         Builder::new()

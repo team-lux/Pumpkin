@@ -560,6 +560,7 @@ pub struct PluginManager {
     // Background task for hot reloading
     hot_reload_task: RwLock<Option<JoinHandle<()>>>,
     hot_reload_enabled: AtomicBool,
+    host_mailbox_losses: mailbox::HostMailboxLosses,
     // Thread ID of the thread that created the plugin manager.
     // Permission prompts use rustyline, which is only safe on this thread.
     main_thread_id: ThreadId,
@@ -582,7 +583,7 @@ struct LoadedPlugin {
     unloading: bool,
     context: Arc<Context>,
     path: PathBuf,
-    mailbox: Option<mailbox::Mailbox>,
+    mailbox: Option<SyncMutex<mailbox::Mailbox>>,
 }
 
 /// Error types for plugin management
@@ -647,6 +648,7 @@ impl PluginManager {
             state_notify: Arc::new(Notify::new()),
             hot_reload_task: RwLock::new(None),
             hot_reload_enabled: AtomicBool::new(false),
+            host_mailbox_losses: mailbox::HostMailboxLosses::default(),
             main_thread_id: std::thread::current().id(),
             id: NEXT_MANAGER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -2403,8 +2405,7 @@ fn required_permissions(requested: &[String], is_blocked: impl Fn(&str) -> bool)
     requested
         .iter()
         .filter(|permission| {
-            !is_blocked(permission)
-                && permission.as_str() != permissions::MANAGEMENT_NATION_CHAT_PUBLISH
+            !is_blocked(permission) && !permissions::is_optional_permission(permission)
         })
         .cloned()
         .collect()

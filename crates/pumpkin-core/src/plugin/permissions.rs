@@ -71,6 +71,64 @@ pub const SERVER_SHUTDOWN: &str = "server.shutdown";
 /// Allows publishing nation-chat and nation-action events to the local management event stream.
 pub const MANAGEMENT_NATION_CHAT_PUBLISH: &str = "management.nation-chat.publish";
 
+/// Allows receiving host-published Java global chat notifications through a mailbox.
+pub const MANAGEMENT_GLOBAL_CHAT_RECEIVE: &str = "management.global-chat.receive";
+
+/// Allows receiving host-published redacted command notifications through a mailbox.
+pub const MANAGEMENT_COMMANDS_RECEIVE: &str = "management.commands.receive";
+
+/// Allows receiving host-published player notices through a mailbox.
+pub const MANAGEMENT_PLAYER_NOTICES_RECEIVE: &str = "management.player-notices.receive";
+
+/// Returns whether a permission is optional and requires explicit allowlisting.
+#[must_use]
+pub fn is_optional_permission(permission: &str) -> bool {
+    matches!(
+        permission,
+        MANAGEMENT_NATION_CHAT_PUBLISH
+            | MANAGEMENT_GLOBAL_CHAT_RECEIVE
+            | MANAGEMENT_COMMANDS_RECEIVE
+            | MANAGEMENT_PLAYER_NOTICES_RECEIVE
+    )
+}
+
+/// Returns whether a plugin requested and is granted `permission` under the configured policy.
+#[must_use]
+pub fn plugin_permission_granted(
+    plugins: &pumpkin_config::PluginsConfig,
+    metadata: &super::PluginMetadata,
+    permission: &str,
+) -> bool {
+    if !metadata
+        .permissions
+        .iter()
+        .any(|requested| requested == permission)
+    {
+        return false;
+    }
+    let plugin_override = plugins.overrides.get(&metadata.name);
+    let blocked = plugins.blocked_permissions.iter().any(|b| b == permission)
+        || plugin_override.is_some_and(|o| o.blocked_permissions.iter().any(|b| b == permission));
+    if blocked {
+        return false;
+    }
+    if !is_optional_permission(permission) {
+        return true;
+    }
+    plugins.allowed_permissions.iter().any(|a| a == permission)
+        || plugin_override.is_some_and(|o| o.allowed_permissions.iter().any(|a| a == permission))
+}
+
+/// Returns whether an optional host-notification permission is granted.
+#[must_use]
+pub fn optional_permission_granted(
+    plugins: &pumpkin_config::PluginsConfig,
+    metadata: &super::PluginMetadata,
+    permission: &str,
+) -> bool {
+    is_optional_permission(permission) && plugin_permission_granted(plugins, metadata, permission)
+}
+
 #[must_use]
 pub fn get_permission_description(permission: &str) -> Option<&'static str> {
     match permission {
@@ -112,6 +170,15 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
         MANAGEMENT_NATION_CHAT_PUBLISH => Some(
             "Allows publishing nation-chat and nation-action events to the local management event stream.",
         ),
+        MANAGEMENT_GLOBAL_CHAT_RECEIVE => Some(
+            "Allows receiving host-published Java global chat notifications through a mailbox.",
+        ),
+        MANAGEMENT_COMMANDS_RECEIVE => Some(
+            "Allows receiving host-published redacted command notifications through a mailbox.",
+        ),
+        MANAGEMENT_PLAYER_NOTICES_RECEIVE => {
+            Some("Allows receiving host-published player notices through a mailbox.")
+        }
         p if p.starts_with(SYS_ENV_PREFIX) => {
             Some("Allows the plugin to read specific environment variables.")
         }

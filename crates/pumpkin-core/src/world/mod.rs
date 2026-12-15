@@ -4358,6 +4358,7 @@ impl World {
         if !event.cancelled {
             self.broadcast_system_message(&event.join_message, false);
             info!("{}", event.join_message.to_pretty_console());
+            server.publish_plugin_player_join(player.gameprofile.id, &player.gameprofile.name);
         }
         server.notify_update_if_op(player);
     }

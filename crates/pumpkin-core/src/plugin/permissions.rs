@@ -38,6 +38,9 @@ pub const NETWORK_OUTBOUND: &str = "network.outbound";
 /// This is separate from `network.outbound`. This allows the use of `wasi:http`; the other allows the more powerful `wasi:sockets`.
 pub const HTTP_OUTBOUND: &str = "http.outbound";
 
+/// Allows the plugin to read files within its own configuration folder (`config/<name>`).
+pub const FS_READ_CONFIG: &str = "fs.read.config";
+
 /// Allows the plugin to read files within its own data folder (`plugins/data/<name>`).
 pub const FS_READ_DATA: &str = "fs.read.data";
 
@@ -161,6 +164,9 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
         }
         HTTP_OUTBOUND => {
             Some("Allows the plugin to make outbound HTTP requests (through `wasi:http`)")
+        }
+        FS_READ_CONFIG => {
+            Some("Allows the plugin to read files within its own configuration folder.")
         }
         FS_READ_DATA => Some("Allows the plugin to read files within its own data folder."),
         FS_WRITE_DATA => Some(

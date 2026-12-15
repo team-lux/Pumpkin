@@ -655,6 +655,13 @@ pub async fn on_load(
                 },
             )?;
         }
+
+        if has_permission(permissions::FS_READ_CONFIG) {
+            let config_folder = Path::new("config").join(&metadata.name);
+            if config_folder.is_dir() {
+                builder.preopened_dir(config_folder, "config", FsPerms::ReadOnly)?;
+            }
+        }
         None
     };
 

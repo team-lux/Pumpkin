@@ -375,6 +375,11 @@ fn is_plugin_file(path: &Path) -> bool {
 /// Server permission namespaces, never a plugin name.
 const RESERVED_NAMESPACES: [&str; 2] = ["minecraft", "pumpkin"];
 
+/// Whether `name` can be used as one folder under the plugin data and config roots.
+fn is_valid_plugin_folder_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
 /// How long an unload waits for events still running the plugin's handlers.
 const HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDLER_DRAIN_POLL: Duration = Duration::from_millis(10);
@@ -948,6 +953,8 @@ impl PluginManager {
             Some("is reserved by the server")
         } else if metadata.name.contains(':') {
             Some("contains ':'")
+        } else if !is_valid_plugin_folder_name(&metadata.name) {
+            Some("is not a single path component")
         } else {
             None
         };

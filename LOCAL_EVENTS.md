@@ -367,3 +367,16 @@ are drained in enqueue order by `poll-message`, so ordering is FIFO per
 recipient mailbox only; there is no total order across concurrent players,
 chat versus commands, joins, deaths, advancements, console output, or this
 local event stream.
+
+## Plugin configuration folder
+
+Wasm plugins that request and are granted `fs.read.config` also see the server
+working directory's `config/<plugin name>` folder preopened read-only at
+`config` in their sandbox. The host exposes only that plugin's folder. It does
+not create the folder: if `config/<plugin name>` is missing or is not a
+directory, the guest gets no `config` preopen. Writes through the preopen are
+denied. The existing `plugins/data/<plugin name>` preopen and its permission
+gating and creation behavior are unchanged. Plugin names that are empty, `.`,
+`..`, or contain `/`, `\`, `:`, or NUL are rejected before any data or config
+folder path is constructed. Native WIT and legacy native plugins are outside the
+WASI sandbox and keep their existing direct host filesystem access.

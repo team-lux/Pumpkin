@@ -34,6 +34,9 @@ pub const NETWORK_OUTBOUND: &str = "network.outbound";
 /// Separate from `network.outbound`; uses `wasi:http`
 pub const HTTP_OUTBOUND: &str = "http.outbound";
 
+/// Read files within its own configuration folder (`config/<name>`)
+pub const FS_READ_CONFIG: &str = "fs.read.config";
+
 /// Read files within its own data folder (`plugins/data/<name>`)
 pub const FS_READ_DATA: &str = "fs.read.data";
 

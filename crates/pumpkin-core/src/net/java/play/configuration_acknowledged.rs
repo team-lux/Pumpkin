@@ -8,6 +8,6 @@ impl JavaClient {
             "Player {} acknowledged configuration switch",
             player.gameprofile.name
         );
-        self.connection_state.store(ConnectionState::Config);
+        self.store_play_state(ConnectionState::Config);
     }
 }

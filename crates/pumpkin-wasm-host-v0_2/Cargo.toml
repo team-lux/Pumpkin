@@ -31,5 +31,9 @@ tracing.workspace = true
 uuid.workspace = true
 wasmtime = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+wasm-encoder.workspace = true
+
 [lints]
 workspace = true

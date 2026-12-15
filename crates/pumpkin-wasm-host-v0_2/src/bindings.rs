@@ -64,6 +64,7 @@ define_v0_2_bindings! {
         "pumpkin:plugin/player@0.2.0.[method]java-player.clear-dialog": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]java-player.kick": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]bedrock-player.kick": async | store | trappable,
+        "pumpkin:plugin/player-waypoint@0.2.0.try-send-waypoint": async | trappable,
         "pumpkin:plugin/server@0.2.0.[method]ban-manager.ban-ip": async | store | trappable,
         "pumpkin:plugin/server@0.2.0.[method]ban-manager.ban-player": async | store | trappable,
         "pumpkin:plugin/server@0.2.0.[method]op-manager.deop-player": async | store | trappable,

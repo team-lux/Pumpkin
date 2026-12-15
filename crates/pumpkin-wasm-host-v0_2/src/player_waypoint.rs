@@ -1,0 +1,788 @@
+//! Waypoint-specific Java sends that report whether the packet was queued.
+//!
+//! `try-send-waypoint` is the stateless, event-processed send. `track-waypoint` is the opt-in
+//! lease path: the host assigns the tracked-waypoint identifier and commits it with the queued
+//! track packet. Lease packets bypass `PacketSentEvent`; see the WIT contract for why and what
+//! that costs.
+//!
+//! A cancelled guest call is not shown to be a prompt release in the retained case. The focused
+//! tests in this module use synthetic components, not the full `plugin` world or the exact
+//! `track-waypoint` WIT boundary; they exercise the same `add_res` -> return own-resource handoff
+//! and a destructor that performs the production table delete. Those tests show Wasmtime can
+//! retain a guest-held own resource in the store until store teardown. The exact production
+//! handoff is unverified: if it retains the resource, cleanup waits for store teardown; if it does
+//! not, normal resource drop performs cleanup. The host therefore claims bounded cleanup at
+//! teardown only for a retained resource, not cancellation-safe prompt release. A per-store
+//! capacity reservation bounds retained handles across reconnects, where the per-connection limit
+//! alone would not.
+//!
+//! In the stateless path, a guest passes one tracked-waypoint packet and gets the result of the
+//! connection's actual enqueue attempt. True means the host accepted the packet into the outbound
+//! queue after its normal translation and `PacketSentEvent` processing, not that the client
+//! received it. That accepted packet is the translated, event-processed form, so a handler may
+//! replace or cancel it. False means it was not queued: the player is not Java, encoding failed, a
+//! handler cancelled it, the connection is closed, or the outbound buffer is full.
+//!
+//! The stateless import is async and performs the enqueue on the blocking pool inside the guest's
+//! active context, so `PacketSentEvent` callbacks can reenter the guest instead of borrowing the
+//! store for a synchronous host call. Lease packets have no callback, so their path is direct.
+
+use std::sync::Arc;
+
+use pumpkin_core::net::ClientPlatform;
+use pumpkin_core::net::java::WaypointLease as CoreWaypointLease;
+use pumpkin_data::packet::CURRENT_MC_VERSION;
+use pumpkin_protocol::ConnectionState;
+use pumpkin_protocol::java::client::play::{
+    CWaypoint as ProtocolWaypoint, TrackedWaypoint, WaypointIcon, WaypointOperation, WaypointTarget,
+};
+use pumpkin_util::version::JavaMinecraftVersion;
+use pumpkin_wasm_host_common::state::{
+    FromResource, ResourceCapacity, ResourceCapacityReservation,
+};
+use wasmtime::component::{Accessor, HasSelf, Resource};
+
+use crate::{
+    AccessorExt, PluginHostState,
+    pumpkin::plugin::{
+        java_packets::{
+            CWaypoint, TrackedWaypoint as WitTrackedWaypoint, WaypointIcon as WitWaypointIcon,
+            WaypointOperation as WitOperation, WaypointTarget as WitTarget,
+        },
+        player::JavaPlayer as WitJavaPlayer,
+        player_waypoint::{
+            Host, HostWaypointLease, HostWaypointLeaseWithStore, HostWithStore,
+            WaypointLease as WitWaypointLease,
+        },
+    },
+    run_blocking,
+};
+
+/// Most waypoint-lease reservations one plugin store may hold.
+///
+/// A per-connection limit cannot bound retained resources across reconnects: a guest can hold
+/// handles whose connection is gone until the store is torn down. Each admitted resource reserves
+/// one slot before its track is queued and releases it when the resource drops, so retained
+/// handles left by a cancelled call stay covered.
+const MAX_WAYPOINT_LEASES_PER_STORE: usize = 256;
+
+#[doc(hidden)]
+pub struct WaypointLeaseResource {
+    lease: Arc<CoreWaypointLease>,
+    /// Keeps the store admission slot until this resource is dropped. A cancelled call that
+    /// leaves the resource in the store therefore also leaves the slot reserved, which is what
+    /// makes the store bound cover retained handles.
+    _reservation: ResourceCapacityReservation,
+}
+
+#[derive(Debug)]
+enum LeaseAdmissionError {
+    StoreFull,
+    NotQueued,
+}
+
+/// Reserves one store slot before the track packet can be queued, then binds the lease to it.
+///
+/// A failed commit returns after dropping the reservation, so it has no queue or capacity effect.
+/// A successful result carries the reservation into the resource table.
+fn commit_lease_with_capacity(
+    client: &Arc<ClientPlatform>,
+    capacity: &Arc<ResourceCapacity>,
+    packet_data: bytes::Bytes,
+    identifier: uuid::Uuid,
+) -> Result<WaypointLeaseResource, LeaseAdmissionError> {
+    let reservation = capacity
+        .try_reserve()
+        .ok_or(LeaseAdmissionError::StoreFull)?;
+    let lease = CoreWaypointLease::commit(client, packet_data, identifier)
+        .ok_or(LeaseAdmissionError::NotQueued)?;
+    Ok(WaypointLeaseResource {
+        lease: Arc::new(lease),
+        _reservation: reservation,
+    })
+}
+
+impl FromResource for WitWaypointLease {
+    type Internal = WaypointLeaseResource;
+}
+
+impl Host for PluginHostState {}
+
+impl HostWaypointLease for PluginHostState {
+    fn drop(&mut self, resource: Resource<WitWaypointLease>) -> wasmtime::Result<()> {
+        self.resource_table
+            .delete::<WaypointLeaseResource>(Resource::new_own(resource.rep()))?;
+        Ok(())
+    }
+}
+
+impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
+    #[allow(clippy::unused_async)]
+    async fn track_waypoint(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<WitJavaPlayer>,
+        icon: Option<WitWaypointIcon>,
+        target: WitTarget,
+    ) -> wasmtime::Result<Result<Resource<WitWaypointLease>, String>> {
+        let player = accessor.get_res(&player)?;
+        let Some(java) = player.client.java() else {
+            return Ok(Err("player is not a Java player".to_string()));
+        };
+        if java.version.load() != CURRENT_MC_VERSION {
+            return Ok(Err(
+                "waypoint leases require the current Java protocol version".to_string(),
+            ));
+        }
+        if java.connection_state.load() != ConnectionState::Play {
+            return Ok(Err(
+                "waypoint leases require a Java play connection".to_string()
+            ));
+        }
+        let capacity = accessor.with(|mut access| {
+            Arc::clone(
+                access
+                    .get()
+                    .waypoint_lease_capacity
+                    .get_or_init(|| Arc::new(ResourceCapacity::new(MAX_WAYPOINT_LEASES_PER_STORE))),
+            )
+        });
+
+        let identifier = uuid::Uuid::new_v4();
+        let Some(bytes) = serialize_lease_packet(identifier, WitOperation::Track, icon, target)
+        else {
+            return Ok(Err("could not encode waypoint track packet".to_string()));
+        };
+        let resource =
+            match commit_lease_with_capacity(&player.client, &capacity, bytes, identifier) {
+                Ok(resource) => resource,
+                Err(LeaseAdmissionError::StoreFull) => {
+                    return Ok(Err(
+                        "waypoint lease limit for this plugin store reached".to_string()
+                    ));
+                }
+                Err(LeaseAdmissionError::NotQueued) => {
+                    return Ok(Err(
+                        "waypoint lease was not queued; the connection is full or closed"
+                            .to_string(),
+                    ));
+                }
+            };
+        let resource = accessor.add_res(resource)?;
+        Ok(Ok(resource))
+    }
+
+    async fn try_send_waypoint(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<WitJavaPlayer>,
+        waypoint: CWaypoint,
+    ) -> wasmtime::Result<bool> {
+        let player = accessor.get_res(&player)?;
+        if player.client.java().is_none() {
+            return Ok(false);
+        }
+        let Some(bytes) =
+            serialize_waypoint_packet(&waypoint, pumpkin_data::packet::CURRENT_MC_VERSION)
+        else {
+            return Ok(false);
+        };
+        run_blocking(accessor, move || {
+            player
+                .client
+                .java()
+                .is_some_and(|client| client.try_enqueue_packet_data(bytes))
+        })
+        .await
+    }
+}
+
+impl HostWaypointLeaseWithStore<PluginHostState> for HasSelf<PluginHostState> {
+    #[allow(clippy::unused_async)]
+    async fn update(
+        accessor: &Accessor<PluginHostState, Self>,
+        resource: Resource<WitWaypointLease>,
+        icon: Option<WitWaypointIcon>,
+        target: WitTarget,
+    ) -> wasmtime::Result<bool> {
+        let lease = lease_from_resource(accessor, &resource)?;
+        let Some(bytes) =
+            serialize_lease_packet(lease.identifier(), WitOperation::Update, icon, target)
+        else {
+            return Ok(false);
+        };
+        Ok(lease.update(bytes))
+    }
+
+    #[allow(clippy::unused_async)]
+    async fn untrack(
+        accessor: &Accessor<PluginHostState, Self>,
+        resource: Resource<WitWaypointLease>,
+    ) -> wasmtime::Result<bool> {
+        let lease = lease_from_resource(accessor, &resource)?;
+        Ok(lease.untrack())
+    }
+}
+
+fn lease_from_resource(
+    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
+    resource: &Resource<WitWaypointLease>,
+) -> wasmtime::Result<Arc<CoreWaypointLease>> {
+    accessor.with(|mut host| -> wasmtime::Result<_> {
+        let handle =
+            host.get()
+                .resource_table
+                .get(&Resource::<WaypointLeaseResource>::new_borrow(
+                    resource.rep(),
+                ))?;
+        Ok(Arc::clone(&handle.lease))
+    })
+}
+
+fn serialize_lease_packet(
+    identifier: uuid::Uuid,
+    operation: WitOperation,
+    icon: Option<WitWaypointIcon>,
+    target: WitTarget,
+) -> Option<bytes::Bytes> {
+    let packet = CWaypoint {
+        operation,
+        waypoint: WitTrackedWaypoint {
+            identifier: <crate::pumpkin::plugin::uuid::Uuid as crate::uuid::UuidExt>::to_wit(
+                &identifier,
+            ),
+            icon,
+            target,
+        },
+    };
+    serialize_waypoint_packet(&packet, CURRENT_MC_VERSION)
+}
+
+/// Serializes a `CWaypoint` with the existing protocol `CWaypoint` encoder.
+///
+/// The generated `serialize_java_packet` has no arm for this packet because the packet-mapping
+/// generator cannot express its nested helper types, so this hand-written fallback covers only
+/// `CWaypoint`.
+pub(crate) fn serialize_waypoint_packet(
+    data: &CWaypoint,
+    version: JavaMinecraftVersion,
+) -> Option<bytes::Bytes> {
+    let operation = match data.operation {
+        WitOperation::Track => WaypointOperation::Track,
+        WitOperation::Untrack => WaypointOperation::Untrack,
+        WitOperation::Update => WaypointOperation::Update,
+    };
+    let identifier =
+        uuid::Uuid::from_u64_pair(data.waypoint.identifier.high, data.waypoint.identifier.low);
+    let icon = data.waypoint.icon.as_ref().map(|icon| WaypointIcon {
+        style: icon.style.as_deref(),
+        color: icon.color,
+    });
+    let target = match &data.waypoint.target {
+        WitTarget::Position(pos) => WaypointTarget::Position(
+            pumpkin_util::math::position::BlockPos::new(pos.0, pos.1, pos.2),
+        ),
+        WitTarget::Chunk(chunk) => WaypointTarget::Chunk {
+            x: chunk.x,
+            z: chunk.z,
+        },
+        WitTarget::Azimuth(angle) => WaypointTarget::Azimuth(*angle),
+        WitTarget::Empty => WaypointTarget::Empty,
+    };
+    let waypoint = TrackedWaypoint {
+        identifier,
+        icon,
+        target,
+    };
+    let protocol_packet = ProtocolWaypoint {
+        operation,
+        waypoint,
+    };
+    let mut buf = Vec::new();
+    if let Err(error) = pumpkin_core::net::java::JavaClient::write_packet_for_version(
+        &protocol_packet,
+        version,
+        &mut buf,
+    ) {
+        tracing::warn!(?error, "Could not encode plugin waypoint packet");
+        return None;
+    }
+    Some(buf.into())
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    //! Synthetic component tests for Wasmtime own-resource ownership. They do not instantiate
+    //! the full plugin world or the real `track-waypoint` handoff.
+
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::sync::Notify;
+    use wasm_encoder::{
+        CodeSection, ComponentBuilder, ComponentExportKind, ComponentTypeRef, ComponentValType,
+        EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
+        Instruction, Module, ModuleArg, PrimitiveValType, TypeBounds, TypeSection, ValType,
+    };
+    use wasmtime::{
+        Config, Engine, Store,
+        component::{Component, Linker, Resource, ResourceTable, ResourceType},
+    };
+
+    /// Mirrors [`crate::player_waypoint::WaypointLeaseResource`]: the store owns the value and
+    /// the linked WIT destructor removes exactly that table entry.
+    struct TestResource {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TestResource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CancelState {
+        table: ResourceTable,
+    }
+
+    /// Guest holds the own resource in a local and blocks in `wait`.
+    fn guest_holding_component() -> Vec<u8> {
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []); // wait / run
+        types.ty().function([], [ValType::I32]); // make
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("", "make", EntityType::Function(1));
+        imports.import("", "wait", EntityType::Function(0));
+        module.section(&imports);
+
+        let mut functions = FunctionSection::new();
+        functions.function(0); // run
+        module.section(&functions);
+
+        let mut exports = ExportSection::new();
+        exports.export("run", ExportKind::Func, 2);
+        module.section(&exports);
+
+        let mut body = Function::new([(1, ValType::I32)]);
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::LocalSet(0));
+        body.instruction(&Instruction::Call(1));
+        body.instruction(&Instruction::End);
+        let mut code = CodeSection::new();
+        code.function(&body);
+        module.section(&code);
+
+        let mut component = ComponentBuilder::default();
+        let item = component.import("item", ComponentTypeRef::Type(TypeBounds::SubResource));
+        let (owned_item, owned) = component.type_defined(Some("owned-item"));
+        owned.own(item);
+
+        let (make_type, mut make_sig) = component.type_function(Some("make-type"));
+        make_sig
+            .async_(true)
+            .params([] as [(&str, PrimitiveValType); 0])
+            .result(Some(ComponentValType::Type(owned_item)));
+        let make = component.import("make", ComponentTypeRef::Func(make_type));
+
+        let (wait_type, mut wait_sig) = component.type_function(Some("wait-type"));
+        wait_sig
+            .async_(true)
+            .params([] as [(&str, PrimitiveValType); 0])
+            .result(None);
+        let wait = component.import("wait", ComponentTypeRef::Func(wait_type));
+
+        let (run_type, mut run_sig) = component.type_function(Some("run-type"));
+        run_sig
+            .async_(true)
+            .params([] as [(&str, PrimitiveValType); 0])
+            .result(None);
+
+        let lowered_make = component.lower_func(Some("make-lowered"), make, []);
+        let lowered_wait = component.lower_func(Some("wait-lowered"), wait, []);
+        let module = component.core_module(Some("guest"), &module);
+        let host = component.core_instantiate_exports(
+            Some("host-instance"),
+            [
+                ("make", ExportKind::Func, lowered_make),
+                ("wait", ExportKind::Func, lowered_wait),
+            ],
+        );
+        let guest = component.core_instantiate(
+            Some("guest-instance"),
+            module,
+            [("", ModuleArg::Instance(host))],
+        );
+        let run_core =
+            component.core_alias_export(Some("run-core"), guest, "run", ExportKind::Func);
+        let run = component.lift_func(Some("run"), run_core, run_type, []);
+        component.export("run", ComponentExportKind::Func, run, None);
+        component.finish()
+    }
+
+    /// Guest drops the own resource that the host `make` returned. This is the production
+    /// return-then-drop path and exercises the linked WIT destructor.
+    fn guest_make_drop_component() -> Vec<u8> {
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []); // run
+        types.ty().function([], [ValType::I32]); // make
+        types.ty().function([ValType::I32], []); // drop
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("", "make", EntityType::Function(1));
+        imports.import("", "drop", EntityType::Function(2));
+        module.section(&imports);
+
+        let mut functions = FunctionSection::new();
+        functions.function(0); // run
+        module.section(&functions);
+
+        let mut exports = ExportSection::new();
+        exports.export("run", ExportKind::Func, 2);
+        module.section(&exports);
+
+        let mut body = Function::new([(1, ValType::I32)]);
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::LocalSet(0));
+        body.instruction(&Instruction::LocalGet(0));
+        body.instruction(&Instruction::Call(1));
+        body.instruction(&Instruction::End);
+        let mut code = CodeSection::new();
+        code.function(&body);
+        module.section(&code);
+
+        let mut component = ComponentBuilder::default();
+        let item = component.import("item", ComponentTypeRef::Type(TypeBounds::SubResource));
+        let resource_drop = component.resource_drop(item);
+        let (owned_item, owned) = component.type_defined(Some("owned-item"));
+        owned.own(item);
+
+        let (make_type, mut make_sig) = component.type_function(Some("make-type"));
+        make_sig
+            .async_(true)
+            .params([] as [(&str, PrimitiveValType); 0])
+            .result(Some(ComponentValType::Type(owned_item)));
+        let make = component.import("make", ComponentTypeRef::Func(make_type));
+
+        let (run_type, mut run_sig) = component.type_function(Some("run-type"));
+        run_sig
+            .async_(true)
+            .params([] as [(&str, PrimitiveValType); 0])
+            .result(None);
+
+        let lowered_make = component.lower_func(Some("make-lowered"), make, []);
+        let module = component.core_module(Some("guest"), &module);
+        let host = component.core_instantiate_exports(
+            Some("host-instance"),
+            [
+                ("make", ExportKind::Func, lowered_make),
+                ("drop", ExportKind::Func, resource_drop),
+            ],
+        );
+        let guest = component.core_instantiate(
+            Some("guest-instance"),
+            module,
+            [("", ModuleArg::Instance(host))],
+        );
+        let run_core =
+            component.core_alias_export(Some("run-core"), guest, "run", ExportKind::Func);
+        let run = component.lift_func(Some("run"), run_core, run_type, []);
+        component.export("run", ComponentExportKind::Func, run, None);
+        component.finish()
+    }
+
+    fn test_engine() -> Engine {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.wasm_component_model_async(true);
+        config.concurrency_support(true);
+        Engine::new(&config).expect("test engine")
+    }
+
+    fn state() -> CancelState {
+        CancelState {
+            table: ResourceTable::new(),
+        }
+    }
+
+    fn link_resource(linker: &mut Linker<CancelState>) {
+        linker
+            .root()
+            .resource(
+                "item",
+                ResourceType::host::<TestResource>(),
+                |mut store, rep| {
+                    // Production destructor equivalent: delete exactly the guest's entry.
+                    store
+                        .data_mut()
+                        .table
+                        .delete::<TestResource>(Resource::<TestResource>::new_own(rep))?;
+                    Ok(())
+                },
+            )
+            .expect("link host resource");
+    }
+
+    fn link_immediate_make(linker: &mut Linker<CancelState>, drops: Arc<AtomicUsize>) {
+        linker
+            .root()
+            .func_wrap_concurrent("make", move |accessor, ()| {
+                let drops = Arc::clone(&drops);
+                let resource = accessor.with(move |mut access| {
+                    access
+                        .data_mut()
+                        .table
+                        .push(TestResource { drops })
+                        .expect("add host resource")
+                });
+                Box::pin(async move { Ok((resource,)) })
+            })
+            .expect("link make");
+    }
+
+    fn link_pending_make(
+        linker: &mut Linker<CancelState>,
+        drops: Arc<AtomicUsize>,
+        added: Arc<Notify>,
+    ) {
+        linker
+            .root()
+            .func_wrap_concurrent("make", move |accessor, ()| {
+                let drops = Arc::clone(&drops);
+                let added = Arc::clone(&added);
+                let resource = accessor.with(move |mut access| {
+                    access
+                        .data_mut()
+                        .table
+                        .push(TestResource { drops })
+                        .expect("add host resource")
+                });
+                Box::pin(async move {
+                    added.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok((resource,))
+                })
+            })
+            .expect("link make");
+    }
+
+    fn link_wait(linker: &mut Linker<CancelState>, waiting: Arc<Notify>) {
+        linker
+            .root()
+            .func_wrap_concurrent("wait", move |_accessor, ()| {
+                let waiting = Arc::clone(&waiting);
+                Box::pin(async move {
+                    waiting.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                })
+            })
+            .expect("link wait");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_drop_runs_the_production_equivalent_destructor() {
+        let engine = test_engine();
+        let component =
+            Component::new(&engine, guest_make_drop_component()).expect("test component");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut linker = Linker::<CancelState>::new(&engine);
+        link_resource(&mut linker);
+        link_immediate_make(&mut linker, Arc::clone(&drops));
+        let mut store = Store::new(&engine, state());
+        let instance = linker
+            .instantiate_async(&mut store, &component)
+            .await
+            .expect("instantiate test component");
+        let run = instance
+            .get_typed_func::<(), ()>(&mut store, "run")
+            .expect("run export");
+        run.call_async(&mut store, ()).await.expect("run guest");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(store.data().table.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_after_the_guest_holds_the_resource_defers_to_store_drop() {
+        let engine = test_engine();
+        let component = Component::new(&engine, guest_holding_component()).expect("test component");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let waiting = Arc::new(Notify::new());
+        let mut linker = Linker::<CancelState>::new(&engine);
+        link_resource(&mut linker);
+        link_immediate_make(&mut linker, Arc::clone(&drops));
+        link_wait(&mut linker, Arc::clone(&waiting));
+        let mut store = Store::new(&engine, state());
+        let instance = linker
+            .instantiate_async(&mut store, &component)
+            .await
+            .expect("instantiate test component");
+        let run = instance
+            .get_typed_func::<(), ()>(&mut store, "run")
+            .expect("run export");
+
+        let mut call = Box::pin(run.call_async(&mut store, ()));
+        tokio::select! {
+            () = waiting.notified() => {}
+            result = &mut call => panic!("guest returned before wait: {result:?}"),
+        }
+        drop(call);
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(store.data().table.len(), 1);
+        drop(store);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_while_the_host_holds_the_added_resource_defers_to_store_drop() {
+        let engine = test_engine();
+        let component = Component::new(&engine, guest_holding_component()).expect("test component");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let added = Arc::new(Notify::new());
+        let mut linker = Linker::<CancelState>::new(&engine);
+        link_resource(&mut linker);
+        link_pending_make(&mut linker, Arc::clone(&drops), Arc::clone(&added));
+        link_wait(&mut linker, Arc::new(Notify::new()));
+        let mut store = Store::new(&engine, state());
+        let instance = linker
+            .instantiate_async(&mut store, &component)
+            .await
+            .expect("instantiate test component");
+        let run = instance
+            .get_typed_func::<(), ()>(&mut store, "run")
+            .expect("run export");
+
+        let mut call = Box::pin(run.call_async(&mut store, ()));
+        tokio::select! {
+            () = added.notified() => {}
+            result = &mut call => panic!("guest returned before make: {result:?}"),
+        }
+        drop(call);
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(store.data().table.len(), 1);
+        drop(store);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod store_limit_tests {
+    use std::sync::{Arc, Weak};
+
+    use bytes::Bytes;
+    use pumpkin_core::net::java::JavaClient;
+    use pumpkin_core::net::java::pending::PendingConnection;
+    use pumpkin_core::net::{ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig};
+    use pumpkin_protocol::ConnectionState;
+    use pumpkin_wasm_host_common::state::ResourceCapacity;
+
+    use super::{LeaseAdmissionError, commit_lease_with_capacity};
+
+    fn test_platform() -> Arc<ClientPlatform> {
+        let (read, write) = tokio::io::duplex(1024);
+        let pending = PendingConnection::from_transport(
+            Box::new(read),
+            Box::new(write),
+            "127.0.0.1:25565".parse().expect("address"),
+            1,
+            PacketRateLimiter::new(false, 0.0, 0.0),
+            Weak::new(),
+        );
+        let profile: GameProfile = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "name": "waypoint-store-test",
+            "properties": [],
+            "profileActions": null,
+        }))
+        .expect("profile");
+        let java = JavaClient::from_pending(pending, profile, PlayerConfig::default());
+        java.connection_state.store(ConnectionState::Play);
+        Arc::new(ClientPlatform::Java(java))
+    }
+
+    fn commit(
+        client: &Arc<ClientPlatform>,
+        capacity: &Arc<ResourceCapacity>,
+    ) -> Result<super::WaypointLeaseResource, LeaseAdmissionError> {
+        commit_lease_with_capacity(
+            client,
+            capacity,
+            Bytes::from_static(&[0]),
+            uuid::Uuid::new_v4(),
+        )
+    }
+
+    #[tokio::test]
+    async fn denied_admission_has_no_queue_effect_and_release_reuses_the_slot() {
+        let client = test_platform();
+        let capacity = Arc::new(ResourceCapacity::new(1));
+
+        let first = commit(&client, &capacity).expect("first admission");
+        assert_eq!(capacity.used(), 1);
+
+        let bytes_before_denial = client.pending_bytes();
+        let denied = commit(&client, &capacity);
+        assert!(matches!(denied, Err(LeaseAdmissionError::StoreFull)));
+        assert_eq!(client.pending_bytes(), bytes_before_denial);
+
+        drop(first);
+        assert_eq!(capacity.used(), 0);
+        let bytes_before_readmit = client.pending_bytes();
+        let second = commit(&client, &capacity).expect("re-admission after release");
+        assert_eq!(capacity.used(), 1);
+        assert!(client.pending_bytes() > bytes_before_readmit);
+
+        drop(second);
+        assert_eq!(capacity.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_queue_commit_releases_the_reservation() {
+        let client = test_platform();
+        let capacity = Arc::new(ResourceCapacity::new(1));
+        let java = client.java().expect("java client");
+        java.close();
+
+        let bytes_before = client.pending_bytes();
+        let failed = commit(&client, &capacity);
+        assert!(matches!(failed, Err(LeaseAdmissionError::NotQueued)));
+        assert_eq!(capacity.used(), 0);
+        assert_eq!(client.pending_bytes(), bytes_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_admission_never_exceeds_capacity() {
+        let client = test_platform();
+        let limit = 8;
+        let attempts = 32;
+        let capacity = Arc::new(ResourceCapacity::new(limit));
+
+        let resources: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..attempts {
+                let client = Arc::clone(&client);
+                let capacity = Arc::clone(&capacity);
+                handles.push(scope.spawn(move || commit(&client, &capacity)));
+            }
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok().and_then(Result::ok))
+                .collect()
+        });
+
+        assert_eq!(resources.len(), limit);
+        assert_eq!(capacity.used(), limit);
+        assert!(
+            client.pending_bytes() >= limit,
+            "each admitted lease must have queued its track"
+        );
+        drop(resources);
+        assert_eq!(capacity.used(), 0);
+    }
+}

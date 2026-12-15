@@ -49,6 +49,7 @@ pub mod logging;
 pub mod mobs;
 pub mod permissions;
 pub mod persistent_data;
+pub mod player_waypoint;
 pub mod recipe;
 pub mod team;
 

@@ -3503,6 +3503,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wasm-encoder 0.264.0",
  "wasmtime",
 ]
 

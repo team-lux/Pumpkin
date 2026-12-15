@@ -1,6 +1,9 @@
 use std::{
     future::Future,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use wasmtime::component::{Resource, ResourceTable};
@@ -123,6 +126,63 @@ pub struct ChunkBuffer {
     pub proto_chunk: Arc<std::sync::Mutex<pumpkin_world::ProtoChunk>>,
 }
 
+/// A fixed-capacity admission counter for resources retained by one plugin store.
+///
+/// A successful [`Self::try_reserve`] returns a guard; the slot stays used until that guard is
+/// dropped. Reservations are acquired before side effects such as queue commits, so a failed or
+/// cancelled admission cannot enqueue work that has no slot.
+pub struct ResourceCapacity {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+/// One admitted slot in a [`ResourceCapacity`].
+pub struct ResourceCapacityReservation {
+    capacity: Arc<ResourceCapacity>,
+}
+
+impl ResourceCapacity {
+    /// Creates a capacity with `limit` slots.
+    #[must_use]
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Reserves one slot, or returns `None` when every slot is in use.
+    #[must_use]
+    pub fn try_reserve(self: &Arc<Self>) -> Option<ResourceCapacityReservation> {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used < self.limit).then_some(used + 1)
+            })
+            .ok()?;
+        Some(ResourceCapacityReservation {
+            capacity: Arc::clone(self),
+        })
+    }
+
+    /// Current number of reserved slots.
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// Configured slot limit.
+    #[must_use]
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+impl Drop for ResourceCapacityReservation {
+    fn drop(&mut self) {
+        self.capacity.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct PluginHostState {
     pub wasi_ctx: WasiCtx,
     pub wasi_http_ctx: WasiHttpCtx,
@@ -134,6 +194,9 @@ pub struct PluginHostState {
     pub server: Option<Arc<Server>>,
     pub permissions: Vec<String>,
     pub name: Option<String>,
+    /// Lazily initialized admission slots for v0.2 waypoint lease resources. The host sets the
+    /// limit; this state only owns the per-store counter.
+    pub waypoint_lease_capacity: OnceLock<Arc<ResourceCapacity>>,
     pub marketplace_metadata: Option<crate::signature::PumpkinMetadata>,
     /// Host filesystem data folder path for native WIT plugins (which do not run inside a WASI preopen).
     pub native_data_folder: Option<String>,
@@ -163,6 +226,7 @@ impl PluginHostState {
             server: None,
             permissions: Vec::new(),
             name: None,
+            waypoint_lease_capacity: OnceLock::new(),
             marketplace_metadata: None,
             native_data_folder: None,
         }

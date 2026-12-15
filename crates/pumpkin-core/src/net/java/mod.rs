@@ -1,7 +1,8 @@
 use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect};
 use pumpkin_world::level::SyncChunk;
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{io::Write, sync::Arc};
 
@@ -66,6 +67,9 @@ pub mod play;
 pub mod recipe_helper;
 pub mod status;
 pub mod versions;
+mod waypoint_lease;
+
+pub use waypoint_lease::WaypointLease;
 
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, run_outgoing_packet_writer};
@@ -107,6 +111,9 @@ pub struct JavaClient {
     /// The Address used to connect to the Server, Sent in the Handshake. Direct field.
     pub server_address: String,
     /// The current connection state of the client (e.g., Handshaking, Status, Play).
+    ///
+    /// A Play transition on a published client must use [`Self::store_play_state`], which gates
+    /// in-flight waypoint lease work.
     pub connection_state: AtomicCell<ConnectionState>,
     /// The client's IP address. Direct field (lock-free).
     pub address: SocketAddr,
@@ -126,6 +133,15 @@ pub struct JavaClient {
     outgoing_packet_queue_recv: Option<UnboundedReceiver<OutgoingPacket>>,
     /// Tracks total buffered payload bytes in the outgoing queue.
     pub pending_bytes: Arc<AtomicUsize>,
+    /// Host-owned tracked-waypoint identities committed to this connection, see
+    /// [`waypoint_lease`]. Values are per-commit generations so a reused identifier cannot make
+    /// a stale lease handle release or update the replacement.
+    waypoint_leases: std::sync::Mutex<HashMap<uuid::Uuid, u64>>,
+    /// Serializes Play-state transitions with lease packet commits and releases. Lease work holds
+    /// the read side; [`Self::store_play_state`] holds the write side.
+    play_gate: std::sync::RwLock<()>,
+    /// Next generation handed to a committed lease. Generations are never reused.
+    next_waypoint_lease_generation: AtomicU64,
     /// The packet encoder for outgoing packets.
     network_writer: std::sync::Mutex<Option<TCPNetworkEncoder<BufWriter<JavaWriteHalf>>>>,
     /// The packet decoder for incoming packets.
@@ -384,6 +400,9 @@ impl JavaClient {
             outgoing_packet_queue_send: send,
             outgoing_packet_queue_recv: Some(recv),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
+            waypoint_leases: std::sync::Mutex::new(HashMap::new()),
+            play_gate: std::sync::RwLock::new(()),
+            next_waypoint_lease_generation: AtomicU64::new(1),
             version: pending.version,
             network_writer: std::sync::Mutex::new(Some(pending.network_writer)),
             network_reader: std::sync::Mutex::new(Some(pending.network_reader)),

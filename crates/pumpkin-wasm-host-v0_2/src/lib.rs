@@ -51,6 +51,7 @@ pub mod logging;
 pub mod mob;
 pub mod permission;
 pub mod player;
+pub mod player_waypoint;
 pub mod protected_regions;
 pub mod recipe;
 pub mod scheduler;

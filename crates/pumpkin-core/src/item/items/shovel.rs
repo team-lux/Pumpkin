@@ -47,6 +47,10 @@ impl ItemBehaviour for ShovelItem {
             && let Some(result) =
                 transformer.transform(block, world.get_block_state_id(&location), face, &get_block)
         {
+            let Some(_permit) = world.acquire_break_permit(&location) else {
+                return BlockActionResult::Pass;
+            };
+
             if let Some(sound) = result.entry.sound {
                 world.play_sound(sound, SoundCategory::Blocks, &location.to_f64());
             }

@@ -4186,6 +4186,19 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             pumpkin_data::packet::CURRENT_MC_VERSION,
         ) {
             client.try_enqueue_packet_data(bytes);
+        } else if let pumpkin::plugin::java_packets::ClientboundPacket::CWaypoint(data) = &packet
+            && let Some(bytes) = crate::player_waypoint::serialize_waypoint_packet(
+                data,
+                pumpkin_data::packet::CURRENT_MC_VERSION,
+            )
+        {
+            run_blocking(accessor, move || {
+                player
+                    .client
+                    .java()
+                    .is_some_and(|client| client.try_enqueue_packet_data(bytes))
+            })
+            .await?;
         }
         Ok(())
     }

@@ -1,0 +1,91 @@
+package pumpkin:plugin@0.2.0;
+
+/// Waypoint delivery to one Java player, with host-owned identities for tracked waypoints.
+///
+/// [`try-send-waypoint`] is the stateless send for guests that already own a waypoint identity.
+/// [`track-waypoint`] is the opt-in lease path: the host creates the identity, records it on the
+/// connection, and keeps that record until the returned handle is released or the plugin store is
+/// torn down. Lease packets never pass through `PacketSentEvent`, so a packet handler cannot
+/// rewrite, cancel, or inject the identity a lease owns; use `try-send-waypoint` when the packet
+/// must be observed or processed by handlers.
+interface player-waypoint {
+    use player.{java-player};
+    use java-packets.{c-waypoint, waypoint-icon, waypoint-target};
+
+    /// A host-owned tracked waypoint on one Java connection.
+    ///
+    /// The host assigns the identifier and never exposes it, so it is not chosen by a guest and
+    /// is not adopted from a generic `c-waypoint` send. Only this host keeps the record: it is not
+    /// persisted, survives no reconnect, and is removed when the handle is dropped, the plugin
+    /// store is torn down, or the `JavaClient` is dropped.
+    ///
+    /// At most 64 leases are tracked per connection and 256 lease resources may be retained per
+    /// plugin store. The host reserves a store slot before queueing the track and holds it until
+    /// the resource is dropped or the store is torn down, so any retained resource still counts.
+    /// A resource retained in the store is removed at store teardown; whether a cancelled
+    /// production call leaves one is not verified here. Closing a connection neither clears the
+    /// connection's records immediately nor acts as a barrier with the direct queue: a lease
+    /// operation that passed the close check can still queue one packet.
+    resource waypoint-lease {
+        /// Sends an update for this lease's host-assigned waypoint.
+        ///
+        /// Returns true only when the host queued the update. False means it was not queued: the
+        /// lease is already released, the connection is closed or no longer a current-version Java
+        /// play connection, or the outbound buffer is full. A failed update does not release the
+        /// lease; retrying is allowed.
+        update: async func(icon: option<waypoint-icon>, target: waypoint-target) -> bool;
+
+        /// Sends the untrack packet for this lease and releases it.
+        ///
+        /// Returns true only when the untrack was queued. False means the lease was already
+        /// released, the connection is closed or no longer a current-version Java play connection,
+        /// the packet could not be encoded, or the outbound buffer is full. Releasing is one-way:
+        /// a false result still leaves the lease released, so a later update or untrack is refused.
+        /// No retry is attempted. Dropping the handle releases the lease as well, with the same
+        /// best-effort untrack.
+        untrack: async func() -> bool;
+    }
+
+    /// Tracks one waypoint with a host-assigned identity and returns its lease.
+    ///
+    /// The host serializes and queues the track packet directly; `PacketSentEvent` does not run for
+    /// it, so the accepted packet is exactly the host's own encoding. The lease is recorded in the
+    /// same critical section that queues the packet, so an accepted track always has a lease and a
+    /// failed track leaves no lease.
+    ///
+    /// The exact production handoff to the guest is not covered by the synthetic ownership tests.
+    /// Those tests show that Wasmtime can retain the returned own resource in the store if a call
+    /// future is dropped after the packet is queued but before the guest holds the handle. In that
+    /// retained case cancellation is not a prompt release and cleanup waits for store teardown; if
+    /// the resource is not retained, normal resource drop performs cleanup. Do not rely on
+    /// cancellation to release promptly. Dropping a handle the guest did receive is the prompt
+    /// path. The bounded store reservation prevents retained resources from growing without limit.
+    ///
+    /// Returns an error when the player is not a Java play connection on the current protocol
+    /// version, when the connection or the plugin store already holds its maximum number of
+    /// leases, when the connection is closed, or when the outbound buffer is full. Waypoint
+    /// leases are Java-only; another call must be made after a reconnect because leases do not
+    /// survive it. Cleanup is prompt when the returned handle is dropped or explicitly untracked;
+    /// a cancelled call can leave the handle to store teardown.
+    track-waypoint: async func(player: borrow<java-player>, icon: option<waypoint-icon>, target: waypoint-target) -> result<waypoint-lease, string>;
+
+    /// Enqueues one supplied tracked-waypoint packet for `player`.
+    ///
+    /// Returns true only when the host accepted the packet into that connection's outbound queue
+    /// after its normal translation and `PacketSentEvent` processing. The accepted packet is the
+    /// host's translated, event-processed form, so true does not mean the exact bytes encoded here
+    /// were queued: the host may translate the packet for the connection, and a
+    /// `PacketSentEvent` handler may replace or cancel it.
+    ///
+    /// Returns false when the player is not a Java player, the packet cannot be encoded, a
+    /// `PacketSentEvent` handler cancels it, the connection is closed, or the outbound buffer is
+    /// full.
+    ///
+    /// Acceptance is not delivery. Bytes can still be lost if the connection closes or the process
+    /// stops before the writer flushes them; there is no retry or acknowledgement. Delivery is
+    /// best effort and no reliable transport is implied.
+    ///
+    /// This is separate from [`waypoint-lease`]: it neither creates nor changes a lease, and a
+    /// lease never adopts or observes a packet sent here.
+    try-send-waypoint: async func(player: borrow<java-player>, waypoint: c-waypoint) -> bool;
+}

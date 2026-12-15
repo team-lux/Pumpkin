@@ -1,4 +1,5 @@
 pub mod auth;
+pub(crate) mod console_output;
 pub mod dto;
 pub mod handlers;
 pub mod hub;

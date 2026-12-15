@@ -477,6 +477,7 @@ impl Server {
             local_console_command_bridge: std::sync::Mutex::new(None),
         };
         let server = Arc::new(server);
+        crate::net::management::console_output::register_server(&server);
 
         // Fetch / generate keys in background tasks to avoid blocking startup
         let server_clone = server.clone();

@@ -198,14 +198,15 @@ the current player roster as unknown.
 ## Plugin mailbox notifications
 
 Independently of this local event socket, the cross-platform host can enqueue
-public-chat, redacted-command, and player event notifications into an opted-in
-plugin's existing mailbox without invoking the plugin. Three optional
-permissions gate receipt and never prompt for confirmation:
+public-chat, redacted-command, player event, and console output notifications
+into an opted-in plugin's existing mailbox without invoking the plugin. Four
+optional permissions gate receipt and never prompt for confirmation:
 
 - `management.global-chat.receive` gates `global_chat` notifications.
 - `management.commands.receive` gates `command_dispatched` notifications.
 - `management.player-notices.receive` gates `player_join`, `player_death`,
   and `player_advancement` notifications.
+- `management.console-output.receive` gates `console_output` notifications.
 
 A permission is granted only when the plugin requests it in its metadata and
 the server configuration explicitly allowlists it for that plugin or globally.
@@ -272,6 +273,47 @@ are not part of this contract. Every text field is untrusted literal text.
   the advancement display's item icon, and is omitted only when no actual
   display item icon is available. No plugin event handler is added or called
   by this notice.
+- Console output:
+  `{"v":1,"op":"console_output","seq":<u64>,"stream":"stdout","text":"<text>"}`
+  Published by the host console capture path for rendered tracing events written
+  to the console writer when console logging is enabled (respecting the
+  configured console filter) and for `CommandSender::Console` feedback printed
+  by command execution. `seq` is a host-wide capture allocation sequence. Each
+  successful capture takes its number under a nonblocking ordering try-lock;
+  capture attempts that lose that try-lock add a pending skip that the next
+  successful allocation consumes. Delivered values are strictly increasing per
+  recipient, but `seq` records capture allocation order, not an exact process
+  stdout write order: tracing lines are captured after the console writer writes
+  them, `CommandSender` feedback is captured after its `println!`, concurrent
+  producers can interleave at stdout, and there is no total order with host
+  notifications. Sequence values are allocated only after the nonblocking
+  receiver eligibility precheck reports a possible receiver (registry contention
+  counts as possible), so a plugin that becomes eligible later can start at any
+  value. There is no replay: losses before the first received value, while no
+  receiver is eligible, or after the last delivered value produce no observable
+  gap. A jump between two consecutive delivered values means at least one
+  sequence value was skipped without delivery to that plugin (capture-order
+  contention, busy registry or mailbox, full console queue, recipient unload, or
+  encoding failure during the interval). `stream` is currently always
+  `"stdout"`.
+
+This is not a raw stdout or stderr byte capture. It captures only the two host
+paths above. Stderr, direct `println!` or `eprintln!` output outside console
+`CommandSender` feedback (such as permission prompts, panic and backtrace text,
+and startup argument warnings), Wasm/WASI guest stdout and stderr inherited by
+the host, writes from native libraries, output before the server is registered,
+and logs emitted by the `lux-discord` plugin (excluded to avoid console-feedback
+self-echo) are not captured. At most 4,096 UTF-8 bytes of each capture input are
+examined. ANSI and terminal escape sequences and control characters other than
+tab and newline are removed, trailing line endings are trimmed, and `text` is
+capped at 900 UTF-8 bytes. Input cut off by the examination bound or output cut
+off by the text cap is marked with the exact suffix ` [truncated]` (including a
+capture whose remaining content was only stripped controls or oversized input,
+which can be just that suffix); a non-truncated capture with no remaining text
+is omitted. Each envelope fits the 2,047-byte payload limit. Capture never logs
+the captured text or its own drop warnings, and no capture is performed for the
+permission unless an eligible receiver exists. Like the console output it
+captures, `text` can contain secrets; grant the permission accordingly.
 
 For the player notices, `timestamp_ms` has the same checked UTC Unix-epoch
 millisecond meaning as `player_join`; a clock before the epoch or an
@@ -291,20 +333,23 @@ published; routed nation chat and the bare `/nc` toggle return before dispatch
 and are not published. Invalid or oversized notifications are dropped.
 
 Publication is synchronous and nonblocking. Each registered plugin load keeps
-two bounded queues: its existing plugin-to-plugin mailbox of at most 64 messages
-of up to 16 KiB each, and a distinct host-notification queue of at most 64
-payloads of at most 2,047 bytes each. Host notifications can therefore never
-consume or displace pending plugin-to-plugin messages. The registry is read with
-a nonblocking try-read and each recipient queue with a nonblocking try-lock;
-absence, missing permission or mailbox registration, a full host queue, busy
-registry or queue contention, or a recipient unload drops the notification
-without affecting gameplay. Host-side loss counters cover registry-busy,
-recipient-busy, and recipient-full drops; the first drop in each category logs
-one warning and later drops only increment the counter. These counters are not
-visible through the current WIT API. Success means queued, not delivered. There
-is no replay, snapshot, persistence, or acknowledgement. Pending host
-notifications are discarded when the recipient unloads; unloading another plugin
-leaves them queued. Both queues are drained in enqueue order by `poll-message`,
-so ordering is FIFO per recipient mailbox only; there is no total order across
-concurrent players, chat versus commands, joins, deaths, advancements, or this
+three bounded queues: its existing plugin-to-plugin mailbox of at most 64
+messages of up to 16 KiB each, a distinct host-notification queue of at most 64
+payloads of at most 2,047 bytes each, and a separate host console subqueue of at
+most 64 payloads of at most 2,047 bytes each. None can consume or displace
+pending messages in another. The registry is read with a nonblocking try-read
+and each recipient queue with a nonblocking try-lock; absence, missing
+permission or mailbox registration, a full queue, busy registry or queue
+contention, or a recipient unload drops the message without affecting gameplay.
+Host-side loss counters cover registry-busy, recipient-busy, and recipient-full
+drops for both host queues; notice drops log one warning per category on the
+first drop, while console capture drops only advance their counters because
+logging from the capture path would recurse through the console writer. These
+counters are not visible through the current WIT API. Success means queued, not
+delivered. There is no replay, snapshot, persistence, or acknowledgement.
+Pending host notifications and captured console output are discarded when the
+recipient unloads; unloading another plugin leaves them queued. All three queues
+are drained in enqueue order by `poll-message`, so ordering is FIFO per
+recipient mailbox only; there is no total order across concurrent players,
+chat versus commands, joins, deaths, advancements, console output, or this
 local event stream.

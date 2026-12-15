@@ -146,7 +146,11 @@ impl CommandSender {
     pub fn send_message(&self, text: TextComponent) {
         match self {
             #[allow(clippy::print_stdout)]
-            Self::Console => println!("{}", text.to_pretty_console()),
+            Self::Console => {
+                let formatted = text.to_pretty_console();
+                println!("{formatted}");
+                crate::net::management::console_output::capture_console_feedback(&formatted);
+            }
             Self::Player(c) => c.send_system_message(&text),
             Self::CommandBlock(block_entity, _) => {
                 let mut last_output = block_entity

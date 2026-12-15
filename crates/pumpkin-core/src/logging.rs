@@ -9,6 +9,7 @@ use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -21,6 +22,40 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::command::CommandSender;
 use crate::command::string_reader::StringReader;
 use crate::server::Server;
+
+thread_local! {
+    static PLUGIN_LOG_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Marks tracing emitted by a plugin while a host logging call is in progress.
+///
+/// All WIT logging from Wasm guests is emitted through the host crates, so the
+/// tracing target alone cannot distinguish one plugin from another. Console
+/// capture uses this origin to exclude self-echoing plugin logs.
+pub struct PluginLogOrigin {
+    previous: Option<String>,
+}
+
+impl PluginLogOrigin {
+    #[must_use]
+    pub fn enter(plugin: &str) -> Self {
+        let previous =
+            PLUGIN_LOG_ORIGIN.with(|origin| origin.borrow_mut().replace(plugin.to_owned()));
+        Self { previous }
+    }
+}
+
+impl Drop for PluginLogOrigin {
+    fn drop(&mut self) {
+        PLUGIN_LOG_ORIGIN.with(|origin| {
+            *origin.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+pub(crate) fn with_current_plugin_log<R>(f: impl FnOnce(Option<&str>) -> R) -> R {
+    PLUGIN_LOG_ORIGIN.with(|origin| f(origin.borrow().as_deref()))
+}
 
 #[macro_export]
 macro_rules! log_at_level {
@@ -39,6 +74,7 @@ macro_rules! log_at_level {
 macro_rules! plugin_log {
     ($level:expr, $plugin_name:expr, $($arg:tt)*) => {{
         let plugin_name = $plugin_name;
+        let _plugin_log_origin = $crate::logging::PluginLogOrigin::enter(plugin_name);
         match $level {
             tracing::Level::TRACE => {
                 tracing::trace!(
@@ -116,10 +152,12 @@ impl Write for ConsoleWriter {
                     let _ = stdout.flush();
                 }
             }
-            Ok(buf.len())
         } else {
-            io::stdout().write(buf)
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(buf)?;
         }
+        crate::net::management::console_output::capture_tracing_line(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

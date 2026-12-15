@@ -20,6 +20,7 @@ pub const HOST_SENDER: &str = "pumpkin";
 pub const MAX_HOST_MESSAGE_BYTES: usize = 2047;
 const MAX_MESSAGES: usize = 64;
 const MAX_HOST_MESSAGES: usize = 64;
+const MAX_HOST_CONSOLE_MESSAGES: usize = 64;
 
 /// Why a mailbox operation was rejected.
 #[derive(Debug, Clone, Copy)]
@@ -44,13 +45,15 @@ struct QueuedMessage {
     message: MailboxMessage,
 }
 
-/// Two bounded FIFO queues per plugin load: plugin-to-plugin IPC keeps its 64-slot
-/// reservation, while host notifications use a separate 64-slot queue and can never
-/// displace pending IPC messages. Both are drained in enqueue order by `poll-message`.
+/// Three bounded FIFO queues per plugin load: plugin-to-plugin IPC keeps its 64-slot
+/// reservation, host notifications use a separate 64-slot queue, and captured console
+/// output uses a third 64-slot queue. None can displace pending messages in another.
+/// All are drained in enqueue order by `poll-message`.
 #[derive(Default)]
 pub(super) struct Mailbox {
     ipc: VecDeque<QueuedMessage>,
     host: VecDeque<QueuedMessage>,
+    console: VecDeque<QueuedMessage>,
     next_sequence: u64,
 }
 
@@ -87,17 +90,33 @@ impl Mailbox {
         Ok(())
     }
 
+    fn push_host_console(&mut self, message: MailboxMessage) -> Result<(), MailboxError> {
+        if self.console.len() >= MAX_HOST_CONSOLE_MESSAGES {
+            return Err(MailboxError::Full);
+        }
+        let sequence = self.next_sequence();
+        self.console.push_back(QueuedMessage {
+            sequence,
+            origin: MailboxOrigin::Host,
+            message,
+        });
+        Ok(())
+    }
+
     fn pop(&mut self) -> Option<MailboxMessage> {
-        let take_ipc = match (self.ipc.front(), self.host.front()) {
-            (Some(ipc), Some(host)) => ipc.sequence <= host.sequence,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => return None,
-        };
-        if take_ipc {
+        let ipc_sequence = self.ipc.front().map(|queued| queued.sequence);
+        let host_sequence = self.host.front().map(|queued| queued.sequence);
+        let console_sequence = self.console.front().map(|queued| queued.sequence);
+        let next = [ipc_sequence, host_sequence, console_sequence]
+            .into_iter()
+            .flatten()
+            .min()?;
+        if ipc_sequence == Some(next) {
             self.ipc.pop_front().map(|queued| queued.message)
-        } else {
+        } else if host_sequence == Some(next) {
             self.host.pop_front().map(|queued| queued.message)
+        } else {
+            self.console.pop_front().map(|queued| queued.message)
         }
     }
 
@@ -108,13 +127,24 @@ impl Mailbox {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HostQueueKind {
+    Notice,
+    Console,
+}
+
 /// Bounded host-notification drop counters. A single warning per category makes
-/// the first drop visible without logging every event on a hot path.
+/// the first drop visible without logging every event on a hot path. Console
+/// capture drops only advance counters: warnings emitted on that path can log
+/// recursively into the console writer, so its gaps in `seq` report the loss.
 #[derive(Default)]
 pub(crate) struct HostMailboxLosses {
     registry_busy: AtomicU64,
     recipient_busy: AtomicU64,
     recipient_full: AtomicU64,
+    console_registry_busy: AtomicU64,
+    console_recipient_busy: AtomicU64,
+    console_recipient_full: AtomicU64,
 }
 
 impl HostMailboxLosses {
@@ -126,16 +156,35 @@ impl HostMailboxLosses {
         }
     }
 
-    fn registry_busy(&self) {
-        Self::record(&self.registry_busy, "mailbox registry busy");
+    fn count(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn recipient_busy(&self) {
-        Self::record(&self.recipient_busy, "recipient mailbox busy");
+    fn registry_busy(&self, kind: HostQueueKind) {
+        match kind {
+            HostQueueKind::Notice => {
+                Self::record(&self.registry_busy, "mailbox registry busy");
+            }
+            HostQueueKind::Console => Self::count(&self.console_registry_busy),
+        }
     }
 
-    fn recipient_full(&self) {
-        Self::record(&self.recipient_full, "recipient host queue full");
+    fn recipient_busy(&self, kind: HostQueueKind) {
+        match kind {
+            HostQueueKind::Notice => {
+                Self::record(&self.recipient_busy, "recipient mailbox busy");
+            }
+            HostQueueKind::Console => Self::count(&self.console_recipient_busy),
+        }
+    }
+
+    fn recipient_full(&self, kind: HostQueueKind) {
+        match kind {
+            HostQueueKind::Notice => {
+                Self::record(&self.recipient_full, "recipient host queue full");
+            }
+            HostQueueKind::Console => Self::count(&self.console_recipient_full),
+        }
     }
 }
 
@@ -222,52 +271,100 @@ impl PluginManager {
         permission: &str,
         message: &[u8],
     ) -> usize {
+        self.publish_host_message(plugins_config, permission, message, HostQueueKind::Notice)
+    }
+
+    /// Enqueues captured console output on the separate host console subqueue.
+    pub(crate) fn publish_host_console_message(
+        &self,
+        plugins_config: &PluginsConfig,
+        permission: &str,
+        message: &[u8],
+    ) -> usize {
+        self.publish_host_message(plugins_config, permission, message, HostQueueKind::Console)
+    }
+
+    /// Returns whether any active, opted-in plugin would accept a host mailbox post.
+    /// Registry contention returns `true` so the caller records a dropped capture with
+    /// a sequence gap instead of silently consuming the sequence number.
+    pub(crate) fn has_host_mailbox_recipient(
+        &self,
+        plugins_config: &PluginsConfig,
+        permission: &str,
+    ) -> bool {
+        if !permissions::is_optional_permission(permission) {
+            return false;
+        }
+        match try_read_plugins(self) {
+            Ok(plugins) => plugins
+                .iter()
+                .any(|plugin| accepts_host_message(plugin, plugins_config, permission)),
+            Err(MailboxError::Busy) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn publish_host_message(
+        &self,
+        plugins_config: &PluginsConfig,
+        permission: &str,
+        message: &[u8],
+        kind: HostQueueKind,
+    ) -> usize {
         if !permissions::is_optional_permission(permission)
             || message.len() > MAX_HOST_MESSAGE_BYTES
         {
             return 0;
         }
-        let plugins = match try_read_plugins(self) {
-            Ok(plugins) => plugins,
-            Err(_) => {
-                self.host_mailbox_losses.registry_busy();
-                return 0;
-            }
+        let Ok(plugins) = try_read_plugins(self) else {
+            self.host_mailbox_losses.registry_busy(kind);
+            return 0;
         };
         let mut delivered = 0;
         for plugin in plugins.iter() {
-            if !plugin.is_active || plugin.unloading {
+            if !accepts_host_message(plugin, plugins_config, permission) {
                 continue;
             }
             let Some(slot) = plugin.mailbox.as_ref() else {
                 continue;
             };
-            if !permissions::optional_permission_granted(
-                plugins_config,
-                &plugin.metadata,
-                permission,
-            ) {
-                continue;
-            }
             let mut mailbox = match slot.try_lock() {
                 Ok(mailbox) => mailbox,
                 Err(TryLockError::WouldBlock) => {
-                    self.host_mailbox_losses.recipient_busy();
+                    self.host_mailbox_losses.recipient_busy(kind);
                     continue;
                 }
                 Err(TryLockError::Poisoned(error)) => error.into_inner(),
             };
-            match mailbox.push_host(MailboxMessage {
-                sender: HOST_SENDER.to_owned(),
-                message: message.to_vec(),
-            }) {
+            let push_result = match kind {
+                HostQueueKind::Notice => mailbox.push_host(MailboxMessage {
+                    sender: HOST_SENDER.to_owned(),
+                    message: message.to_vec(),
+                }),
+                HostQueueKind::Console => mailbox.push_host_console(MailboxMessage {
+                    sender: HOST_SENDER.to_owned(),
+                    message: message.to_vec(),
+                }),
+            };
+            match push_result {
                 Ok(()) => delivered += 1,
-                Err(MailboxError::Full) => self.host_mailbox_losses.recipient_full(),
+                Err(MailboxError::Full) => self.host_mailbox_losses.recipient_full(kind),
                 Err(_) => {}
             }
         }
         delivered
     }
+}
+
+fn accepts_host_message(
+    plugin: &LoadedPlugin,
+    plugins_config: &PluginsConfig,
+    permission: &str,
+) -> bool {
+    plugin.is_active
+        && !plugin.unloading
+        && plugin.mailbox.is_some()
+        && permissions::optional_permission_granted(plugins_config, &plugin.metadata, permission)
 }
 
 fn try_lock_mailbox(

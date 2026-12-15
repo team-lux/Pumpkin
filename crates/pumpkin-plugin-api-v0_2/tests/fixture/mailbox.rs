@@ -70,6 +70,14 @@ impl Plugin for Fixture {
         }
         Ok(b"passed".to_vec())
     }
+
+    #[cfg(feature = "damage-admission")]
+    async fn admit_damage(
+        &self,
+        _request: pumpkin_plugin_api_v0_2::damage_admission::DamageRequest,
+    ) -> bool {
+        true
+    }
 }
 
 register_plugin!(Fixture);

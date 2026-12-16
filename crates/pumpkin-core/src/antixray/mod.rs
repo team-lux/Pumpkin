@@ -281,33 +281,19 @@ impl AntiXray {
         .all(|(x, y, z)| self.is_solid(level.get_block_state(&BlockPos::new(x, y, z))))
     }
 
-    /// Returns a configured filler state that does not reveal `state`.
+    /// Returns the filler state for a hidden position.
+    ///
+    /// The choice depends only on the position and configured preset, never on the real
+    /// state being hidden.
     #[must_use]
-    pub fn client_state_for(&self, position: BlockPos, state: BlockStateId) -> BlockStateId {
-        if let Some(preset) = self
-            .get_preset_block_states(position.0.y >> 4)
-            .and_then(|presets| presets.iter().copied().find(|&preset| preset != state))
-        {
-            return preset;
-        }
-        let fallbacks = match self.dimension {
-            Dimension::THE_NETHER => [
-                Block::NETHERRACK.default_state.id,
-                Block::STONE.default_state.id,
-            ],
-            Dimension::THE_END => [
-                Block::END_STONE.default_state.id,
-                Block::STONE.default_state.id,
-            ],
-            _ => [
-                Block::STONE.default_state.id,
-                Block::DEEPSLATE.default_state.id,
-            ],
-        };
-        fallbacks
-            .into_iter()
-            .find(|&fallback| fallback != state)
-            .unwrap_or(Block::AIR.default_state.id)
+    pub fn client_state_for(&self, position: BlockPos) -> BlockStateId {
+        self.get_preset_block_states(position.0.y >> 4)
+            .and_then(|presets| presets.first().copied())
+            .unwrap_or_else(|| match self.dimension {
+                Dimension::THE_NETHER => Block::NETHERRACK.default_state.id,
+                Dimension::THE_END => Block::END_STONE.default_state.id,
+                _ => Block::STONE.default_state.id,
+            })
     }
 
     /// Rewrites hidden blocks in one section buffer and returns the positions it replaced, so

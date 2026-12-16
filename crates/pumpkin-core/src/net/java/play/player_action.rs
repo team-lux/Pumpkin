@@ -339,7 +339,11 @@ impl JavaClient {
         // it empty (sign text, banner patterns, skull profile... vanish). Re-send its data after
         // the block-change ACK so the client applies it to the restored block. Hidden blocks were
         // replaced by a filler state above, so they have no client-visible entity to resync.
-        if synced_state_id == real_state_id && world.get_block_entity(&position).is_some() {
+        let visible = player.as_ref().is_none_or(|player| {
+            let server = world.server.upgrade();
+            world.block_entity_visible_to_player(server.as_deref(), player, position, real_state_id)
+        });
+        if visible && world.get_block_entity(&position).is_some() {
             self.pending_block_entity_resync
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

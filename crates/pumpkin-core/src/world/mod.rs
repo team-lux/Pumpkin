@@ -2612,12 +2612,30 @@ impl World {
                 continue;
             }
             let chunk_pos = Vector2::new(chunk_section.x, chunk_section.z);
+            let hidden_updates = self.anti_xray.as_ref().and_then(|anti_xray| {
+                let mut changed = false;
+                let mut filtered = Vec::with_capacity(updates.len());
+                for &(position, state) in &updates {
+                    let visible = if anti_xray.is_hidden_at(&self.level, position, state) {
+                        changed = true;
+                        anti_xray.client_state_for(position)
+                    } else {
+                        state
+                    };
+                    filtered.push((position, visible));
+                }
+                changed.then_some(filtered)
+            });
+            self.broadcast_block_updates_to_java_viewers(
+                chunk_pos,
+                &updates,
+                self.anti_xray.as_ref().zip(hidden_updates.as_deref()),
+            );
             if updates.len() == 1 {
                 let (block_pos, block_state_id) = updates[0];
                 let be_block_id = BlockState::to_be_network_id(block_state_id);
-                self.broadcast_to_chunk_editioned(
+                self.broadcast_to_chunk_bedrock(
                     chunk_pos,
-                    &CBlockUpdate::new(block_pos, i32::from(block_state_id.as_u16()).into()),
                     &pumpkin_protocol::bedrock::client::CUpdateBlock::new(block_pos, be_block_id),
                 );
                 if let Some(block_entity) = self.get_block_entity(&block_pos)
@@ -2642,7 +2660,6 @@ impl World {
                 }
             } else {
                 let players = self.players.load();
-                let mut java_recipients = Vec::new();
 
                 let recipients = players.iter().filter(|p| {
                     p.watched_section
@@ -2663,16 +2680,13 @@ impl World {
                     bedrock_packets.push((update_packet, actor_packet));
                 }
 
-                let mut bedrock_recipients = Vec::new();
-                for p in recipients {
-                    match p.client.as_ref() {
-                        ClientPlatform::Java(java_client) => java_recipients.push(java_client),
-                        ClientPlatform::Bedrock(be_client) => {
-                            bedrock_recipients.push(be_client);
-                        }
-                        ClientPlatform::SimulatedPlayer(_) => {}
+                let bedrock_recipients = recipients.filter_map(|p| {
+                    if let ClientPlatform::Bedrock(be_client) = p.client.as_ref() {
+                        Some(be_client)
+                    } else {
+                        None
                     }
-                }
+                });
 
                 for be_client in bedrock_recipients {
                     for (update_packet, actor_packet) in &bedrock_packets {
@@ -2686,11 +2700,6 @@ impl World {
                         }
                     }
                 }
-
-                Self::broadcast_java_clients(
-                    &CMultiBlockUpdate::new(&updates),
-                    java_recipients.into_iter(),
-                );
 
                 for (block_pos, block_state_id) in &updates {
                     if let Some(block_entity) = self.get_block_entity(block_pos)
@@ -9236,6 +9245,88 @@ impl World {
         Self::broadcast_bedrock_grouped(be_packet, bedrock_recipients.into_iter());
     }
 
+    fn broadcast_block_updates_to_java_viewers(
+        &self,
+        chunk_pos: Vector2<i32>,
+        updates: &[(BlockPos, BlockStateId)],
+        filtered: Option<(&crate::antixray::AntiXray, &[(BlockPos, BlockStateId)])>,
+    ) {
+        let players = self.players.load();
+        let watched = |player: &Arc<Player>| {
+            player
+                .watched_section
+                .load()
+                .is_within_distance(chunk_pos.x, chunk_pos.y)
+        };
+        let Some((anti_xray, filtered_updates)) = filtered else {
+            if updates.len() == 1 {
+                let (position, state) = updates[0];
+                let packet = CBlockUpdate::new(position, VarInt(i32::from(state.as_u16())));
+                let recipients =
+                    players
+                        .iter()
+                        .filter(|player| watched(*player))
+                        .filter_map(|player| match player.client.as_ref() {
+                            ClientPlatform::Java(client) => Some(client),
+                            ClientPlatform::Bedrock(_) | ClientPlatform::SimulatedPlayer(_) => None,
+                        });
+                Self::broadcast_java_clients(&packet, recipients);
+            } else {
+                let packet = CMultiBlockUpdate::new(updates);
+                let recipients =
+                    players
+                        .iter()
+                        .filter(|player| watched(*player))
+                        .filter_map(|player| match player.client.as_ref() {
+                            ClientPlatform::Java(client) => Some(client),
+                            ClientPlatform::Bedrock(_) | ClientPlatform::SimulatedPlayer(_) => None,
+                        });
+                Self::broadcast_java_clients(&packet, recipients);
+            }
+            return;
+        };
+
+        let server = self.server.upgrade();
+        let mut bypass_clients = Vec::new();
+        let mut hidden_clients = Vec::new();
+        for player in players.iter().filter(|player| watched(*player)) {
+            let ClientPlatform::Java(client) = player.client.as_ref() else {
+                continue;
+            };
+            let modifies = match server.as_deref() {
+                Some(server) => anti_xray.should_modify(server, player),
+                None => true,
+            };
+            if modifies {
+                hidden_clients.push(client);
+            } else {
+                bypass_clients.push(client);
+            }
+        }
+
+        if updates.len() == 1 {
+            let (position, state) = updates[0];
+            Self::broadcast_java_clients(
+                &CBlockUpdate::new(position, VarInt(i32::from(state.as_u16()))),
+                bypass_clients.into_iter(),
+            );
+            let (_, filtered_state) = filtered_updates[0];
+            Self::broadcast_java_clients(
+                &CBlockUpdate::new(position, VarInt(i32::from(filtered_state.as_u16()))),
+                hidden_clients.into_iter(),
+            );
+        } else {
+            Self::broadcast_java_clients(
+                &CMultiBlockUpdate::new(updates),
+                bypass_clients.into_iter(),
+            );
+            Self::broadcast_java_clients(
+                &CMultiBlockUpdate::new(filtered_updates),
+                hidden_clients.into_iter(),
+            );
+        }
+    }
+
     fn anti_xray_hides_block(
         &self,
         server: Option<&Server>,
@@ -9267,9 +9358,9 @@ impl World {
         if !self.anti_xray_hides_block(server.as_deref(), player, position, state) {
             return state;
         }
-        self.anti_xray.as_ref().map_or(state, |anti_xray| {
-            anti_xray.client_state_for(position, state)
-        })
+        self.anti_xray
+            .as_ref()
+            .map_or(state, |anti_xray| anti_xray.client_state_for(position))
     }
 
     pub(crate) fn block_entity_visible_to_player(

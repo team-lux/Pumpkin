@@ -6,8 +6,12 @@
 //! requesting store owner and commit generation, and commits them with the queued track packet.
 //! Lease packets bypass `PacketSentEvent`; see the WIT contract for why and what that costs.
 //! When an untrack is refused because the outbound queue is full, the connection keeps a bounded
-//! pending untrack and retries it when outbound capacity returns. That cleanup remains best effort
-//! and is not promised on a full queue.
+//! pending untrack and retries it when the outbound writer releases capacity or another send path
+//! runs. That cleanup remains best effort and is not promised on a full queue.
+//!
+//! A leased or pending-cleanup identifier is reserved on that connection. Generic and raw player
+//! sends targeting it are refused or dropped, including extra packets added by `PacketSentEvent`
+//! handlers, while the lease's own direct packets stay outside that path.
 //!
 //! A cancelled guest call is not shown to be a prompt release in the retained case. The focused
 //! tests in this module use synthetic components, not the full `plugin` world or the exact

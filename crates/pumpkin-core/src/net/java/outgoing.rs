@@ -181,7 +181,7 @@ impl FramePacket {
         if let Some(ChunkBatchPacket::Chunk(batch)) = self.chunk_batch {
             batch.dropped_chunks.fetch_add(1, Ordering::Relaxed);
         }
-        decrement_pending_bytes(&ctx.pending_bytes, self.reserved);
+        release_pending_bytes(ctx, self.reserved);
         complete_dropped(self.completion);
     }
 }
@@ -348,7 +348,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             packet.discard(ctx);
             return Some(());
         }
-        decrement_pending_bytes(&ctx.pending_bytes, packet.reserved.saturating_sub(len));
+        release_pending_bytes(ctx, packet.reserved.saturating_sub(len));
         ready.extend(data.into_iter().chain(extras).map(|data| FramePacket {
             reserved: data.len(),
             data,
@@ -490,7 +490,18 @@ struct WriterCtx {
     pending_bytes: Arc<AtomicUsize>,
     /// Set while a `Transform` runs. Shared with the client's `send_and_wait`.
     in_transform: Arc<AtomicBool>,
+    capacity_released: Option<Arc<dyn Fn() + Send + Sync>>,
     id: u64,
+}
+
+fn release_pending_bytes(ctx: &WriterCtx, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    decrement_pending_bytes(&ctx.pending_bytes, bytes);
+    if let Some(capacity_released) = &ctx.capacity_released {
+        capacity_released();
+    }
 }
 
 /// Reason flush left the writer loop.
@@ -707,7 +718,7 @@ async fn write_ready_frames<W: AsyncWrite + Unpin + Send + 'static>(
         }
 
         let written_bytes: usize = returned_batch.iter().map(|packet| packet.reserved).sum();
-        decrement_pending_bytes(&ctx.pending_bytes, written_bytes);
+        release_pending_bytes(ctx, written_bytes);
 
         // The frame is in the `BufWriter`
         state.unflushed = true;
@@ -750,7 +761,32 @@ async fn write_or_close<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-pub(super) async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 'static>(
+#[cfg(test)]
+async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    packet_receiver: UnboundedReceiver<OutgoingPacket>,
+    writer: TCPNetworkEncoder<W>,
+    close_token: CancellationToken,
+    suspend_flushing: Arc<AtomicBool>,
+    pending_bytes: Arc<AtomicUsize>,
+    id: u64,
+    in_transform: Arc<AtomicBool>,
+) {
+    run_outgoing_packet_writer_with_capacity_released(
+        packet_receiver,
+        writer,
+        close_token,
+        suspend_flushing,
+        pending_bytes,
+        id,
+        in_transform,
+        None,
+    )
+    .await;
+}
+
+pub(super) async fn run_outgoing_packet_writer_with_capacity_released<
+    W: AsyncWrite + Unpin + Send + 'static,
+>(
     mut packet_receiver: UnboundedReceiver<OutgoingPacket>,
     mut writer: TCPNetworkEncoder<W>,
     close_token: CancellationToken,
@@ -758,12 +794,14 @@ pub(super) async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 's
     pending_bytes: Arc<AtomicUsize>,
     id: u64,
     in_transform: Arc<AtomicBool>,
+    capacity_released: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let ctx = WriterCtx {
         close_token,
         suspend_flushing,
         pending_bytes,
         in_transform,
+        capacity_released,
         id,
     };
     let mut state = FlushState::new();

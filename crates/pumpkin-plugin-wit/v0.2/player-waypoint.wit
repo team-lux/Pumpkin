@@ -7,7 +7,8 @@ package pumpkin:plugin@0.2.0;
 /// connection, and keeps that record until the returned handle is released or the plugin store is
 /// torn down. Lease packets never pass through `PacketSentEvent`, so a packet handler cannot
 /// rewrite, cancel, or inject the identity a lease owns; use `try-send-waypoint` when the packet
-/// must be observed or processed by handlers.
+/// must be observed or processed by handlers. A leased or pending-cleanup identity is reserved:
+/// generic and raw player sends targeting it are refused or dropped.
 interface player-waypoint {
     use player.{java-player};
     use java-packets.{c-waypoint, waypoint-icon, waypoint-target};
@@ -85,12 +86,15 @@ interface player-waypoint {
     /// returns an error; a later lease that reuses the identifier gets a new generation, so an old
     /// handle cannot update or release it. Track, update, and untrack packets bypass
     /// `PacketSentEvent` just like `track-waypoint`, so a packet handler cannot rewrite, cancel,
-    /// or inject the identifier.
+    /// or inject the identifier. While this identifier has an active lease or pending cleanup,
+    /// generic and raw player sends targeting it are refused or dropped, including packets a
+    /// `PacketSentEvent` handler would add.
     ///
     /// Bounds and cleanup are the same as `track-waypoint`: at most 64 active-or-pending leases
     /// per connection, 256 retained lease resources per plugin store, Java current-version Play
     /// only, and the outbound queue is never exceeded. A failed or full queue result is not
-    /// delivery, and cleanup on a full queue is retried best effort from a bounded pending record.
+    /// delivery, and cleanup on a full queue is retried best effort from a bounded pending record
+    /// when the outbound writer releases capacity or another send path runs.
     track-waypoint-with-id: async func(player: borrow<java-player>, identifier: uuid, icon: option<waypoint-icon>, target: waypoint-target) -> result<waypoint-lease, string>;
 
     /// Enqueues one supplied tracked-waypoint packet for `player`.
@@ -101,15 +105,17 @@ interface player-waypoint {
     /// were queued: the host may translate the packet for the connection, and a
     /// `PacketSentEvent` handler may replace or cancel it.
     ///
-    /// Returns false when the player is not a Java player, the packet cannot be encoded, a
+    /// Returns false when the player is not a Java player, the packet cannot be encoded, its
+    /// identifier is reserved by an active lease or pending cleanup on that connection, a
     /// `PacketSentEvent` handler cancels it, the connection is closed, or the outbound buffer is
-    /// full.
+    /// full. Raw and generic player sends targeting a reserved identifier are dropped.
     ///
     /// Acceptance is not delivery. Bytes can still be lost if the connection closes or the process
     /// stops before the writer flushes them; there is no retry or acknowledgement. Delivery is
     /// best effort and no reliable transport is implied.
     ///
     /// This is separate from [`waypoint-lease`]: it neither creates nor changes a lease, and a
-    /// lease never adopts or observes a packet sent here.
+    /// lease never adopts or observes a packet sent here. A leased or pending-cleanup identifier is
+    /// reserved, so a packet targeting it is refused.
     try-send-waypoint: async func(player: borrow<java-player>, waypoint: c-waypoint) -> bool;
 }

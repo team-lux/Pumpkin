@@ -75,7 +75,7 @@ pub use waypoint_lease::{WaypointLease, WaypointLeaseError};
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{
     ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, PacketGroup, Transform,
-    Transformed, reserve_bytes, run_outgoing_packet_writer, wait_for_write,
+    Transformed, reserve_bytes, run_outgoing_packet_writer_with_capacity_released, wait_for_write,
 };
 pub use versions::JavaVersions;
 
@@ -148,18 +148,21 @@ fn finish_outgoing_event(
     data: Bytes,
     event: PacketSentEvent,
     current_version: bool,
+    waypoint: &waypoint_lease::WaypointShared,
 ) -> Transformed {
     let extras = event
         .extra_packets
         .into_iter()
         .filter_map(|(id, payload)| frame_packet(id, &payload))
+        .filter(|extra| !waypoint.rejects_waypoint_packet(extra.as_ref()))
         .collect();
     let packet = if event.cancelled {
         None
     } else if current_version {
-        Some(data)
+        (!waypoint.rejects_waypoint_packet(data.as_ref())).then_some(data)
     } else {
         frame_packet(event.packet_id, &event.payload)
+            .filter(|packet| !waypoint.rejects_waypoint_packet(packet.as_ref()))
     };
     Transformed { packet, extras }
 }
@@ -204,12 +207,7 @@ pub struct JavaClient {
     /// [`waypoint_lease`]. Each record keeps its per-commit generation and owner so a reused
     /// identifier cannot make a stale lease handle release or update the replacement. Pending
     /// untracks are bounded with the active records and retried when outbound capacity returns.
-    waypoint_leases: std::sync::Mutex<waypoint_lease::WaypointRegistry>,
-    /// Fast-path flag matching a non-empty pending waypoint untrack queue.
-    has_pending_waypoint_untracks: AtomicBool,
-    /// Serializes Play-state transitions with lease packet commits and releases. Lease work holds
-    /// the read side; [`Self::store_play_state`] holds the write side.
-    play_gate: std::sync::RwLock<()>,
+    waypoint: Arc<waypoint_lease::WaypointShared>,
     /// Next generation handed to a committed lease. Generations are never reused.
     next_waypoint_lease_generation: AtomicU64,
     /// The packet encoder for outgoing packets.
@@ -458,6 +456,10 @@ impl JavaClient {
         config: PlayerConfig,
     ) -> Self {
         let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        let waypoint = Arc::new(waypoint_lease::WaypointShared::new(
+            pending.connection_state.load() == ConnectionState::Play
+                && pending.version.load() == CURRENT_MC_VERSION,
+        ));
 
         Self {
             id: pending.id,
@@ -473,9 +475,7 @@ impl JavaClient {
             outgoing_packet_queue_send: send,
             outgoing_packet_queue_recv: Some(recv),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
-            waypoint_leases: std::sync::Mutex::new(waypoint_lease::WaypointRegistry::default()),
-            has_pending_waypoint_untracks: AtomicBool::new(false),
-            play_gate: std::sync::RwLock::new(()),
+            waypoint,
             next_waypoint_lease_generation: AtomicU64::new(1),
             version: pending.version,
             network_writer: std::sync::Mutex::new(Some(pending.network_writer)),
@@ -860,6 +860,7 @@ impl JavaClient {
     /// Defers packet events to the writer so tick-time enqueues never wait on plugins.
     fn outgoing_transform(&self, observe: bool) -> Option<Transform> {
         let outgoing = self.outgoing_event(observe)?;
+        let waypoint = Arc::clone(&self.waypoint);
         Some(Box::new(move |data| {
             Box::pin(async move {
                 let Some(event) = packet_sent_event(outgoing.player, &data) else {
@@ -873,7 +874,7 @@ impl JavaClient {
                     .plugin_manager
                     .fire(&outgoing.server, event)
                     .await;
-                finish_outgoing_event(data, event, outgoing.current_version)
+                finish_outgoing_event(data, event, outgoing.current_version, &waypoint)
             })
         }))
     }
@@ -1106,6 +1107,20 @@ impl JavaClient {
 
     /// `false` once the writer is gone. Then the connection is closed.
     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
+        let is_waypoint = match &packet {
+            OutgoingPacket::Data { data, .. } => waypoint_lease::is_waypoint_packet(data.as_ref()),
+            OutgoingPacket::Flush => false,
+        };
+        if is_waypoint {
+            self.queue_outgoing_checked_waypoint(packet, packet_len)
+        } else {
+            self.queue_outgoing_raw(packet, packet_len)
+        }
+    }
+
+    /// Queues without checking lease reservations. Used by lease-owned packets and by
+    /// [`Self::queue_outgoing`] after its generic-path check.
+    pub(super) fn queue_outgoing_raw(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
         if self.outgoing_packet_queue_send.send(packet).is_ok() {
             return true;
         }
@@ -1344,8 +1359,20 @@ impl JavaClient {
         let id = self.id;
         let suspend_flushing = self.suspend_flushing.clone();
         let in_transform = self.writer_in_transform.clone();
+        let waypoint = Arc::clone(&self.waypoint);
+        let drain_sender = self.outgoing_packet_queue_send.clone();
+        let drain_pending_bytes = self.pending_bytes.clone();
+        let drain_close_token = self.close_token.clone();
+        let capacity_released: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
+            waypoint.drain_pending_waypoint_untracks(
+                &drain_sender,
+                &drain_pending_bytes,
+                &drain_close_token,
+                id,
+            );
+        }));
         self.spawn_task(async move {
-            run_outgoing_packet_writer(
+            run_outgoing_packet_writer_with_capacity_released(
                 packet_receiver,
                 writer,
                 close_token,
@@ -1353,6 +1380,7 @@ impl JavaClient {
                 pending_bytes,
                 id,
                 in_transform,
+                capacity_released,
             )
             .await;
         });

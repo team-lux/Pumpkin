@@ -82,7 +82,21 @@ pub struct Transformed {
     pub packet: Option<Bytes>,
     /// Packets to send right after it, already in the client's format. Sent even
     /// when the packet itself is dropped.
-    pub extras: Vec<Bytes>,
+    pub(super) extras: Vec<TransformedExtra>,
+}
+
+pub(super) struct TransformedExtra {
+    pub(super) data: Bytes,
+    pub(super) waypoint: Option<WaypointOutput>,
+}
+
+impl TransformedExtra {
+    pub(super) fn plain(data: Bytes) -> Self {
+        Self {
+            data,
+            waypoint: None,
+        }
+    }
 }
 
 type TransformFuture = Pin<Box<dyn Future<Output = Transformed> + Send>>;
@@ -361,16 +375,20 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
     if matches!(packet.group, PacketGroup::Bundle { .. }) {
         debug_assert!(packet.completion.is_none() && packet.chunk_batch.is_none());
         // Reserve the entire transformed group before emitting its opening delimiter.
-        let len = data.iter().chain(&extras).map(Bytes::len).sum::<usize>();
+        let len = data
+            .iter()
+            .chain(extras.iter().map(|extra| &extra.data))
+            .map(Bytes::len)
+            .sum::<usize>();
         let growth = len.saturating_sub(packet.reserved);
         if growth > 0 && reserve(growth, ctx).is_none() {
+            drop(extras);
             packet.discard(ctx);
             return Some(());
         }
         release_pending_bytes(ctx, packet.reserved.saturating_sub(len));
-        let mut packet_waypoint = packet.waypoint.take();
         let mut frames = Vec::with_capacity(usize::from(data.is_some()) + extras.len());
-        for data in data.into_iter().chain(extras) {
+        if let Some(data) = data {
             frames.push(FramePacket {
                 reserved: data.len(),
                 data,
@@ -378,11 +396,18 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
                 transform: None,
                 completion: None,
                 chunk_batch: None,
-                waypoint: if frames.is_empty() {
-                    packet_waypoint.take()
-                } else {
-                    None
-                },
+                waypoint: packet.waypoint.take(),
+            });
+        }
+        for extra in extras {
+            frames.push(FramePacket {
+                reserved: extra.data.len(),
+                data: extra.data,
+                group: PacketGroup::Single,
+                transform: None,
+                completion: None,
+                chunk_batch: None,
+                waypoint: extra.waypoint,
             });
         }
         ready.extend(frames);
@@ -392,6 +417,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         // A bigger replacement counts its growth, under the same limit.
         let growth = data.len().saturating_sub(packet.reserved);
         if growth > 0 && reserve(growth, ctx).is_none() {
+            drop(extras);
             packet.discard(ctx);
             return Some(());
         }
@@ -405,17 +431,17 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         packet.discard(ctx);
     }
     for extra in extras {
-        let Some(reserved) = reserve(extra.len(), ctx) else {
+        let Some(reserved) = reserve(extra.data.len(), ctx) else {
             break;
         };
         ready.push_back(FramePacket {
-            data: extra,
+            data: extra.data,
             reserved,
             group: PacketGroup::Single,
             transform: None,
             completion: None,
             chunk_batch: None,
-            waypoint: None,
+            waypoint: extra.waypoint,
         });
     }
     Some(())
@@ -1123,7 +1149,7 @@ mod tests {
                     packet: packet.map(Bytes::from_static),
                     extras: extras
                         .iter()
-                        .map(|extra| Bytes::from_static(extra))
+                        .map(|extra| TransformedExtra::plain(Bytes::from_static(extra)))
                         .collect(),
                 }
             })
@@ -1198,7 +1224,7 @@ mod tests {
                     let _ = release_rx.await;
                     Transformed {
                         packet: Some(data),
-                        extras: vec![Bytes::from_static(&[6])],
+                        extras: vec![TransformedExtra::plain(Bytes::from_static(&[6]))],
                     }
                 })
             }))))

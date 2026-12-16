@@ -13,7 +13,9 @@
 //! keeps the host-assigned identity authoritative: a handler cannot cancel, rewrite, or inject
 //! the identity a lease owns. Generic sends targeting another identity stay observed and
 //! event-processed, including the stateless `try-send-waypoint` import. Waypoint extras added by
-//! `PacketSentEvent` handlers are not accepted.
+//! `PacketSentEvent` handlers pass the same identity checks and bounded transition pre-reservation
+//! as generic sends; malformed, conflicting, or over-bound extras are dropped, and an accepted
+//! extra's transition commits or rolls back with its final writer output.
 //!
 //! Registry changes for one identity happen under the registry lock, and the lock order is always
 //! Play gate then registry when the gate is needed. A Play-state transition takes the gate's write
@@ -249,6 +251,33 @@ impl WaypointRegistry {
         state.pending += 1;
     }
 
+    fn reserve_stateless_transition(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Option<WaypointTransitionRecord>, ()> {
+        match waypoint_packet_target(data) {
+            WaypointPacketTarget::NotWaypoint => Ok(None),
+            WaypointPacketTarget::Malformed => Err(()),
+            WaypointPacketTarget::Waypoint {
+                identifier,
+                operation,
+            } => {
+                if self.is_lease_reserved(&identifier)
+                    || !self.stateless_can_pre_reserve(&identifier)
+                    || !self.can_begin_transition()
+                {
+                    Err(())
+                } else {
+                    self.begin_stateless_transition(identifier);
+                    Ok(Some(WaypointTransitionRecord::Stateless {
+                        identifier,
+                        operation,
+                    }))
+                }
+            }
+        }
+    }
+
     fn complete_stateless_transition(
         &mut self,
         identifier: Uuid,
@@ -351,6 +380,30 @@ impl WaypointShared {
         }
     }
 
+    /// Applies identity checks to a `PacketSentEvent` waypoint extra and pre-reserves its state
+    /// transition. `Err(())` means the extra must be dropped; the writer commits or rolls back the
+    /// returned guard with the extra's final output.
+    pub(super) fn prepare_waypoint_extra(
+        self: &Arc<Self>,
+        data: &[u8],
+    ) -> Result<Option<WaypointOutput>, ()> {
+        let _gate = self.play_gate();
+        let active = self.protocol_active();
+        let record = {
+            let mut leases = self.leases();
+            if active {
+                leases.reserve_stateless_transition(data)
+            } else {
+                Ok(None)
+            }
+        };
+        match record {
+            Ok(Some(record)) => Ok(Some(WaypointOutput::new(Arc::clone(self), record))),
+            Ok(None) => Ok(None),
+            Err(()) => Err(()),
+        }
+    }
+
     fn complete_waypoint_transition(&self, transition: WaypointTransitionRecord, committed: bool) {
         let mut leases = self.leases();
         match transition {
@@ -413,16 +466,21 @@ impl WaypointShared {
             sender,
             pending_bytes,
             close_token,
+            None,
         );
     }
 
+    /// Returns whether `target` was queued by this drain call. The result is based on the enqueue
+    /// outcome itself, not on pending state a writer may commit concurrently.
     fn drain_pending_waypoint_untracks_locked(
         shared: &Arc<Self>,
         accepts: bool,
         sender: &UnboundedSender<OutgoingPacket>,
         pending_bytes: &AtomicUsize,
         close_token: &CancellationToken,
-    ) {
+        target: Option<Uuid>,
+    ) -> bool {
+        let mut target_queued = false;
         loop {
             let next = {
                 let mut leases = shared.leases();
@@ -431,7 +489,7 @@ impl WaypointShared {
                         .pending_untracks
                         .retain(|pending| pending.state == PendingUntrackState::Queued);
                     shared.has_pending_untracks.store(false, Ordering::Release);
-                    return;
+                    return target_queued;
                 }
                 let Some(pos) = leases
                     .pending_untracks
@@ -439,15 +497,15 @@ impl WaypointShared {
                     .position(|pending| pending.state == PendingUntrackState::Pending)
                 else {
                     shared.has_pending_untracks.store(false, Ordering::Release);
-                    return;
+                    return target_queued;
                 };
                 if !leases.can_begin_transition() {
-                    return;
+                    return target_queued;
                 }
                 let identifier = leases.pending_untracks[pos].identifier;
                 let packet = leases.pending_untracks[pos].packet.clone();
                 let Some(packet_len) = try_reserve_bytes(pending_bytes, packet.len()) else {
-                    return;
+                    return target_queued;
                 };
                 leases.pending_untracks[pos].state = PendingUntrackState::Queued;
                 leases.pending_transitions += 1;
@@ -458,9 +516,10 @@ impl WaypointShared {
                 (
                     OutgoingPacket::normal(packet).with_waypoint_output(Some(waypoint)),
                     packet_len,
+                    identifier,
                 )
             };
-            let (packet, packet_len) = next;
+            let (packet, packet_len, identifier) = next;
             if sender.send(packet).is_err() {
                 decrement_pending_bytes(pending_bytes, packet_len);
                 if !close_token.is_cancelled() {
@@ -469,7 +528,10 @@ impl WaypointShared {
                 let mut leases = shared.leases();
                 leases.pending_untracks.clear();
                 shared.has_pending_untracks.store(false, Ordering::Release);
-                return;
+                return target_queued;
+            }
+            if target == Some(identifier) {
+                target_queued = true;
             }
         }
     }
@@ -550,7 +612,7 @@ impl WaypointLease {
         }
         let java = client.java().ok_or(WaypointLeaseError::NotQueued)?;
         let _gate = java.play_gate();
-        java.drain_pending_waypoint_untracks_locked();
+        java.drain_pending_waypoint_untracks_locked(None);
         let generation = java.try_commit_waypoint_track(packet_data, identifier, owner)?;
         Ok(Self {
             client: Arc::downgrade(client),
@@ -673,32 +735,11 @@ impl JavaClient {
             };
             let active = self.version.load() == CURRENT_MC_VERSION
                 && self.connection_state.load() == ConnectionState::Play;
-            let result = if !active {
-                Ok(None)
+            if active {
+                leases.reserve_stateless_transition(data.as_ref())
             } else {
-                match waypoint_packet_target(data.as_ref()) {
-                    WaypointPacketTarget::NotWaypoint => Ok(None),
-                    WaypointPacketTarget::Malformed => Err(()),
-                    WaypointPacketTarget::Waypoint {
-                        identifier,
-                        operation,
-                    } => {
-                        if leases.is_lease_reserved(&identifier)
-                            || !leases.stateless_can_pre_reserve(&identifier)
-                            || !leases.can_begin_transition()
-                        {
-                            Err(())
-                        } else {
-                            leases.begin_stateless_transition(identifier);
-                            Ok(Some(WaypointTransitionRecord::Stateless {
-                                identifier,
-                                operation,
-                            }))
-                        }
-                    }
-                }
-            };
-            result
+                Ok(None)
+            }
         }; // drop registry lock
         let record = match record {
             Ok(record) => record,
@@ -741,8 +782,9 @@ impl JavaClient {
         );
     }
 
-    /// Retries pending untracks while the outbound queue has capacity.
-    fn drain_pending_waypoint_untracks_locked(&self) {
+    /// Retries pending untracks while the outbound queue has capacity. Returns whether `target`
+    /// was queued immediately by this call.
+    fn drain_pending_waypoint_untracks_locked(&self, target: Option<Uuid>) -> bool {
         let accepts = self.accepts_waypoint_lease();
         WaypointShared::drain_pending_waypoint_untracks_locked(
             &self.waypoint,
@@ -750,7 +792,8 @@ impl JavaClient {
             &self.outgoing_packet_queue_send,
             &self.pending_bytes,
             &self.close_token,
-        );
+            target,
+        )
     }
 
     /// Retries pending waypoint untracks from paths that do not already hold the Play gate.
@@ -759,7 +802,7 @@ impl JavaClient {
             return;
         }
         let _gate = self.play_gate();
-        self.drain_pending_waypoint_untracks_locked();
+        self.drain_pending_waypoint_untracks_locked(None);
     }
 
     /// Returns the committed generation. Callers hold [`Self::play_gate`].
@@ -785,19 +828,19 @@ impl JavaClient {
             if leases.is_identifier_reserved(&identifier) {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.drain_pending_waypoint_untracks_locked();
+                self.drain_pending_waypoint_untracks_locked(None);
                 return Err(WaypointLeaseError::IdentifierInUse);
             }
             if leases.used() >= MAX_WAYPOINT_LEASES_PER_CONNECTION {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.drain_pending_waypoint_untracks_locked();
+                self.drain_pending_waypoint_untracks_locked(None);
                 return Err(WaypointLeaseError::LimitReached);
             }
             if !leases.can_begin_transition() || !self.accepts_waypoint_lease() {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.drain_pending_waypoint_untracks_locked();
+                self.drain_pending_waypoint_untracks_locked(None);
                 return Err(WaypointLeaseError::NotQueued);
             }
             leases
@@ -816,7 +859,7 @@ impl JavaClient {
             packet_len,
         );
         if !queued {
-            self.drain_pending_waypoint_untracks_locked();
+            self.drain_pending_waypoint_untracks_locked(None);
             return Err(WaypointLeaseError::NotQueued);
         }
         Ok(generation)
@@ -844,7 +887,7 @@ impl JavaClient {
         if !leases.holds(&identifier, generation, owner) || !self.accepts_waypoint_lease() {
             drop(leases);
             decrement_pending_bytes(&self.pending_bytes, packet_len);
-            self.drain_pending_waypoint_untracks_locked();
+            self.drain_pending_waypoint_untracks_locked(None);
             return false;
         }
         // The registry lock is held across the commit so a release cannot land between the check
@@ -852,7 +895,7 @@ impl JavaClient {
         let queued = self.queue_outgoing_raw(OutgoingPacket::normal(packet_data), packet_len);
         drop(leases);
         if !queued {
-            self.drain_pending_waypoint_untracks_locked();
+            self.drain_pending_waypoint_untracks_locked(None);
         }
         queued
     }
@@ -896,13 +939,7 @@ impl JavaClient {
                     .store(true, Ordering::Release);
             }
         }
-        self.drain_pending_waypoint_untracks_locked();
-        self.waypoint_leases()
-            .pending_untracks
-            .iter()
-            .any(|pending| {
-                pending.identifier == identifier && pending.state == PendingUntrackState::Queued
-            })
+        self.drain_pending_waypoint_untracks_locked(Some(identifier))
     }
 }
 

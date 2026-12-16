@@ -21,11 +21,13 @@
 //! pre-reserve ownership of their identifier (up to 1024 per connection) until a stateless Untrack,
 //! with the final state applied only when the writer commits or rolls back the packet's actual
 //! output; lease admission rejects a collision with an in-flight or committed stateless waypoint.
-//! Waypoint extras added by `PacketSentEvent` handlers are dropped. Untracking when the outbound
-//! queue is full still releases the handle and keeps a bounded pending untrack retried when the
-//! outbound writer releases capacity or another send path runs; the identifier remains reserved
-//! until the writer commits the untrack output or drops it, and delivery remains best effort and
-//! not promised.
+//! Waypoint extras added by `PacketSentEvent` handlers pass the same identity checks and bounded
+//! transition pre-reservation as generic sends; malformed, conflicting, or over-bound extras are
+//! dropped, and an accepted extra's transition commits or rolls back with its output. Untracking
+//! when the outbound queue is full still releases the handle and keeps a bounded pending untrack
+//! retried when the outbound writer releases capacity or another send path runs; the identifier
+//! remains reserved until the writer commits the untrack output or drops it, and delivery remains
+//! best effort and not promised.
 //!
 //! Cancellation is not a prompt release in the retained case. Synthetic component tests show
 //! Wasmtime can retain the returned own resource when a guest call is cancelled before the handle

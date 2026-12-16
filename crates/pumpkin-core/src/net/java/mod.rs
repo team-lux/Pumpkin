@@ -75,7 +75,8 @@ pub use waypoint_lease::{WaypointLease, WaypointLeaseError};
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{
     ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, PacketGroup, Transform,
-    Transformed, reserve_bytes, run_outgoing_packet_writer_with_capacity_released, wait_for_write,
+    Transformed, TransformedExtra, reserve_bytes,
+    run_outgoing_packet_writer_with_capacity_released, wait_for_write,
 };
 pub use versions::JavaVersions;
 
@@ -110,10 +111,14 @@ fn frame_packet(packet_id: i32, payload: &[u8]) -> Option<Bytes> {
     Some(framed.into())
 }
 
-fn can_bundle_motion_extras(version: JavaMinecraftVersion, extras: &[Bytes]) -> bool {
+fn can_bundle_motion_extras<'a>(
+    version: JavaMinecraftVersion,
+    extras: impl IntoIterator<Item = &'a Bytes>,
+) -> bool {
     use pumpkin_data::packet::clientbound::play::{
         BUNDLE_DELIMITER, DISCONNECT, START_CONFIGURATION, TRANSFER,
     };
+    let extras: Vec<&Bytes> = extras.into_iter().collect();
     // Vanilla BundlerInfo limits the contents to 4096 packets including both primaries.
     extras.is_empty()
         || (version == CURRENT_MC_VERSION
@@ -148,13 +153,21 @@ fn finish_outgoing_event(
     data: Bytes,
     event: PacketSentEvent,
     current_version: bool,
-    waypoint: &waypoint_lease::WaypointShared,
+    waypoint: &Arc<waypoint_lease::WaypointShared>,
 ) -> Transformed {
     let extras = event
         .extra_packets
         .into_iter()
-        .filter_map(|(id, payload)| frame_packet(id, &payload))
-        .filter(|extra| !current_version || !waypoint_lease::is_waypoint_packet(extra.as_ref()))
+        .filter_map(|(id, payload)| {
+            let data = frame_packet(id, &payload)?;
+            if !current_version || !waypoint_lease::is_waypoint_packet(data.as_ref()) {
+                return Some(TransformedExtra::plain(data));
+            }
+            match waypoint.prepare_waypoint_extra(data.as_ref()) {
+                Ok(waypoint) => Some(TransformedExtra { data, waypoint }),
+                Err(()) => None,
+            }
+        })
         .collect();
     let packet = if event.cancelled {
         None
@@ -920,7 +933,7 @@ impl JavaClient {
                 let mut bundle = power.is_some() && version >= JavaMinecraftVersion::V_1_19_4;
                 let mut bundle_end = 0;
                 let mut packets = Vec::new();
-                let mut extras = Vec::new();
+                let mut is_extra = Vec::new();
                 for (data, transform) in
                     std::iter::once((data, first)).chain(power.map(|p| (p, second)))
                 {
@@ -938,35 +951,68 @@ impl JavaClient {
                     // can stay outside the closing delimiter.
                     bundle &= result.packet.is_some()
                         && (!packets.is_empty()
-                            || can_bundle_motion_extras(version, &result.extras));
-                    packets.extend(result.packet);
+                            || can_bundle_motion_extras(
+                                version,
+                                result.extras.iter().map(|extra| &extra.data),
+                            ));
+                    if let Some(packet) = result.packet {
+                        packets.push(TransformedExtra::plain(packet));
+                        is_extra.push(false);
+                    }
                     bundle_end = packets.len();
-                    packets.extend(result.extras.iter().cloned());
-                    extras.extend(result.extras);
+                    for extra in result.extras {
+                        packets.push(extra);
+                        is_extra.push(true);
+                    }
                 }
                 if !current() {
+                    let extras = if version == CURRENT_MC_VERSION {
+                        packets
+                            .into_iter()
+                            .zip(is_extra)
+                            .filter_map(|(extra, is_extra)| {
+                                if !is_extra {
+                                    return None;
+                                }
+                                let data = filter_stale(extra.data)?;
+                                Some(TransformedExtra {
+                                    data,
+                                    waypoint: extra.waypoint,
+                                })
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     return Transformed {
                         packet: None,
-                        extras: super::stale_tracking_extras(
-                            version == CURRENT_MC_VERSION,
-                            extras,
-                            filter_stale,
-                        )
-                        .collect(),
+                        extras,
                     };
                 }
                 if bundle
                     && let Ok(delimiter) =
                         Self::serialize_packet_for_version(&CBundleDelimiter, version)
                 {
-                    packets.insert(0, delimiter.clone());
-                    packets.insert(bundle_end + 1, delimiter);
+                    packets.insert(0, TransformedExtra::plain(delimiter.clone()));
+                    is_extra.insert(0, false);
+                    packets.insert(bundle_end + 1, TransformedExtra::plain(delimiter));
+                    is_extra.insert(bundle_end + 1, false);
                 }
                 let mut packets = packets.into_iter();
-                Transformed {
-                    packet: packets.next(),
-                    extras: packets.collect(),
-                }
+                let first = packets.next();
+                let (packet, extras) = match first {
+                    Some(first) if first.waypoint.is_none() => {
+                        (Some(first.data), packets.collect())
+                    }
+                    Some(first) => {
+                        let mut all = Vec::with_capacity(1 + packets.len());
+                        all.push(first);
+                        all.extend(packets);
+                        (None, all)
+                    }
+                    None => (None, Vec::new()),
+                };
+                Transformed { packet, extras }
             })
         });
         self.queue_outgoing(

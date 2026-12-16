@@ -116,7 +116,9 @@ interface player-waypoint {
     /// A stateless Track or Update pre-reserves and records ownership of its identifier, and a
     /// stateless Untrack releases it, when the writer commits or rolls back the packet's final
     /// output; lease admission cannot collide with an in-flight or committed stateless waypoint.
-    /// Waypoint packets added as `PacketSentEvent` extras are dropped.
+    /// Waypoint packets added as `PacketSentEvent` extras pass the same identity checks and bounded
+    /// transition pre-reservation as generic sends: malformed, conflicting, or over-bound extras
+    /// are dropped, and an accepted extra's transition commits or rolls back with its output.
     ///
     /// Acceptance is not delivery. Bytes can still be lost if the connection closes or the process
     /// stops before the writer flushes them; there is no retry or acknowledgement. Delivery is

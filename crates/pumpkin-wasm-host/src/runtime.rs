@@ -369,8 +369,16 @@ fn new_engine(cache_dir: &Path) -> Result<Engine, PluginInitError> {
     Engine::new(&config).map_err(PluginInitError::EngineCreationFailed)
 }
 
+/// Links async WASI 0.3 plus the WASI 0.2 compatibility surface existing plugins use.
+///
+/// WASI 0.2 is linked only for plugins that import its interfaces directly, such as the Discord
+/// plugin's non-blocking `wasi:sockets@0.2.12` calls. Both versions share [`PluginHostState`]'s
+/// `WasiCtx`, hooks and permission checks. WASI 0.2 also exposes legacy blocking calls; those
+/// still hold the guest's root admission permit, so plugins must use the non-blocking p2 surface.
+/// WASI 0.2 HTTP is not linked.
 fn setup_linker(engine: &Engine) -> wasmtime::Result<Linker<PluginHostState>> {
     let mut linker = Linker::<PluginHostState>::new(engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     wasmtime_wasi::p3::add_to_linker(&mut linker)?;
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
     crate::add_to_linker(&mut linker)?;

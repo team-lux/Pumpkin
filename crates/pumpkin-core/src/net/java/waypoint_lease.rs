@@ -24,8 +24,9 @@
 //!
 //! Closing is not a synchronization point with the direct queue. A lease operation that passed
 //! the close check can still commit one packet, and `close` does not clear the registry. Records
-//! are bounded per connection and by the host's per-store limit, and are removed by lease release,
-//! lease drop, or `JavaClient` drop. They are not a permanent leak.
+//! are bounded per connection by the configured limit (default 64) and by the host's per-store
+//! limit, and are removed by lease release, lease drop, or `JavaClient` drop. They are not a
+//! permanent leak.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -48,10 +49,12 @@ use super::{
 };
 use crate::net::{ClientPlatform, decrement_pending_bytes};
 
-/// Most tracked waypoints one Java connection may hold through leases.
+/// Default maximum tracked waypoints one Java connection may hold through leases.
 ///
 /// The bound is per connection and shared by every plugin store, so a guest cannot grow the
-/// registry without limit and repeated failed cleanup cannot accumulate records.
+/// registry without limit and repeated failed cleanup cannot accumulate records. The server-wide
+/// `plugins.waypoint_leases_per_connection` setting overrides this default per connection;
+/// omitted or zero uses this value.
 pub const MAX_WAYPOINT_LEASES_PER_CONNECTION: usize = 64;
 
 /// Most stateless/generic waypoint identifiers one connection tracks for collision checks.
@@ -316,6 +319,8 @@ pub(super) struct WaypointShared {
     /// Whether the connection is a current-version Play connection where leases can be active.
     /// Updated on Play transitions and whenever a lease commit is accepted.
     protocol_active: AtomicBool,
+    /// Effective per-connection active-or-pending lease limit, fixed before lease admission.
+    lease_limit: AtomicUsize,
 }
 
 impl WaypointShared {
@@ -325,7 +330,16 @@ impl WaypointShared {
             has_pending_untracks: AtomicBool::new(false),
             play_gate: RwLock::new(()),
             protocol_active: AtomicBool::new(protocol_active),
+            lease_limit: AtomicUsize::new(MAX_WAYPOINT_LEASES_PER_CONNECTION),
         }
+    }
+
+    fn lease_limit(&self) -> usize {
+        self.lease_limit.load(Ordering::Acquire)
+    }
+
+    fn set_lease_limit(&self, limit: usize) {
+        self.lease_limit.store(limit, Ordering::Release);
     }
 
     fn leases(&self) -> MutexGuard<'_, WaypointRegistry> {
@@ -536,7 +550,7 @@ pub enum WaypointLeaseError {
     /// The identifier already has an active lease, pending cleanup, or stateless waypoint on
     /// this connection.
     IdentifierInUse,
-    /// The connection reached its per-connection lease bound.
+    /// The connection reached its configured per-connection lease bound.
     LimitReached,
     /// The connection is closed, outside Play, or refused the packet.
     NotQueued,
@@ -750,6 +764,16 @@ impl JavaClient {
         queued
     }
 
+    /// Applies the server-wide per-connection lease limit before leases can be admitted.
+    /// Omitted, zero, or unconvertible values keep the built-in default.
+    pub(crate) fn configure_waypoint_lease_limit(&self, configured: Option<u32>) {
+        let limit = configured
+            .filter(|limit| *limit > 0)
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(MAX_WAYPOINT_LEASES_PER_CONNECTION);
+        self.waypoint.set_lease_limit(limit);
+    }
+
     /// Leases target only current-version Java play connections, where the direct queue cannot
     /// translate or observe the packet behind the host's back. Callers hold [`Self::play_gate`].
     fn accepts_waypoint_lease(&self) -> bool {
@@ -820,7 +844,7 @@ impl JavaClient {
                 self.drain_pending_waypoint_untracks_locked();
                 return Err(WaypointLeaseError::IdentifierInUse);
             }
-            if leases.used() >= MAX_WAYPOINT_LEASES_PER_CONNECTION {
+            if leases.used() >= self.waypoint.lease_limit() {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
                 self.drain_pending_waypoint_untracks_locked();

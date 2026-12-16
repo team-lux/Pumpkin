@@ -28,7 +28,13 @@
 //! not, normal resource drop performs cleanup. The host therefore claims bounded cleanup at
 //! teardown only for a retained resource, not cancellation-safe prompt release. A per-store
 //! capacity reservation bounds retained handles across reconnects, where the per-connection limit
-//! alone would not.
+//! alone would not. The per-connection bound comes from the server
+//! `plugins.waypoint_leases_per_connection` setting or the built-in default of 64. The per-store
+//! capacity comes from a positive per-plugin override, then the global
+//! `plugins.waypoint_leases_per_store` setting, otherwise `max(256, max_players * effective
+//! connection limit)` with a floor of 256 when `max_players` is 0 or the product overflows. A
+//! store-limit rejection happens before queueing and drops its reservation; a connection-limit
+//! rejection returns the connection-limit error without creating a lease.
 //!
 //! In the stateless path, a guest passes one tracked-waypoint packet and gets the result of the
 //! connection's actual enqueue attempt. True means the host accepted the packet into the outbound
@@ -45,7 +51,8 @@ use std::sync::Arc;
 
 use pumpkin_core::net::ClientPlatform;
 use pumpkin_core::net::java::{
-    WaypointLease as CoreWaypointLease, WaypointLeaseError as CoreWaypointLeaseError,
+    MAX_WAYPOINT_LEASES_PER_CONNECTION, WaypointLease as CoreWaypointLease,
+    WaypointLeaseError as CoreWaypointLeaseError,
 };
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::ConnectionState;
@@ -76,13 +83,55 @@ use crate::{
     state::PluginHostState,
 };
 
-/// Most waypoint-lease reservations one plugin store may hold.
+/// Baseline default for waypoint-lease resources one plugin store may retain.
 ///
 /// A per-connection limit cannot bound retained resources across reconnects: a guest can hold
 /// handles whose connection is gone until the store is torn down. Each admitted resource reserves
 /// one slot before its track is queued and releases it when the resource drops, so retained
-/// handles left by a cancelled call stay covered.
-const MAX_WAYPOINT_LEASES_PER_STORE: usize = 256;
+/// handles left by a cancelled call stay covered. The effective default scales to the server's
+/// configured player capacity below; explicit positive configuration overrides it.
+const MIN_DEFAULT_WAYPOINT_LEASES_PER_STORE: usize = 256;
+
+fn positive_limit(limit: Option<u32>) -> Option<usize> {
+    limit
+        .filter(|limit| *limit > 0)
+        .and_then(|limit| usize::try_from(limit).ok())
+}
+
+fn effective_connection_limit(configured: Option<u32>) -> usize {
+    positive_limit(configured).unwrap_or(MAX_WAYPOINT_LEASES_PER_CONNECTION)
+}
+
+/// Resolves the per-store waypoint-lease capacity from plugin configuration and server capacity.
+///
+/// A positive per-plugin override wins over the global setting. Otherwise the default is the
+/// worst-case live demand, `max_players * effective per-connection limit`, with a floor of 256.
+/// When `max_players` is 0 (unlimited) or capacity would overflow this platform, the floor is
+/// used; an explicit per-store value is required to scale such a deployment. This keeps the
+/// resource bound finite while scaling to the configured server size.
+pub(crate) fn resolve_store_lease_limit(
+    configured_global: Option<u32>,
+    configured_override: Option<u32>,
+    configured_connection: Option<u32>,
+    max_players: u32,
+) -> usize {
+    if let Some(limit) =
+        positive_limit(configured_override).or_else(|| positive_limit(configured_global))
+    {
+        return limit;
+    }
+    let Some(players) = usize::try_from(max_players)
+        .ok()
+        .filter(|players| *players > 0)
+    else {
+        return MIN_DEFAULT_WAYPOINT_LEASES_PER_STORE;
+    };
+    players
+        .checked_mul(effective_connection_limit(configured_connection))
+        .map_or(MIN_DEFAULT_WAYPOINT_LEASES_PER_STORE, |limit| {
+            limit.max(MIN_DEFAULT_WAYPOINT_LEASES_PER_STORE)
+        })
+}
 
 #[doc(hidden)]
 pub struct WaypointLeaseResource {
@@ -223,16 +272,15 @@ async fn track_waypoint_impl(
             "waypoint leases require a Java play connection".to_string()
         ));
     }
-    let (capacity, owner) =
-        accessor.with(|mut access| {
-            let state = access.get();
-            (
-                Arc::clone(state.waypoint_lease_capacity.get_or_init(|| {
-                    Arc::new(ResourceCapacity::new(MAX_WAYPOINT_LEASES_PER_STORE))
-                })),
-                state.waypoint_owner,
-            )
-        });
+    let (capacity, owner) = accessor.with(|mut access| {
+        let state = access.get();
+        (
+            Arc::clone(state.waypoint_lease_capacity.get_or_init(|| {
+                Arc::new(ResourceCapacity::new(MIN_DEFAULT_WAYPOINT_LEASES_PER_STORE))
+            })),
+            state.waypoint_owner,
+        )
+    });
 
     let identifier = identifier.unwrap_or_else(uuid::Uuid::new_v4);
     let Some(bytes) = serialize_lease_packet(identifier, WitOperation::Track, icon, target) else {

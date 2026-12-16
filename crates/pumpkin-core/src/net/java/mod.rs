@@ -70,7 +70,7 @@ pub mod status;
 pub mod versions;
 mod waypoint_lease;
 
-pub use waypoint_lease::{WaypointLease, WaypointLeaseError};
+pub use waypoint_lease::{MAX_WAYPOINT_LEASES_PER_CONNECTION, WaypointLease, WaypointLeaseError};
 
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{

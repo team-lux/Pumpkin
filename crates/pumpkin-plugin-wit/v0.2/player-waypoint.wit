@@ -22,10 +22,14 @@ interface player-waypoint {
     /// handle is dropped, the plugin store is torn down, or the `JavaClient` is dropped. The
     /// requesting plugin store is recorded as the owner of the lease.
     ///
-    /// At most 64 leases are tracked per connection and 256 lease resources may be retained per
-    /// plugin store. Active records and pending cleanup untracks share the connection bound. The
-    /// host reserves a store slot before queueing the track and holds it until the resource is
-    /// dropped or the store is torn down, so any retained resource still counts. A resource
+    /// The host enforces configured per-connection and per-store lease limits. The built-in
+    /// connection default is 64 active-or-pending leases; the built-in store default is
+    /// `max(256, max_players * effective per-connection limit)`, or 256 when the server's
+    /// `max_players` is 0 or the product does not fit. Explicit positive server or per-plugin
+    /// configuration overrides these defaults. Active records and pending cleanup untracks share
+    /// the connection bound. The host reserves a store slot before queueing the track and holds
+    /// it until the resource is dropped or the store is torn down, so any retained resource still
+    /// counts. A resource
     /// retained in the store is removed at store teardown; whether a cancelled production call
     /// leaves one is not verified here. Closing a connection neither clears the connection's
     /// records immediately nor acts as a barrier with the direct queue: a lease operation that
@@ -71,8 +75,10 @@ interface player-waypoint {
     /// path. The bounded store reservation prevents retained resources from growing without limit.
     ///
     /// Returns an error when the player is not a Java play connection on the current protocol
-    /// version, when the connection or the plugin store already holds its maximum number of
-    /// leases, when the connection is closed, or when the outbound buffer is full. Waypoint
+    /// version, when the connection or the plugin store already holds its configured maximum
+    /// number of leases, when the connection is closed, or when the outbound buffer is full. A
+    /// rejected admission creates no lease and consumes no queue slot or store reservation.
+    /// Waypoint
     /// leases are Java-only; another call must be made after a reconnect because leases do not
     /// survive it. Cleanup is prompt when the returned handle is dropped or explicitly untracked;
     /// a cancelled call can leave the handle to store teardown. A full outbound queue during
@@ -92,9 +98,9 @@ interface player-waypoint {
     /// or pending cleanup, generic and raw player sends targeting it are refused or dropped,
     /// including packets a `PacketSentEvent` handler would add.
     ///
-    /// Bounds and cleanup are the same as `track-waypoint`: at most 64 active-or-pending leases
-    /// per connection, 256 retained lease resources per plugin store, Java current-version Play
-    /// only, and the outbound queue is never exceeded. A failed or full queue result is not
+    /// Bounds and cleanup are the same as `track-waypoint`: configured active-or-pending lease
+    /// limits per connection and per plugin store, Java current-version Play only, and the outbound
+    /// queue is never exceeded. A failed or full queue result is not
     /// delivery, and cleanup on a full queue is retried best effort from a bounded pending record
     /// when the outbound writer releases capacity or another send path runs.
     track-waypoint-with-id: async func(player: borrow<java-player>, identifier: uuid, icon: option<waypoint-icon>, target: waypoint-target) -> result<waypoint-lease, string>;

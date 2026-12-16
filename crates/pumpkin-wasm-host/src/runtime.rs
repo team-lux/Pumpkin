@@ -17,7 +17,7 @@ use crate::{
     plugin::{PluginInitError, WasmPlugin, scan_component_names},
     scheduler::TaskScheduler,
     signature,
-    state::PluginHostState,
+    state::{PluginHostState, ResourceCapacity},
 };
 use pumpkin_core::plugin::{Context, PluginMetadata, cache::calculate_hash_for_bytes, permissions};
 use pumpkin_plugin_runtime::RuntimeSpawner;
@@ -677,6 +677,12 @@ pub async fn on_load(
     let max_memory_mb = plugin_override
         .and_then(|o| o.max_memory_mb)
         .or(plugin_config.max_memory_mb);
+    let waypoint_lease_store_limit = crate::player_waypoint::resolve_store_lease_limit(
+        plugin_config.waypoint_leases_per_store,
+        plugin_override.and_then(|limit| limit.waypoint_leases_per_store),
+        plugin_config.waypoint_leases_per_connection,
+        context.server.advanced_config.networking.java.max_players,
+    );
     let wasi_ctx = builder.build();
     let server = context.server.clone();
     let name = metadata.name.clone();
@@ -700,6 +706,10 @@ pub async fn on_load(
                     store.data_mut().server = Some(server);
                     store.data_mut().name = Some(name);
                     store.data_mut().native_data_folder = native_data_folder;
+                    let _ = store
+                        .data_mut()
+                        .waypoint_lease_capacity
+                        .set(Arc::new(ResourceCapacity::new(waypoint_lease_store_limit)));
                 });
 
                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;

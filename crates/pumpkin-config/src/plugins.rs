@@ -59,6 +59,23 @@ pub struct PluginsConfig {
     /// Whether Pumpkin should verify WASM plugin signatures before loading.
     #[toml(default = Self::default().verify_signatures)]
     pub verify_signatures: bool,
+    /// Maximum active-or-pending Java waypoint leases one connection may hold, shared by every
+    /// plugin store on that connection.
+    ///
+    /// Omitted or 0 uses the built-in default (64). Set this at least as high as the number of
+    /// tracked cores one viewer may need. This setting is server-wide; per-plugin overrides cannot
+    /// change a shared connection bound.
+    #[toml(default = Self::default().waypoint_leases_per_connection)]
+    pub waypoint_leases_per_connection: Option<u32>,
+    /// Maximum waypoint-lease resources one plugin store may retain.
+    ///
+    /// This also covers resources retained by cancelled calls until store teardown. Omitted or 0
+    /// uses a server-derived default: `max(256, max_players * effective connection limit)`, or 256
+    /// when `max_players` is 0 (unlimited) or the product does not fit this platform. A per-plugin
+    /// override takes precedence over this global value. Explicit values are trusted operator
+    /// configuration and bound host resource use for that store.
+    #[toml(default = Self::default().waypoint_leases_per_store)]
+    pub waypoint_leases_per_store: Option<u32>,
 }
 
 impl Default for PluginsConfig {
@@ -75,6 +92,8 @@ impl Default for PluginsConfig {
             max_memory_mb: None,
             overrides: HashMap::new(),
             verify_signatures: true,
+            waypoint_leases_per_connection: None,
+            waypoint_leases_per_store: None,
         }
     }
 }
@@ -107,6 +126,13 @@ pub struct PluginOverride {
     /// Custom environment variables passed directly to this plugin's WASI environment.
     #[toml(default = Self::default().environment)]
     pub environment: HashMap<String, String>,
+    /// Maximum waypoint-lease resources this plugin's store may retain.
+    ///
+    /// Overrides the global `waypoint_leases_per_store` value. Omitted or 0 falls back to the
+    /// global value, then to the server-derived default. This does not change the shared
+    /// per-connection bound; `waypoint_leases_per_connection` is server-wide.
+    #[toml(default = Self::default().waypoint_leases_per_store)]
+    pub waypoint_leases_per_store: Option<u32>,
 }
 
 impl Default for PluginOverride {
@@ -119,6 +145,7 @@ impl Default for PluginOverride {
             blocked_permissions: Vec::new(),
             loopback_only: None,
             environment: HashMap::new(),
+            waypoint_leases_per_store: None,
         }
     }
 }
@@ -141,6 +168,8 @@ mod tests {
         assert_eq!(config.max_memory_mb, None);
         assert!(config.overrides.is_empty());
         assert!(config.verify_signatures);
+        assert_eq!(config.waypoint_leases_per_connection, None);
+        assert_eq!(config.waypoint_leases_per_store, None);
     }
 
     #[test]

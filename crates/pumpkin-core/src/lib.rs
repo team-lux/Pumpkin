@@ -243,6 +243,12 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
         PacketHandlerResult::ReadyToPlay(profile, config) => {
             let mut java_client =
                 JavaClient::from_pending(pending, profile.clone(), config.clone());
+            java_client.configure_waypoint_lease_limit(
+                server
+                    .advanced_config
+                    .plugins
+                    .waypoint_leases_per_connection,
+            );
             java_client.start_outgoing_packet_task();
 
             if let Some((player, world)) = server.add_player(

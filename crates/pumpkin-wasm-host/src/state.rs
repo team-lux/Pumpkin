@@ -2,7 +2,7 @@ use std::{
     future::Future,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -183,6 +183,8 @@ impl Drop for ResourceCapacityReservation {
     }
 }
 
+static NEXT_WAYPOINT_OWNER: AtomicU64 = AtomicU64::new(1);
+
 pub struct PluginHostState {
     pub wasi_ctx: WasiCtx,
     pub wasi_http_ctx: WasiHttpCtx,
@@ -194,6 +196,8 @@ pub struct PluginHostState {
     pub server: Option<Arc<Server>>,
     pub permissions: Vec<String>,
     pub name: Option<String>,
+    /// Unique owner identity for this plugin store, scoping waypoint lease records.
+    pub waypoint_owner: u64,
     /// Lazily initialized admission slots for v0.2 waypoint lease resources. The host sets the
     /// limit; this state only owns the per-store counter.
     pub waypoint_lease_capacity: OnceLock<Arc<ResourceCapacity>>,
@@ -226,6 +230,7 @@ impl PluginHostState {
             server: None,
             permissions: Vec::new(),
             name: None,
+            waypoint_owner: NEXT_WAYPOINT_OWNER.fetch_add(1, Ordering::Relaxed),
             waypoint_lease_capacity: OnceLock::new(),
             marketplace_metadata: None,
             native_data_folder: None,

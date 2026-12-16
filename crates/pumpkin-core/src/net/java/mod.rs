@@ -2,7 +2,6 @@ use pumpkin_protocol::java::client::play::{
     CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect, CTransfer,
 };
 use pumpkin_world::level::SyncChunk;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -71,7 +70,7 @@ pub mod status;
 pub mod versions;
 mod waypoint_lease;
 
-pub use waypoint_lease::WaypointLease;
+pub use waypoint_lease::{WaypointLease, WaypointLeaseError};
 
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{
@@ -202,9 +201,12 @@ pub struct JavaClient {
     /// Tracks total buffered payload bytes in the outgoing queue.
     pub pending_bytes: Arc<AtomicUsize>,
     /// Host-owned tracked-waypoint identities committed to this connection, see
-    /// [`waypoint_lease`]. Values are per-commit generations so a reused identifier cannot make
-    /// a stale lease handle release or update the replacement.
-    waypoint_leases: std::sync::Mutex<HashMap<uuid::Uuid, u64>>,
+    /// [`waypoint_lease`]. Each record keeps its per-commit generation and owner so a reused
+    /// identifier cannot make a stale lease handle release or update the replacement. Pending
+    /// untracks are bounded with the active records and retried when outbound capacity returns.
+    waypoint_leases: std::sync::Mutex<waypoint_lease::WaypointRegistry>,
+    /// Fast-path flag matching a non-empty pending waypoint untrack queue.
+    has_pending_waypoint_untracks: AtomicBool,
     /// Serializes Play-state transitions with lease packet commits and releases. Lease work holds
     /// the read side; [`Self::store_play_state`] holds the write side.
     play_gate: std::sync::RwLock<()>,
@@ -471,7 +473,8 @@ impl JavaClient {
             outgoing_packet_queue_send: send,
             outgoing_packet_queue_recv: Some(recv),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
-            waypoint_leases: std::sync::Mutex::new(HashMap::new()),
+            waypoint_leases: std::sync::Mutex::new(waypoint_lease::WaypointRegistry::default()),
+            has_pending_waypoint_untracks: AtomicBool::new(false),
             play_gate: std::sync::RwLock::new(()),
             next_waypoint_lease_generation: AtomicU64::new(1),
             version: pending.version,
@@ -814,6 +817,7 @@ impl JavaClient {
         if self.close_token.is_cancelled() {
             return None;
         }
+        self.drain_pending_waypoint_untracks();
         let transform = self.outgoing_transform(observe);
         let packet_len = self.reserve_bytes(packet_data.len())?;
         Some((packet_data, packet_len, transform))
@@ -1090,6 +1094,7 @@ impl JavaClient {
         if self.close_token.is_cancelled() {
             return false;
         }
+        self.drain_pending_waypoint_untracks();
         let Some(packet_data) = frame_packet(packet_id, payload) else {
             return false;
         };

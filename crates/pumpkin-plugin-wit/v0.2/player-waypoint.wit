@@ -11,23 +11,26 @@ package pumpkin:plugin@0.2.0;
 interface player-waypoint {
     use player.{java-player};
     use java-packets.{c-waypoint, waypoint-icon, waypoint-target};
+    use uuid.{uuid};
 
-    /// A host-owned tracked waypoint on one Java connection.
+    /// A tracked waypoint on one Java connection owned through one lease resource.
     ///
-    /// The host assigns the identifier and never exposes it, so it is not chosen by a guest and
-    /// is not adopted from a generic `c-waypoint` send. Only this host keeps the record: it is not
-    /// persisted, survives no reconnect, and is removed when the handle is dropped, the plugin
-    /// store is torn down, or the `JavaClient` is dropped.
+    /// The host owns and keeps the identifier: either assigned by `track-waypoint` or supplied by
+    /// `track-waypoint-with-id`, and never adopted from a generic `c-waypoint` send. Only this
+    /// host keeps the record: it is not persisted, survives no reconnect, and is removed when the
+    /// handle is dropped, the plugin store is torn down, or the `JavaClient` is dropped. The
+    /// requesting plugin store is recorded as the owner of the lease.
     ///
     /// At most 64 leases are tracked per connection and 256 lease resources may be retained per
-    /// plugin store. The host reserves a store slot before queueing the track and holds it until
-    /// the resource is dropped or the store is torn down, so any retained resource still counts.
-    /// A resource retained in the store is removed at store teardown; whether a cancelled
-    /// production call leaves one is not verified here. Closing a connection neither clears the
-    /// connection's records immediately nor acts as a barrier with the direct queue: a lease
-    /// operation that passed the close check can still queue one packet.
+    /// plugin store. Active records and pending cleanup untracks share the connection bound. The
+    /// host reserves a store slot before queueing the track and holds it until the resource is
+    /// dropped or the store is torn down, so any retained resource still counts. A resource
+    /// retained in the store is removed at store teardown; whether a cancelled production call
+    /// leaves one is not verified here. Closing a connection neither clears the connection's
+    /// records immediately nor acts as a barrier with the direct queue: a lease operation that
+    /// passed the close check can still queue one packet.
     resource waypoint-lease {
-        /// Sends an update for this lease's host-assigned waypoint.
+        /// Sends an update for this lease's owned waypoint.
         ///
         /// Returns true only when the host queued the update. False means it was not queued: the
         /// lease is already released, the connection is closed or no longer a current-version Java
@@ -37,12 +40,15 @@ interface player-waypoint {
 
         /// Sends the untrack packet for this lease and releases it.
         ///
-        /// Returns true only when the untrack was queued. False means the lease was already
-        /// released, the connection is closed or no longer a current-version Java play connection,
-        /// the packet could not be encoded, or the outbound buffer is full. Releasing is one-way:
-        /// a false result still leaves the lease released, so a later update or untrack is refused.
-        /// No retry is attempted. Dropping the handle releases the lease as well, with the same
-        /// best-effort untrack.
+        /// Returns true only when the untrack was queued immediately. False means it was not
+        /// queued immediately: the lease was already released, the connection is closed or no
+        /// longer a current-version Java play connection, the packet could not be encoded, or the
+        /// outbound buffer is full. Releasing is one-way: a false result still leaves the lease
+        /// released, so a later update or untrack is refused. When the outbound buffer was full,
+        /// the host retains a bounded pending untrack and retries it when outbound capacity
+        /// returns; a new track with the same identifier is refused while that cleanup is pending.
+        /// Delivery remains best effort; a queued untrack is not a delivery acknowledgement.
+        /// Dropping the handle releases the lease as well, with the same best-effort untrack.
         untrack: async func() -> bool;
     }
 
@@ -66,8 +72,26 @@ interface player-waypoint {
     /// leases, when the connection is closed, or when the outbound buffer is full. Waypoint
     /// leases are Java-only; another call must be made after a reconnect because leases do not
     /// survive it. Cleanup is prompt when the returned handle is dropped or explicitly untracked;
-    /// a cancelled call can leave the handle to store teardown.
+    /// a cancelled call can leave the handle to store teardown. A full outbound queue during
+    /// cleanup keeps a bounded pending untrack for later retry instead of dropping cleanup.
     track-waypoint: async func(player: borrow<java-player>, icon: option<waypoint-icon>, target: waypoint-target) -> result<waypoint-lease, string>;
+
+    /// Tracks one waypoint with a guest-supplied stable identifier and returns its lease.
+    ///
+    /// This is the narrow stable-identity path. The identifier must be non-nil and belongs to the
+    /// calling plugin store's lease while active. The host records the store owner and a new
+    /// commit generation in the same critical section that queues the track packet. An active
+    /// lease or pending cleanup for the same identifier on the same connection is a collision and
+    /// returns an error; a later lease that reuses the identifier gets a new generation, so an old
+    /// handle cannot update or release it. Track, update, and untrack packets bypass
+    /// `PacketSentEvent` just like `track-waypoint`, so a packet handler cannot rewrite, cancel,
+    /// or inject the identifier.
+    ///
+    /// Bounds and cleanup are the same as `track-waypoint`: at most 64 active-or-pending leases
+    /// per connection, 256 retained lease resources per plugin store, Java current-version Play
+    /// only, and the outbound queue is never exceeded. A failed or full queue result is not
+    /// delivery, and cleanup on a full queue is retried best effort from a bounded pending record.
+    track-waypoint-with-id: async func(player: borrow<java-player>, identifier: uuid, icon: option<waypoint-icon>, target: waypoint-target) -> result<waypoint-lease, string>;
 
     /// Enqueues one supplied tracked-waypoint packet for `player`.
     ///

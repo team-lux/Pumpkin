@@ -1,10 +1,12 @@
 //! Java tracked-waypoint sends and host-owned waypoint leases.
 //!
 //! [`try_send_waypoint`] is the stateless send for guests that already own a waypoint identity and
-//! want the normal translation and `PacketSentEvent` processing. [`track_waypoint`] is the opt-in
-//! lease path: the host assigns the identity, records it with the queued track packet, and returns
-//! a [`WaypointLease`] for updates and release. Lease packets bypass `PacketSentEvent`, so the
-//! host-assigned identity cannot be rewritten, cancelled, or injected by a packet handler. Use
+//! want the normal translation and `PacketSentEvent` processing. [`track_waypoint`] is the lease
+//! path with a host-generated identity; [`track_waypoint_with_id`] is the narrow stable-identity
+//! lease path where the guest supplies a non-nil identifier. Both lease paths record the
+//! requesting store owner and a new generation with the queued track packet and return a
+//! [`WaypointLease`] for updates and release. Lease packets bypass `PacketSentEvent`, so the
+//! owned identity cannot be rewritten, cancelled, or injected by a packet handler. Use
 //! `try_send_waypoint` when a packet must be observed or processed by handlers.
 //!
 //! Acceptance is not delivery. In both paths, bytes can still be lost if the connection closes or
@@ -13,7 +15,10 @@
 //!
 //! The lease path currently targets current-version Java play connections only. Tracking returns
 //! an error for any other connection, and an existing lease refuses updates and release sends once
-//! that connection leaves the play state.
+//! that connection leaves the play state. Colliding active or pending-cleanup identifiers on the
+//! same connection are refused. Untracking when the outbound queue is full still releases the
+//! lease and keeps a bounded pending untrack retried when outbound capacity returns; delivery of
+//! that cleanup is best effort and not promised.
 //!
 //! Cancellation is not a prompt release in the retained case. Synthetic component tests show
 //! Wasmtime can retain the returned own resource when a guest call is cancelled before the handle
@@ -28,5 +33,5 @@
 
 pub use crate::java_packets::{CWaypoint, WaypointIcon, WaypointTarget};
 pub use crate::wit::pumpkin::plugin::player_waypoint::{
-    WaypointLease, track_waypoint, try_send_waypoint,
+    WaypointLease, track_waypoint, track_waypoint_with_id, try_send_waypoint,
 };

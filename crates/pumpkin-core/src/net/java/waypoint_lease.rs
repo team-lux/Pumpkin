@@ -20,7 +20,7 @@
 //! lease drop, or `JavaClient` drop. They are not a permanent leak.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard, Weak, atomic::Ordering},
 };
 
@@ -38,45 +38,139 @@ use crate::net::{ClientPlatform, decrement_pending_bytes};
 /// registry without limit and repeated failed cleanup cannot accumulate records.
 pub const MAX_WAYPOINT_LEASES_PER_CONNECTION: usize = 64;
 
-/// A tracked waypoint whose identifier the host assigned and keeps.
+#[derive(Clone)]
+struct PendingWaypointUntrack {
+    identifier: Uuid,
+    packet: Bytes,
+}
+
+struct WaypointLeaseRecord {
+    generation: u64,
+    owner: u64,
+}
+
+#[derive(Default)]
+pub(super) struct WaypointRegistry {
+    leases: HashMap<Uuid, WaypointLeaseRecord>,
+    pending_untracks: VecDeque<PendingWaypointUntrack>,
+}
+
+impl WaypointRegistry {
+    pub(super) fn len(&self) -> usize {
+        self.leases.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.leases.is_empty()
+    }
+
+    pub(super) fn contains_key(&self, identifier: &Uuid) -> bool {
+        self.leases.contains_key(identifier)
+    }
+
+    fn used(&self) -> usize {
+        self.leases.len() + self.pending_untracks.len()
+    }
+
+    fn is_identifier_reserved(&self, identifier: &Uuid) -> bool {
+        self.leases.contains_key(identifier)
+            || self
+                .pending_untracks
+                .iter()
+                .any(|pending| pending.identifier == *identifier)
+    }
+
+    fn holds(&self, identifier: &Uuid, generation: u64, owner: u64) -> bool {
+        self.leases
+            .get(identifier)
+            .is_some_and(|record| record.generation == generation && record.owner == owner)
+    }
+}
+
+/// Why a waypoint lease could not be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaypointLeaseError {
+    /// The identifier was nil.
+    InvalidIdentifier,
+    /// The identifier already has an active lease or pending cleanup on this connection.
+    IdentifierInUse,
+    /// The connection reached its per-connection lease bound.
+    LimitReached,
+    /// The connection is closed, outside Play, or refused the packet.
+    NotQueued,
+}
+
+/// A tracked waypoint whose identifier the host keeps for one connection and owner.
 ///
-/// The record is committed in the same critical section that queues the track packet. Every
-/// attempt gets a new generation; a stale handle can never release or update a later record that
-/// reuses the same identifier. Dropping this handle releases its own generation and attempts one
-/// untrack, best effort. A guest call cancelled before the guest holds the handle can leave the
-/// resource in the store; if it does, cleanup waits for store teardown rather than running at
-/// cancellation. The host's synthetic ownership tests cover that retained case, not the exact
-/// production WIT handoff.
+/// The identifier is either host-generated or supplied by the guest request. The record is
+/// committed in the same critical section that queues the track packet. Every attempt gets a new
+/// generation and records the requesting store owner; a stale handle can never release or update
+/// a later record that reuses the same identifier. Dropping this handle releases its own generation
+/// and attempts one untrack. If the outbound queue refuses that packet, the host keeps a bounded
+/// pending-untrack record and retries it when outbound capacity returns; a new track with the same
+/// identifier is refused while that cleanup is pending.
 pub struct WaypointLease {
     client: Weak<ClientPlatform>,
     identifier: Uuid,
     generation: u64,
+    owner: u64,
 }
 
 impl WaypointLease {
-    /// Queues `packet_data` as the track packet for a new host-owned identity.
+    /// Queues `packet_data` as the track packet for a host-generated identity.
     ///
     /// Returns `None`, leaving no record and queueing nothing, unless the packet was accepted by
-    /// the connection. The caller must not reuse `identifier` after this returns `None`; hosts
-    /// generate a fresh identifier per attempt.
+    /// the connection.
     #[must_use]
     pub fn commit(
         client: &Arc<ClientPlatform>,
         packet_data: Bytes,
         identifier: Uuid,
     ) -> Option<Self> {
-        let java = client.java()?;
+        Self::commit_for_owner(client, packet_data, identifier, 0)
+    }
+
+    /// Queues `packet_data` as the track packet for `identifier` owned by `owner`.
+    ///
+    /// Returns `None`, leaving no record and queueing nothing, unless the packet was accepted by
+    /// the connection.
+    #[must_use]
+    pub fn commit_for_owner(
+        client: &Arc<ClientPlatform>,
+        packet_data: Bytes,
+        identifier: Uuid,
+        owner: u64,
+    ) -> Option<Self> {
+        Self::try_commit_for_owner(client, packet_data, identifier, owner).ok()
+    }
+
+    /// Queues `packet_data` as the track packet for a caller-supplied identifier.
+    ///
+    /// The identifier must be non-nil and must not collide with an active lease or pending cleanup
+    /// on the same connection. `owner` scopes the committed record so only the same owner and
+    /// generation can update or release it.
+    pub fn try_commit_for_owner(
+        client: &Arc<ClientPlatform>,
+        packet_data: Bytes,
+        identifier: Uuid,
+        owner: u64,
+    ) -> Result<Self, WaypointLeaseError> {
+        if identifier.is_nil() {
+            return Err(WaypointLeaseError::InvalidIdentifier);
+        }
+        let java = client.java().ok_or(WaypointLeaseError::NotQueued)?;
         let _gate = java.play_gate();
-        let generation = java.try_commit_waypoint_track(packet_data, identifier)?;
-        Some(Self {
+        java.drain_pending_waypoint_untracks_locked();
+        let generation = java.try_commit_waypoint_track(packet_data, identifier, owner)?;
+        Ok(Self {
             client: Arc::downgrade(client),
             identifier,
             generation,
+            owner,
         })
     }
 
-    /// The host-assigned identifier. Host code uses it to encode this lease's packets; the guest
-    /// API never exposes it.
+    /// The lease's identifier. Host code uses it to encode this lease's packets.
     #[must_use]
     pub const fn identifier(&self) -> Uuid {
         self.identifier
@@ -92,13 +186,14 @@ impl WaypointLease {
             return false;
         };
         let _gate = java.play_gate();
-        java.try_enqueue_waypoint_update(packet_data, self.identifier, self.generation)
+        java.try_enqueue_waypoint_update(packet_data, self.identifier, self.generation, self.owner)
     }
 
     /// Queues the untrack packet and releases this generation.
     ///
-    /// Returns `false` when the lease was already released or the untrack was not accepted. The
-    /// release itself is one-way even on `false`.
+    /// Returns `true` only when the untrack was queued immediately. A `false` result still
+    /// releases the lease; if the outbound queue was full, a bounded pending untrack is retained
+    /// for later best-effort retry.
     #[must_use]
     pub fn untrack(&self) -> bool {
         let Some(client) = self.client.upgrade() else {
@@ -111,6 +206,7 @@ impl WaypointLease {
         java.release_waypoint_lease(
             self.identifier,
             self.generation,
+            self.owner,
             JavaClient::serialize_packet_for_version(
                 &CWaypoint::remove(self.identifier),
                 CURRENT_MC_VERSION,
@@ -134,6 +230,7 @@ impl Drop for WaypointLease {
         java.release_waypoint_lease(
             self.identifier,
             self.generation,
+            self.owner,
             JavaClient::serialize_packet_for_version(
                 &CWaypoint::remove(self.identifier),
                 CURRENT_MC_VERSION,
@@ -162,7 +259,7 @@ impl JavaClient {
         self.connection_state.store(state);
     }
 
-    fn waypoint_leases(&self) -> MutexGuard<'_, HashMap<Uuid, u64>> {
+    fn waypoint_leases(&self) -> MutexGuard<'_, WaypointRegistry> {
         self.waypoint_leases
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -176,10 +273,66 @@ impl JavaClient {
             && self.connection_state.load() == ConnectionState::Play
     }
 
+    /// Retries pending untracks while the outbound queue has capacity.
+    fn drain_pending_waypoint_untracks_locked(&self) {
+        if !self.has_pending_waypoint_untracks.load(Ordering::Acquire) {
+            return;
+        }
+        loop {
+            let mut leases = self.waypoint_leases();
+            if !self.accepts_waypoint_lease() {
+                leases.pending_untracks.clear();
+                self.has_pending_waypoint_untracks
+                    .store(false, Ordering::Release);
+                return;
+            }
+            let Some(pending) = leases.pending_untracks.front().cloned() else {
+                self.has_pending_waypoint_untracks
+                    .store(false, Ordering::Release);
+                return;
+            };
+            if leases.leases.contains_key(&pending.identifier) {
+                leases.pending_untracks.pop_front();
+                if leases.pending_untracks.is_empty() {
+                    self.has_pending_waypoint_untracks
+                        .store(false, Ordering::Release);
+                }
+                continue;
+            }
+            let Some(packet_len) = self.reserve_bytes(pending.packet.len()) else {
+                return;
+            };
+            let queued = self.queue_outgoing(OutgoingPacket::normal(pending.packet), packet_len);
+            if !queued {
+                return;
+            }
+            leases.pending_untracks.pop_front();
+            if leases.pending_untracks.is_empty() {
+                self.has_pending_waypoint_untracks
+                    .store(false, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    /// Retries pending waypoint untracks from paths that do not already hold the Play gate.
+    pub(super) fn drain_pending_waypoint_untracks(&self) {
+        if !self.has_pending_waypoint_untracks.load(Ordering::Acquire) {
+            return;
+        }
+        let _gate = self.play_gate();
+        self.drain_pending_waypoint_untracks_locked();
+    }
+
     /// Returns the committed generation. Callers hold [`Self::play_gate`].
-    fn try_commit_waypoint_track(&self, packet_data: Bytes, identifier: Uuid) -> Option<u64> {
+    fn try_commit_waypoint_track(
+        &self,
+        packet_data: Bytes,
+        identifier: Uuid,
+        owner: u64,
+    ) -> Result<u64, WaypointLeaseError> {
         if !self.accepts_waypoint_lease() {
-            return None;
+            return Err(WaypointLeaseError::NotQueued);
         }
         let generation = self
             .next_waypoint_lease_generation
@@ -187,35 +340,47 @@ impl JavaClient {
         // Reject before reserving, so a full registry does not disturb the connection.
         {
             let leases = self.waypoint_leases();
-            if leases.len() >= MAX_WAYPOINT_LEASES_PER_CONNECTION
-                || leases.contains_key(&identifier)
-            {
-                return None;
+            if leases.is_identifier_reserved(&identifier) {
+                return Err(WaypointLeaseError::IdentifierInUse);
+            }
+            if leases.used() >= MAX_WAYPOINT_LEASES_PER_CONNECTION {
+                return Err(WaypointLeaseError::LimitReached);
             }
         }
 
-        let packet_len = self.reserve_bytes(packet_data.len())?;
+        let packet_len = self
+            .reserve_bytes(packet_data.len())
+            .ok_or(WaypointLeaseError::NotQueued)?;
 
         let mut leases = self.waypoint_leases();
         // The registry may have filled, or the connection may have closed, while the packet was
         // being reserved. The close check is repeated here to narrow the unavoidable window
         // before the direct queue.
-        if leases.len() >= MAX_WAYPOINT_LEASES_PER_CONNECTION
-            || leases.contains_key(&identifier)
-            || !self.accepts_waypoint_lease()
-        {
+        if leases.is_identifier_reserved(&identifier) {
             drop(leases);
             decrement_pending_bytes(&self.pending_bytes, packet_len);
-            return None;
+            return Err(WaypointLeaseError::IdentifierInUse);
+        }
+        if leases.used() >= MAX_WAYPOINT_LEASES_PER_CONNECTION {
+            drop(leases);
+            decrement_pending_bytes(&self.pending_bytes, packet_len);
+            return Err(WaypointLeaseError::LimitReached);
+        }
+        if !self.accepts_waypoint_lease() {
+            drop(leases);
+            decrement_pending_bytes(&self.pending_bytes, packet_len);
+            return Err(WaypointLeaseError::NotQueued);
         }
 
-        let queued = self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
-        if queued {
-            // Same critical section as the queue commit: an accepted track always has a record,
-            // and no other lease operation can observe the identifier before this insert.
-            leases.insert(identifier, generation);
+        if !self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len) {
+            return Err(WaypointLeaseError::NotQueued);
         }
-        queued.then_some(generation)
+        // Same critical section as the queue commit: an accepted track always has a record,
+        // and no other lease operation can observe the identifier before this insert.
+        leases
+            .leases
+            .insert(identifier, WaypointLeaseRecord { generation, owner });
+        Ok(generation)
     }
 
     /// Callers hold [`Self::play_gate`].
@@ -224,9 +389,10 @@ impl JavaClient {
         packet_data: Bytes,
         identifier: Uuid,
         generation: u64,
+        owner: u64,
     ) -> bool {
         if !self.accepts_waypoint_lease()
-            || self.waypoint_leases().get(&identifier).copied() != Some(generation)
+            || !self.waypoint_leases().holds(&identifier, generation, owner)
         {
             return false;
         }
@@ -236,7 +402,7 @@ impl JavaClient {
         };
 
         let leases = self.waypoint_leases();
-        if leases.get(&identifier).copied() != Some(generation) || !self.accepts_waypoint_lease() {
+        if !leases.holds(&identifier, generation, owner) || !self.accepts_waypoint_lease() {
             drop(leases);
             decrement_pending_bytes(&self.pending_bytes, packet_len);
             return false;
@@ -255,24 +421,42 @@ impl JavaClient {
         &self,
         identifier: Uuid,
         generation: u64,
+        owner: u64,
         packet_data: Option<Bytes>,
     ) -> bool {
         let mut leases = self.waypoint_leases();
-        if leases.get(&identifier).copied() != Some(generation) {
+        if !leases.holds(&identifier, generation, owner) {
             return false;
         }
-        leases.remove(&identifier);
 
         if !self.accepts_waypoint_lease() {
+            leases.leases.remove(&identifier);
             return false;
         }
         let Some(packet_data) = packet_data else {
+            leases.leases.remove(&identifier);
             return false;
         };
-        let Some(packet_len) = self.reserve_bytes(packet_data.len()) else {
-            return false;
-        };
-        self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len)
+        if let Some(packet_len) = self.reserve_bytes(packet_data.len()) {
+            leases.leases.remove(&identifier);
+            return self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
+        }
+
+        leases.leases.remove(&identifier);
+        if self.accepts_waypoint_lease()
+            && !leases
+                .pending_untracks
+                .iter()
+                .any(|pending| pending.identifier == identifier)
+        {
+            leases.pending_untracks.push_back(PendingWaypointUntrack {
+                identifier,
+                packet: packet_data,
+            });
+            self.has_pending_waypoint_untracks
+                .store(true, Ordering::Release);
+        }
+        false
     }
 }
 
@@ -519,6 +703,7 @@ mod tests {
             client: Arc::downgrade(&client),
             identifier: Uuid::new_v4(),
             generation: 0,
+            owner: 0,
         };
         drop(lease);
         assert_eq!(client.pending_bytes(), before);

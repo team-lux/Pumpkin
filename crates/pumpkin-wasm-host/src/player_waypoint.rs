@@ -1,9 +1,13 @@
 //! Waypoint-specific Java sends that report whether the packet was queued.
 //!
-//! `try-send-waypoint` is the stateless, event-processed send. `track-waypoint` is the opt-in
-//! lease path: the host assigns the tracked-waypoint identifier and commits it with the queued
-//! track packet. Lease packets bypass `PacketSentEvent`; see the WIT contract for why and what
-//! that costs.
+//! `try-send-waypoint` is the stateless, event-processed send. `track-waypoint` and
+//! `track-waypoint-with-id` are the opt-in lease paths: the host owns the tracked-waypoint
+//! identifier (assigned for the former, guest-supplied non-nil for the latter), records the
+//! requesting store owner and commit generation, and commits them with the queued track packet.
+//! Lease packets bypass `PacketSentEvent`; see the WIT contract for why and what that costs.
+//! When an untrack is refused because the outbound queue is full, the connection keeps a bounded
+//! pending untrack and retries it when outbound capacity returns. That cleanup remains best effort
+//! and is not promised on a full queue.
 //!
 //! A cancelled guest call is not shown to be a prompt release in the retained case. The focused
 //! tests in this module use synthetic components, not the full `plugin` world or the exact
@@ -30,7 +34,9 @@
 use std::sync::Arc;
 
 use pumpkin_core::net::ClientPlatform;
-use pumpkin_core::net::java::WaypointLease as CoreWaypointLease;
+use pumpkin_core::net::java::{
+    WaypointLease as CoreWaypointLease, WaypointLeaseError as CoreWaypointLeaseError,
+};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::ConnectionState;
 use pumpkin_protocol::java::client::play::{
@@ -54,6 +60,7 @@ use crate::{
             Host, HostWaypointLease, HostWaypointLeaseWithStore, HostWithStore,
             WaypointLease as WitWaypointLease,
         },
+        uuid::Uuid as WitUuid,
     },
     run_blocking,
     state::PluginHostState,
@@ -79,6 +86,8 @@ pub struct WaypointLeaseResource {
 #[derive(Debug)]
 enum LeaseAdmissionError {
     StoreFull,
+    ConnectionFull,
+    IdentifierInUse,
     NotQueued,
 }
 
@@ -86,21 +95,37 @@ enum LeaseAdmissionError {
 ///
 /// A failed commit returns after dropping the reservation, so it has no queue or capacity effect.
 /// A successful result carries the reservation into the resource table.
+fn commit_lease_with_capacity_for_owner(
+    client: &Arc<ClientPlatform>,
+    capacity: &Arc<ResourceCapacity>,
+    packet_data: bytes::Bytes,
+    identifier: uuid::Uuid,
+    owner: u64,
+) -> Result<WaypointLeaseResource, LeaseAdmissionError> {
+    let reservation = capacity
+        .try_reserve()
+        .ok_or(LeaseAdmissionError::StoreFull)?;
+    let lease = CoreWaypointLease::try_commit_for_owner(client, packet_data, identifier, owner)
+        .map_err(|error| match error {
+            CoreWaypointLeaseError::IdentifierInUse => LeaseAdmissionError::IdentifierInUse,
+            CoreWaypointLeaseError::LimitReached => LeaseAdmissionError::ConnectionFull,
+            CoreWaypointLeaseError::InvalidIdentifier | CoreWaypointLeaseError::NotQueued => {
+                LeaseAdmissionError::NotQueued
+            }
+        })?;
+    Ok(WaypointLeaseResource {
+        lease: Arc::new(lease),
+        _reservation: reservation,
+    })
+}
+
 fn commit_lease_with_capacity(
     client: &Arc<ClientPlatform>,
     capacity: &Arc<ResourceCapacity>,
     packet_data: bytes::Bytes,
     identifier: uuid::Uuid,
 ) -> Result<WaypointLeaseResource, LeaseAdmissionError> {
-    let reservation = capacity
-        .try_reserve()
-        .ok_or(LeaseAdmissionError::StoreFull)?;
-    let lease = CoreWaypointLease::commit(client, packet_data, identifier)
-        .ok_or(LeaseAdmissionError::NotQueued)?;
-    Ok(WaypointLeaseResource {
-        lease: Arc::new(lease),
-        _reservation: reservation,
-    })
+    commit_lease_with_capacity_for_owner(client, capacity, packet_data, identifier, 0)
 }
 
 impl FromResource for WitWaypointLease {
@@ -125,51 +150,22 @@ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
         icon: Option<WitWaypointIcon>,
         target: WitTarget,
     ) -> wasmtime::Result<Result<Resource<WitWaypointLease>, String>> {
-        let player = accessor.get_res(&player)?;
-        let Some(java) = player.client.java() else {
-            return Ok(Err("player is not a Java player".to_string()));
-        };
-        if java.version.load() != CURRENT_MC_VERSION {
-            return Ok(Err(
-                "waypoint leases require the current Java protocol version".to_string(),
-            ));
-        }
-        if java.connection_state.load() != ConnectionState::Play {
-            return Ok(Err(
-                "waypoint leases require a Java play connection".to_string()
-            ));
-        }
-        let capacity = accessor.with(|mut access| {
-            Arc::clone(
-                access
-                    .get()
-                    .waypoint_lease_capacity
-                    .get_or_init(|| Arc::new(ResourceCapacity::new(MAX_WAYPOINT_LEASES_PER_STORE))),
-            )
-        });
+        track_waypoint_impl(accessor, player, None, icon, target).await
+    }
 
-        let identifier = uuid::Uuid::new_v4();
-        let Some(bytes) = serialize_lease_packet(identifier, WitOperation::Track, icon, target)
-        else {
-            return Ok(Err("could not encode waypoint track packet".to_string()));
-        };
-        let resource =
-            match commit_lease_with_capacity(&player.client, &capacity, bytes, identifier) {
-                Ok(resource) => resource,
-                Err(LeaseAdmissionError::StoreFull) => {
-                    return Ok(Err(
-                        "waypoint lease limit for this plugin store reached".to_string()
-                    ));
-                }
-                Err(LeaseAdmissionError::NotQueued) => {
-                    return Ok(Err(
-                        "waypoint lease was not queued; the connection is full or closed"
-                            .to_string(),
-                    ));
-                }
-            };
-        let resource = accessor.add_res(resource)?;
-        Ok(Ok(resource))
+    #[allow(clippy::unused_async)]
+    async fn track_waypoint_with_id(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<WitJavaPlayer>,
+        identifier: WitUuid,
+        icon: Option<WitWaypointIcon>,
+        target: WitTarget,
+    ) -> wasmtime::Result<Result<Resource<WitWaypointLease>, String>> {
+        let identifier = uuid::Uuid::from_u64_pair(identifier.high, identifier.low);
+        if identifier.is_nil() {
+            return Ok(Err("waypoint identifier must not be nil".to_string()));
+        }
+        track_waypoint_impl(accessor, player, Some(identifier), icon, target).await
     }
 
     async fn try_send_waypoint(
@@ -194,6 +190,75 @@ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
         })
         .await
     }
+}
+
+async fn track_waypoint_impl(
+    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
+    player: Resource<WitJavaPlayer>,
+    identifier: Option<uuid::Uuid>,
+    icon: Option<WitWaypointIcon>,
+    target: WitTarget,
+) -> wasmtime::Result<Result<Resource<WitWaypointLease>, String>> {
+    let player = accessor.get_res(&player)?;
+    let Some(java) = player.client.java() else {
+        return Ok(Err("player is not a Java player".to_string()));
+    };
+    if java.version.load() != CURRENT_MC_VERSION {
+        return Ok(Err(
+            "waypoint leases require the current Java protocol version".to_string(),
+        ));
+    }
+    if java.connection_state.load() != ConnectionState::Play {
+        return Ok(Err(
+            "waypoint leases require a Java play connection".to_string()
+        ));
+    }
+    let (capacity, owner) =
+        accessor.with(|mut access| {
+            let state = access.get();
+            (
+                Arc::clone(state.waypoint_lease_capacity.get_or_init(|| {
+                    Arc::new(ResourceCapacity::new(MAX_WAYPOINT_LEASES_PER_STORE))
+                })),
+                state.waypoint_owner,
+            )
+        });
+
+    let identifier = identifier.unwrap_or_else(uuid::Uuid::new_v4);
+    let Some(bytes) = serialize_lease_packet(identifier, WitOperation::Track, icon, target) else {
+        return Ok(Err("could not encode waypoint track packet".to_string()));
+    };
+    let resource = match commit_lease_with_capacity_for_owner(
+        &player.client,
+        &capacity,
+        bytes,
+        identifier,
+        owner,
+    ) {
+        Ok(resource) => resource,
+        Err(LeaseAdmissionError::StoreFull) => {
+            return Ok(Err(
+                "waypoint lease limit for this plugin store reached".to_string()
+            ));
+        }
+        Err(LeaseAdmissionError::ConnectionFull) => {
+            return Ok(Err(
+                "waypoint lease limit for this connection reached".to_string()
+            ));
+        }
+        Err(LeaseAdmissionError::IdentifierInUse) => {
+            return Ok(Err(
+                "waypoint identifier is already tracked or pending cleanup".to_string(),
+            ));
+        }
+        Err(LeaseAdmissionError::NotQueued) => {
+            return Ok(Err(
+                "waypoint lease was not queued; the connection is full or closed".to_string(),
+            ));
+        }
+    };
+    let resource = accessor.add_res(resource)?;
+    Ok(Ok(resource))
 }
 
 impl HostWaypointLeaseWithStore<PluginHostState> for HasSelf<PluginHostState> {

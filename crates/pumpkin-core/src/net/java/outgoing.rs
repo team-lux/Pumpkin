@@ -391,6 +391,17 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
     Some(())
 }
 
+/// Reserves bytes without closing the connection when the bound is exceeded.
+pub(super) fn try_reserve_bytes(pending_bytes: &AtomicUsize, len: usize) -> Option<usize> {
+    pending_bytes
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(len)
+                .filter(|new_len| *new_len <= MAX_PENDING_BYTES)
+        })
+        .ok()
+        .map(|_| len)
+}
+
 /// Counts bytes in `pending_bytes` under `MAX_PENDING_BYTES`. `None` (and the
 /// connection closed) on overflow.
 pub(super) fn reserve_bytes(

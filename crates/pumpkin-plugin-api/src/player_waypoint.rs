@@ -15,11 +15,14 @@
 //!
 //! The lease path currently targets current-version Java play connections only. Tracking returns
 //! an error for any other connection, and an existing lease refuses updates and release sends once
-//! that connection leaves the play state. Colliding active or pending-cleanup identifiers on the
-//! same connection are refused, and generic or raw player sends targeting a leased or pending
-//! identifier are refused or dropped. Untracking when the outbound queue is full still releases
-//! the lease and keeps a bounded pending untrack retried when the outbound writer releases
-//! capacity or another send path runs; delivery of that cleanup is best effort and not promised.
+//! that connection leaves the play state. Colliding active, pending-cleanup, or stateless-waypoint
+//! identifiers on the same connection are refused, and generic or raw player sends targeting a
+//! leased or pending identifier are refused or dropped. Generic stateless Track/Update packets
+//! record ownership of their identifier (up to 1024 per connection) until a stateless Untrack, so
+//! later lease admission rejects a collision with an existing stateless waypoint. Untracking when
+//! the outbound queue is full still releases the lease and keeps a bounded pending untrack retried
+//! when the outbound writer releases capacity or another send path runs; delivery of that cleanup
+//! is best effort and not promised.
 //!
 //! Cancellation is not a prompt release in the retained case. Synthetic component tests show
 //! Wasmtime can retain the returned own resource when a guest call is cancelled before the handle

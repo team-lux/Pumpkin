@@ -82,13 +82,13 @@ interface player-waypoint {
     /// This is the narrow stable-identity path. The identifier must be non-nil and belongs to the
     /// calling plugin store's lease while active. The host records the store owner and a new
     /// commit generation in the same critical section that queues the track packet. An active
-    /// lease or pending cleanup for the same identifier on the same connection is a collision and
-    /// returns an error; a later lease that reuses the identifier gets a new generation, so an old
-    /// handle cannot update or release it. Track, update, and untrack packets bypass
-    /// `PacketSentEvent` just like `track-waypoint`, so a packet handler cannot rewrite, cancel,
-    /// or inject the identifier. While this identifier has an active lease or pending cleanup,
-    /// generic and raw player sends targeting it are refused or dropped, including packets a
-    /// `PacketSentEvent` handler would add.
+    /// lease, pending cleanup, or stateless waypoint tracked on the same connection for the same
+    /// identifier is a collision and returns an error; a later lease that reuses the identifier
+    /// gets a new generation, so an old handle cannot update or release it. Track, update, and
+    /// untrack packets bypass `PacketSentEvent` just like `track-waypoint`, so a packet handler
+    /// cannot rewrite, cancel, or inject the identifier. While this identifier has an active lease
+    /// or pending cleanup, generic and raw player sends targeting it are refused or dropped,
+    /// including packets a `PacketSentEvent` handler would add.
     ///
     /// Bounds and cleanup are the same as `track-waypoint`: at most 64 active-or-pending leases
     /// per connection, 256 retained lease resources per plugin store, Java current-version Play
@@ -106,9 +106,13 @@ interface player-waypoint {
     /// `PacketSentEvent` handler may replace or cancel it.
     ///
     /// Returns false when the player is not a Java player, the packet cannot be encoded, its
-    /// identifier is reserved by an active lease or pending cleanup on that connection, a
-    /// `PacketSentEvent` handler cancels it, the connection is closed, or the outbound buffer is
-    /// full. Raw and generic player sends targeting a reserved identifier are dropped.
+    /// identifier is reserved by an active lease or pending cleanup on that connection, a new
+    /// stateless Track or Update would exceed the connection's 1024 distinct tracked stateless
+    /// identifiers, a `PacketSentEvent` handler cancels it, the connection is closed, or the
+    /// outbound buffer is full. Raw and generic player sends targeting a reserved identifier or
+    /// exceeding that stateless tracking bound are dropped. A stateless Track or Update records
+    /// ownership of its identifier so lease admission cannot collide with it; a stateless Untrack
+    /// releases that record.
     ///
     /// Acceptance is not delivery. Bytes can still be lost if the connection closes or the process
     /// stops before the writer flushes them; there is no retry or acknowledgement. Delivery is

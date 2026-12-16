@@ -11,7 +11,9 @@
 //!
 //! A leased or pending-cleanup identifier is reserved on that connection. Generic and raw player
 //! sends targeting it are refused or dropped, including extra packets added by `PacketSentEvent`
-//! handlers, while the lease's own direct packets stay outside that path.
+//! handlers, while the lease's own direct packets stay outside that path. Generic Track/Update
+//! packets record stateless ownership of their identifier (bounded at 1024 per connection) until
+//! a generic Untrack; lease admission rejects identifiers that collide with stateless ownership.
 //!
 //! A cancelled guest call is not shown to be a prompt release in the retained case. The focused
 //! tests in this module use synthetic components, not the full `plugin` world or the exact
@@ -252,7 +254,8 @@ async fn track_waypoint_impl(
         }
         Err(LeaseAdmissionError::IdentifierInUse) => {
             return Ok(Err(
-                "waypoint identifier is already tracked or pending cleanup".to_string(),
+                "waypoint identifier is already tracked, pending cleanup, or used by a stateless waypoint"
+                    .to_string(),
             ));
         }
         Err(LeaseAdmissionError::NotQueued) => {

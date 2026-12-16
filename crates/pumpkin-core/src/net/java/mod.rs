@@ -154,7 +154,7 @@ fn finish_outgoing_event(
         .extra_packets
         .into_iter()
         .filter_map(|(id, payload)| frame_packet(id, &payload))
-        .filter(|extra| !waypoint.rejects_waypoint_packet(extra.as_ref()))
+        .filter(|extra| waypoint.accepts_waypoint_extra(extra.as_ref()))
         .collect();
     let packet = if event.cancelled {
         None
@@ -1368,7 +1368,6 @@ impl JavaClient {
                 &drain_sender,
                 &drain_pending_bytes,
                 &drain_close_token,
-                id,
             );
         }));
         self.spawn_task(async move {

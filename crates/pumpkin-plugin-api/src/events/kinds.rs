@@ -204,6 +204,7 @@ event_kinds! {
         SpawnerSpawnEvent => SpawnerSpawn, get_spawner_spawn, set_spawner_spawn;
         TrialSpawnerSpawnEvent => TrialSpawnerSpawn, get_trial_spawner_spawn, set_trial_spawner_spawn;
         VillagerReputationChangeEvent => VillagerReputationChange, get_villager_reputation_change, set_villager_reputation_change;
+        // Changing `message` makes `set` fail; it is read-only.
         AsyncPlayerChatEvent => AsyncPlayerChat, get_async_player_chat, set_async_player_chat;
         AsyncPlayerPreLoginEvent => AsyncPlayerPreLogin, get_async_player_pre_login, set_async_player_pre_login;
         PlayerAdvancementDoneEvent => PlayerAdvancementDone, get_player_advancement_done, set_player_advancement_done;

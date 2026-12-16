@@ -73,16 +73,6 @@ impl JavaClient {
                         return;
                     }
 
-                    // Only a dig that may actually change the world reveals its surroundings,
-                    // so a protected block cannot be clicked to scan for ores.
-                    let protected = world.is_in_protected_region(&position)
-                        || world.is_in_spawn_protection(player, &position);
-                    if let Some(anti_xray) = &world.anti_xray
-                        && !protected
-                    {
-                        anti_xray.on_player_left_click_block(&world, position);
-                    }
-
                     // TODO: do validation
                     // TODO: Config
                     if gamemode == GameMode::Creative {
@@ -336,15 +326,20 @@ impl JavaClient {
     }
 
     fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {
-        let synced_state_id = world.get_block_state_id(&position);
+        let real_state_id = world.get_block_state_id(&position);
+        let player = self.player.load_full();
+        let synced_state_id = player.as_ref().map_or(real_state_id, |player| {
+            world.visible_block_state_for_player(player, position, real_state_id)
+        });
         self.try_send_packet(&CBlockUpdate::new(
             position,
             VarInt(i32::from(synced_state_id.as_u16())),
         ));
         // A predicted break removed the client's block entity; the block update alone recreates
         // it empty (sign text, banner patterns, skull profile... vanish). Re-send its data after
-        // the block-change ACK so the client applies it to the restored block.
-        if world.get_block_entity(&position).is_some() {
+        // the block-change ACK so the client applies it to the restored block. Hidden blocks were
+        // replaced by a filler state above, so they have no client-visible entity to resync.
+        if synced_state_id == real_state_id && world.get_block_entity(&position).is_some() {
             self.pending_block_entity_resync
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

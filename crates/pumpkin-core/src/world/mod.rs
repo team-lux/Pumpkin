@@ -2624,8 +2624,9 @@ impl World {
                     && let Some(nbt) = block_entity.chunk_data_nbt()
                 {
                     let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
-                    self.broadcast_to_chunk(
-                        chunk_pos,
+                    self.broadcast_block_entity_data_to_viewers(
+                        block_pos,
+                        block_state_id,
                         &CBlockEntityData::new(
                             block_pos,
                             VarInt(block_entity.get_id() as i32),
@@ -2691,13 +2692,14 @@ impl World {
                     java_recipients.into_iter(),
                 );
 
-                for (block_pos, _) in &updates {
+                for (block_pos, block_state_id) in &updates {
                     if let Some(block_entity) = self.get_block_entity(block_pos)
                         && let Some(nbt) = block_entity.chunk_data_nbt()
                     {
                         let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
-                        self.broadcast_to_chunk(
-                            chunk_pos,
+                        self.broadcast_block_entity_data_to_viewers(
+                            *block_pos,
+                            *block_state_id,
                             &CBlockEntityData::new(
                                 *block_pos,
                                 VarInt(block_entity.get_id() as i32),
@@ -6827,10 +6829,6 @@ impl World {
             return block_state_id;
         }
 
-        if let Some(anti_xray) = &self.anti_xray {
-            anti_xray.on_block_change(self, *position, replaced_block_state_id, block_state_id);
-        }
-
         let old_block = Block::from_state_id(replaced_block_state_id);
         let new_block = Block::from_state_id(block_state_id);
         let is_new_block = old_block != new_block;
@@ -6881,6 +6879,14 @@ impl World {
         if self.get_block_state_id(position) == block_state_id {
             if flags.contains(BlockFlags::NOTIFY_LISTENERS) {
                 self.send_block_updated(position, replaced_block_state_id, block_state_id);
+                if let Some(anti_xray) = &self.anti_xray {
+                    anti_xray.on_block_change(
+                        self,
+                        *position,
+                        replaced_block_state_id,
+                        block_state_id,
+                    );
+                }
             }
 
             if flags.contains(BlockFlags::NOTIFY_NEIGHBORS) {
@@ -8528,11 +8534,13 @@ impl World {
             block_pos,
             block_entity_nbt.as_ref(),
         );
+        let state = self.get_block_state(&block_pos);
 
         if let Some(nbt) = &block_entity_nbt {
             let bytes = pumpkin_nbt::Nbt::from(nbt.clone()).write_unnamed();
-            self.broadcast_to_chunk(
-                chunk_pos,
+            self.broadcast_block_entity_data_to_viewers(
+                block_pos,
+                state.id,
                 &CBlockEntityData::new(
                     block_entity.get_position(),
                     VarInt(block_entity.get_id() as i32),
@@ -8541,7 +8549,6 @@ impl World {
             );
         }
 
-        let state = self.get_block_state(&block_pos);
         if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
             .or_else(|| block_entity.bedrock_block_actor_data(state.id))
         {
@@ -8680,11 +8687,13 @@ impl World {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
         let block_entity_nbt = block_entity.chunk_data_nbt();
+        let state = self.get_block_state(&block_pos);
 
         if let Some(nbt) = &block_entity_nbt {
             let bytes = pumpkin_nbt::Nbt::from(nbt.clone()).write_unnamed();
-            self.broadcast_to_chunk(
-                chunk_pos,
+            self.broadcast_block_entity_data_to_viewers(
+                block_pos,
+                state.id,
                 &CBlockEntityData::new(
                     block_entity.get_position(),
                     VarInt(block_entity.get_id() as i32),
@@ -8705,7 +8714,6 @@ impl World {
             });
         }
 
-        let state = self.get_block_state(&block_pos);
         if let Some(data) = bedrock_chest_block_actor(state.id, block_pos)
             .or_else(|| block_entity.bedrock_block_actor_data(state.id))
         {
@@ -9226,6 +9234,83 @@ impl World {
 
         Self::broadcast_java_clients(je_packet, java_recipients.into_iter());
         Self::broadcast_bedrock_grouped(be_packet, bedrock_recipients.into_iter());
+    }
+
+    fn anti_xray_hides_block(
+        &self,
+        server: Option<&Server>,
+        player: &Arc<Player>,
+        position: BlockPos,
+        state: BlockStateId,
+    ) -> bool {
+        let Some(anti_xray) = &self.anti_xray else {
+            return false;
+        };
+        if !anti_xray.is_hidden_at(&self.level, position, state) {
+            return false;
+        }
+        match server {
+            Some(server) => anti_xray.should_modify(server, player),
+            None => true,
+        }
+    }
+
+    /// State safe to send to a Java viewer at `position`; hidden blocks are replaced by a
+    /// configured anti-xray filler state.
+    pub(crate) fn visible_block_state_for_player(
+        &self,
+        player: &Arc<Player>,
+        position: BlockPos,
+        state: BlockStateId,
+    ) -> BlockStateId {
+        let server = self.server.upgrade();
+        if !self.anti_xray_hides_block(server.as_deref(), player, position, state) {
+            return state;
+        }
+        self.anti_xray.as_ref().map_or(state, |anti_xray| {
+            anti_xray.client_state_for(position, state)
+        })
+    }
+
+    pub(crate) fn block_entity_visible_to_player(
+        &self,
+        server: Option<&Server>,
+        player: &Arc<Player>,
+        position: BlockPos,
+        state: BlockStateId,
+    ) -> bool {
+        !self.anti_xray_hides_block(server, player, position, state)
+    }
+
+    /// Sends Java block entity data only to viewers whose chunk state shows the block.
+    fn broadcast_block_entity_data_to_viewers(
+        &self,
+        position: BlockPos,
+        state: BlockStateId,
+        packet: &CBlockEntityData,
+    ) {
+        let chunk_pos = position.chunk_position();
+        let Some(anti_xray) = &self.anti_xray else {
+            self.broadcast_to_chunk(chunk_pos, packet);
+            return;
+        };
+        if !anti_xray.is_hidden_at(&self.level, position, state) {
+            self.broadcast_to_chunk(chunk_pos, packet);
+            return;
+        }
+        let server = self.server.upgrade();
+        let players = self.players.load();
+        let recipients = players.iter().filter(|player| {
+            player
+                .watched_section
+                .load()
+                .is_within_distance(chunk_pos.x, chunk_pos.y)
+                && match server.as_deref() {
+                    Some(server) => !anti_xray.should_modify(server, *player),
+                    None => false,
+                }
+        });
+        Self::broadcast_java_players(packet, recipients);
     }
 
     pub fn emit_game_event(&self, event_key: impl Into<String>, position: Vector3<f64>) {

@@ -3439,7 +3439,7 @@ impl Player {
     /// Sends the pending block-change ACK, then re-sends block entity data queued by a rejected
     /// break. The data must follow the ACK: before it the client still predicts the position as
     /// air and drops the block entity packet.
-    fn send_block_change_ack(&self, client: &crate::net::java::JavaClient) {
+    fn send_block_change_ack(self: &Arc<Self>, client: &crate::net::java::JavaClient) {
         let seq = client.packet_sequence.swap(-1, Ordering::Relaxed);
         if seq != -1 {
             client.try_send_packet(&CAcknowledgeBlockChange::new(seq.into()));
@@ -3454,10 +3454,15 @@ impl Player {
             return;
         }
         let world = self.world();
+        let server = world.server.upgrade();
         for pos in resync {
             if let Some(block_entity) = world.get_block_entity(&pos)
                 && let Some(nbt) = block_entity.chunk_data_nbt()
             {
+                let state = world.get_block_state_id(&pos);
+                if !world.block_entity_visible_to_player(server.as_deref(), self, pos, state) {
+                    continue;
+                }
                 let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
                 client.try_send_packet(&CBlockEntityData::new(
                     pos,
@@ -3468,7 +3473,7 @@ impl Player {
         }
     }
 
-    pub fn process_inbound_packets(&self) {
+    pub fn process_inbound_packets(self: &Arc<Self>) {
         const MAX_PACKETS_PER_TICK: usize = 64;
 
         // Both callers run this after the world's block-update flush. Acknowledge the previous
@@ -4139,15 +4144,21 @@ impl Player {
     }
 
     /// Stops the delayed break animation and resynchronizes the target block.
-    fn refuse_delayed_destroy(&self, world: &Arc<World>, position: BlockPos, state: &BlockState) {
+    fn refuse_delayed_destroy(
+        self: &Arc<Self>,
+        world: &Arc<World>,
+        position: BlockPos,
+        state: &BlockState,
+    ) {
         world.set_block_breaking(
             &self.living_entity.entity,
             position,
             BlockBreakingProgress::Stop,
         );
+        let visible_state = world.visible_block_state_for_player(self, position, state.id);
         self.try_send_client_packet(&CBlockUpdate::new(
             position,
-            VarInt(i32::from(state.id.as_u16())),
+            VarInt(i32::from(visible_state.as_u16())),
         ));
     }
 

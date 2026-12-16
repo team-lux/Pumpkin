@@ -16,7 +16,8 @@ pub struct AntiXrayConfig {
     /// Highest block y that is obfuscated. Rounded down to a multiple of 16 when used.
     #[toml(default = Self::default().max_block_height)]
     pub max_block_height: i32,
-    /// Radius of real block updates sent after a player interacts with a block (0 to 2).
+    /// Whether server-side solid-to-non-solid changes reveal newly exposed blocks (0 disables,
+    /// 1 or 2 enables).
     #[toml(default = Self::default().update_radius)]
     pub update_radius: u8,
     /// Whether stationary lava counts as an obscuring block.

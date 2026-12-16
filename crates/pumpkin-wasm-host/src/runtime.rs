@@ -1,8 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{any::Any, fs, net::SocketAddr, path::Path, sync::Arc};
-use wasmtime::{Cache, CacheConfig, Engine, component::Component, component::Linker};
-use wasmtime_wasi::{FsPerms, WasiCtxBuilder, sockets::SocketAddrUse};
+use wasmtime::{
+    Cache, CacheConfig, Engine,
+    component::{Component, HasData, Linker, Resource, ResourceTable, ResourceType},
+};
+use wasmtime_wasi::{
+    FsPerms, WasiCtxBuilder,
+    clocks::{WasiClocks, WasiClocksCtxView, WasiClocksView as _},
+    p2::{DynInputStream, DynOutputStream},
+    sockets::{SocketAddrUse, WasiSockets, WasiSocketsCtxView, WasiSocketsView as _},
+};
 
 use crate::{
     concurrent_store::{self, LegacySyncReentry},
@@ -369,16 +377,154 @@ fn new_engine(cache_dir: &Path) -> Result<Engine, PluginInitError> {
     Engine::new(&config).map_err(PluginInitError::EngineCreationFailed)
 }
 
-/// Links async WASI 0.3 plus the WASI 0.2 compatibility surface existing plugins use.
+struct WasiIoTable;
+
+impl HasData for WasiIoTable {
+    type Data<'a> = &'a mut ResourceTable;
+}
+
+fn wasi_io_table(state: &mut PluginHostState) -> &mut ResourceTable {
+    &mut state.resource_table
+}
+
+fn wasi_clocks_view(state: &mut PluginHostState) -> WasiClocksCtxView<'_> {
+    state.clocks()
+}
+
+fn wasi_sockets_view(state: &mut PluginHostState) -> WasiSocketsCtxView<'_> {
+    state.sockets()
+}
+
+/// Adds the WASI 0.2 surface existing plugins import directly.
 ///
-/// WASI 0.2 is linked only for plugins that import its interfaces directly, such as the Discord
-/// plugin's non-blocking `wasi:sockets@0.2.12` calls. Both versions share [`PluginHostState`]'s
-/// `WasiCtx`, hooks and permission checks. WASI 0.2 also exposes legacy blocking calls; those
-/// still hold the guest's root admission permit, so plugins must use the non-blocking p2 surface.
-/// WASI 0.2 HTTP is not linked.
+/// This is intentionally narrower than `wasmtime_wasi::p2::add_to_linker_async`: it links only
+/// clocks, I/O, and TCP socket interfaces used by the Discord plugin, and keeps all of them on the
+/// shared [`PluginHostState`] resource table and permission-checked `WasiCtx`. WASI 0.2 HTTP and
+/// the filesystem, UDP, CLI, and random interfaces are not linked.
+fn add_wasip2_discord_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
+    use wasmtime_wasi::p2::bindings::{LinkOptions, clocks, io, sockets};
+
+    io::error::add_to_linker::<PluginHostState, WasiIoTable>(linker, wasi_io_table)?;
+    io::poll::add_to_linker::<PluginHostState, WasiIoTable>(linker, wasi_io_table)?;
+    io::streams::add_to_linker::<PluginHostState, WasiIoTable>(linker, wasi_io_table)?;
+
+    clocks::monotonic_clock::add_to_linker::<PluginHostState, WasiClocks>(
+        linker,
+        wasi_clocks_view,
+    )?;
+
+    let options = LinkOptions::default();
+    let network_options = sockets::network::LinkOptions::from(&options);
+    sockets::network::add_to_linker::<PluginHostState, WasiSockets>(
+        linker,
+        &network_options,
+        wasi_sockets_view,
+    )?;
+    sockets::instance_network::add_to_linker::<PluginHostState, WasiSockets>(
+        linker,
+        wasi_sockets_view,
+    )?;
+    sockets::ip_name_lookup::add_to_linker::<PluginHostState, WasiSockets>(
+        linker,
+        wasi_sockets_view,
+    )?;
+    sockets::tcp::add_to_linker::<PluginHostState, WasiSockets>(linker, wasi_sockets_view)?;
+    sockets::tcp_create_socket::add_to_linker::<PluginHostState, WasiSockets>(
+        linker,
+        wasi_sockets_view,
+    )?;
+    Ok(())
+}
+
+fn disable_wasip2_blocking_import(
+    linker: &mut Linker<PluginHostState>,
+    interface: &'static str,
+    name: &'static str,
+) -> wasmtime::Result<()> {
+    let mut instance = linker.instance(interface)?;
+    instance.func_new_async(name, move |_store, _ty, _params, _results| {
+        Box::new(async move {
+            Err(wasmtime::Error::msg(format!(
+                "WASI 0.2 blocking import `{interface}::{name}` is disabled; use non-blocking pollable operations"
+            )))
+        })
+    })
+}
+
+fn override_wasip2_resource_drop<T: Send + 'static>(
+    linker: &mut Linker<PluginHostState>,
+    interface: &str,
+    resource: &str,
+) -> wasmtime::Result<()> {
+    let mut instance = linker.instance(interface)?;
+    instance.resource_async(
+        resource,
+        ResourceType::host::<T>(),
+        move |mut store, rep| {
+            Box::new(async move {
+                let _resource = store
+                    .data_mut()
+                    .resource_table
+                    .delete::<T>(Resource::new_own(rep))?;
+                Ok::<(), wasmtime::Error>(())
+            })
+        },
+    )
+}
+
+/// Rejects blocking WASI 0.2 calls before they can wait while holding the guest's root admission.
+///
+/// The guest scheduler uses one root admission permit, so a blocking `pollable.block`, blocking
+/// stream operation, or awaiting stream/stream-resource teardown could stall every plugin
+/// callback. The non-blocking Discord path uses `ready`, `start-connect`, `finish-connect`,
+/// `check-write`, `write`, and `read`; those remain available. Resource destructors drop the
+/// handle without awaiting pending cancellation so teardown cannot wait on the peer either.
+fn shadow_wasip2_blocking_imports(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
+    const IO_POLL: &str = "wasi:io/poll@0.2.12";
+    const IO_STREAMS: &str = "wasi:io/streams@0.2.12";
+    const TCP: &str = "wasi:sockets/tcp@0.2.12";
+    const IP_NAME_LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.2.12";
+
+    for name in ["poll", "[method]pollable.block"] {
+        disable_wasip2_blocking_import(linker, IO_POLL, name)?;
+    }
+    for name in [
+        "[method]input-stream.blocking-read",
+        "[method]input-stream.blocking-skip",
+        "[method]output-stream.blocking-write-and-flush",
+        "[method]output-stream.blocking-write-zeroes-and-flush",
+        "[method]output-stream.blocking-flush",
+        "[method]output-stream.blocking-splice",
+    ] {
+        disable_wasip2_blocking_import(linker, IO_STREAMS, name)?;
+    }
+    for name in [
+        "[method]tcp-socket.start-bind",
+        "[method]tcp-socket.start-listen",
+    ] {
+        disable_wasip2_blocking_import(linker, TCP, name)?;
+    }
+
+    override_wasip2_resource_drop::<DynInputStream>(linker, IO_STREAMS, "input-stream")?;
+    override_wasip2_resource_drop::<DynOutputStream>(linker, IO_STREAMS, "output-stream")?;
+    override_wasip2_resource_drop::<
+        wasmtime_wasi::p2::bindings::sockets::ip_name_lookup::ResolveAddressStream,
+    >(linker, IP_NAME_LOOKUP, "resolve-address-stream")?;
+    Ok(())
+}
+
+/// Links async WASI 0.3 plus the narrow, non-blocking WASI 0.2 socket surface existing plugins use.
+///
+/// WASI 0.2 shares [`PluginHostState`]'s `WasiCtx`, hooks and permission checks. Its blocking poll,
+/// streams, listener setup and pending teardown are rejected or made non-blocking so they cannot
+/// hold the root admission permit indefinitely. WASI 0.2 HTTP is not linked.
 fn setup_linker(engine: &Engine) -> wasmtime::Result<Linker<PluginHostState>> {
     let mut linker = Linker::<PluginHostState>::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+    add_wasip2_discord_linker(&mut linker)?;
+    linker.allow_shadowing(true);
+    let shadow_result = shadow_wasip2_blocking_imports(&mut linker);
+    linker.allow_shadowing(false);
+    shadow_result?;
     wasmtime_wasi::p3::add_to_linker(&mut linker)?;
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
     crate::add_to_linker(&mut linker)?;

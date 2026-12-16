@@ -201,6 +201,9 @@ pub struct PluginHostState {
     /// Lazily initialized admission slots for v0.2 waypoint lease resources. The host sets the
     /// limit; this state only owns the per-store counter.
     pub waypoint_lease_capacity: OnceLock<Arc<ResourceCapacity>>,
+    /// Lazily initialized admission slots for v0.2 transient glow lease resources. The host
+    /// sets the limit; this state only owns the per-store counter.
+    pub glow_lease_capacity: OnceLock<Arc<ResourceCapacity>>,
     pub marketplace_metadata: Option<crate::signature::PumpkinMetadata>,
     /// Host filesystem data folder path for native WIT plugins (which do not run inside a WASI preopen).
     pub native_data_folder: Option<String>,
@@ -232,6 +235,7 @@ impl PluginHostState {
             name: None,
             waypoint_owner: NEXT_WAYPOINT_OWNER.fetch_add(1, Ordering::Relaxed),
             waypoint_lease_capacity: OnceLock::new(),
+            glow_lease_capacity: OnceLock::new(),
             marketplace_metadata: None,
             native_data_folder: None,
         }

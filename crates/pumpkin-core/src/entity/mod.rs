@@ -1813,6 +1813,10 @@ pub struct Entity {
     pub glowing_from_effect: AtomicBool,
     /// Serializes glowing source changes and holds active transient glow lease tokens.
     transient_glow: std::sync::Mutex<TransientGlowState>,
+    /// Serializes shared entity flag updates with their synced metadata write.
+    ///
+    /// Lock order: `transient_glow` is always taken before this lock.
+    shared_flags: std::sync::Mutex<()>,
     /// Indicates whether the entity is flying due to a fall
     pub fall_flying: AtomicBool,
     /// The entity's current velocity vector, aka knockback
@@ -2202,6 +2206,7 @@ impl Entity {
             has_glowing_tag: AtomicBool::new(false),
             glowing_from_effect: AtomicBool::new(false),
             transient_glow: std::sync::Mutex::new(TransientGlowState::default()),
+            shared_flags: std::sync::Mutex::new(()),
             world: ArcSwap::new(world),
             sprinting: AtomicBool::new(false),
             fall_flying: AtomicBool::new(false),
@@ -4842,24 +4847,41 @@ impl Entity {
         self.sprinting.load(Ordering::Relaxed)
     }
     pub fn set_fall_flying(&self, fall_flying: bool) {
+        let _guard = self.lock_shared_flags();
+        self.set_fall_flying_locked(fall_flying);
+    }
+
+    fn set_fall_flying_locked(&self, fall_flying: bool) {
         self.fall_flying.store(fall_flying, Relaxed);
-        self.set_flag(Flag::FallFlying, fall_flying);
+        self.set_flag_locked(Flag::FallFlying, fall_flying);
     }
 
     /// Vanilla `stopFallFlying`: always resends the flag, so a client that predicted gliding is corrected
     pub fn stop_fall_flying(&self) {
+        let _guard = self.lock_shared_flags();
         let mask = 1i8 << Flag::FallFlying as u8;
         self.set_synced_data(
             tracked_data::entity::DATA_SHARED_FLAGS_ID,
             self.flags.load(Relaxed) | mask,
         );
-        self.set_fall_flying(false);
+        self.set_fall_flying_locked(false);
     }
     pub fn is_fall_flying(&self) -> bool {
         self.fall_flying.load(Ordering::Relaxed)
     }
 
+    fn lock_shared_flags(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.shared_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn set_flag(&self, flag: Flag, value: bool) {
+        let _guard = self.lock_shared_flags();
+        self.set_flag_locked(flag, value);
+    }
+
+    fn set_flag_locked(&self, flag: Flag, value: bool) {
         let index = flag as u8;
         let mask = (1i8).wrapping_shl(index as u32);
         let new_je_flags = if value {
@@ -4871,12 +4893,17 @@ impl Entity {
         self.set_synced_data(tracked_data::entity::DATA_SHARED_FLAGS_ID, new_je_flags);
 
         if let Some(bedrock_flag) = flag.to_bedrock() {
-            self.set_bedrock_flag(bedrock_flag, value);
+            self.set_bedrock_flag_locked(bedrock_flag, value);
         }
     }
 
     /// Sets an actor flag only Bedrock has and sends the flag words to Bedrock viewers.
     pub fn set_bedrock_flag(&self, bedrock_flag: u32, value: bool) {
+        let _guard = self.lock_shared_flags();
+        self.set_bedrock_flag_locked(bedrock_flag, value);
+    }
+
+    fn set_bedrock_flag_locked(&self, bedrock_flag: u32, value: bool) {
         self.init_bedrock_flags();
         let (key, index) = if bedrock_flag >= 64 {
             (entity_data_key::FLAGS_TWO, (bedrock_flag - 64) as u8)

@@ -12,8 +12,11 @@
 //! reloaded entity starts without leases.
 //!
 //! Entity removal clears its leases, covering player disconnects and chunk or world unloads;
-//! tearing down the plugin store drops retained handles and releases their leases too. Dropping
-//! the handle releases the lease. Acquisition is synchronous, so cancellation cannot leave a
-//! partially acquired lease; an error means the entity was already removed and nothing changed.
+//! tearing down the plugin store drops retained handles and releases their leases too. Each
+//! store has a bounded retained-lease quota (256 by default), reserved before a lease or handle
+//! is allocated and released when the handle drops or the store tears down. Dropping the handle
+//! releases the lease. Acquisition is synchronous, so cancellation cannot leave a partially
+//! acquired lease; an error means the entity was already removed or the store quota was reached,
+//! and nothing changed.
 
 pub use crate::wit::pumpkin::plugin::entity_glow::{GlowLease, acquire_glow_lease};

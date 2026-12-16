@@ -89,8 +89,13 @@ fn set_event_inner<E: Payload + ToFromWasmEvent + 'static>(
     };
 
     let result = if let Some(value) = handle.write::<E>() {
-        value.apply_wasm_event(data, state);
-        Ok(Ok(()))
+        if value.validate_wasm_event(&data) {
+            value.apply_wasm_event(data, state);
+            Ok(Ok(()))
+        } else {
+            data.cleanup_event(state);
+            Ok(Err(()))
+        }
     } else {
         data.cleanup_event(state);
         Ok(Err(()))
@@ -1576,6 +1581,10 @@ pub trait ToFromWasmEvent {
     fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit;
 
     fn from_wasm_event(event: Self::Wit, state: &mut PluginHostState) -> Self;
+
+    fn validate_wasm_event(&self, _event: &Self::Wit) -> bool {
+        true
+    }
 
     fn apply_wasm_event(&mut self, event: Self::Wit, state: &mut PluginHostState)
     where

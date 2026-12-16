@@ -4,6 +4,7 @@ use pumpkin_data::world::RAW;
 use pumpkin_util::translation::Locale;
 
 impl JavaClient {
+    #[allow(clippy::too_many_lines)]
     pub async fn handle_chat_message(
         &self,
         server: &Arc<Server>,
@@ -88,17 +89,15 @@ impl JavaClient {
                 );
 
                 // `AsyncPlayerChatEvent` exposes the final formatted component
-                // to plugins. A plugin may replace `format` with its own styled
-                // component while leaving the raw `message` intact for logs and
-                // management publication. The raw message stays authoritative
-                // in both secure and unsigned modes; cancelling drops the
-                // broadcast and its log line.
-                let mut format_event = crate::plugin::api::events::player::async_player_chat::AsyncPlayerChatEvent {
-                    player: player.clone(),
-                    message: message.clone(),
-                    format: decorated_message,
-                    cancelled: false,
-                };
+                // to plugins. Only `format` can be replaced; `message` is
+                // read-only so logs, management publication and signed chat
+                // keep the authoritative body. Cancelling drops the broadcast
+                // and its log line.
+                let mut format_event = AsyncPlayerChatEvent::new(
+                    player.clone(),
+                    message.clone(),
+                    decorated_message,
+                );
                 format_event = server.plugin_manager.fire(server, format_event).await;
                 if format_event.cancelled {
                     return;

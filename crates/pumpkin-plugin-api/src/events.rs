@@ -39,7 +39,8 @@ static EVENT_HANDLERS: Registry<dyn ErasedEventHandler> = Registry::new();
 /// The host refused a read or a write of an event
 ///
 /// Reading fails when the event is a different kind than the one asked for, and writing also
-/// fails when the handler was registered as a notification and so may not edit the event
+/// fails when the handler was registered as a notification and so may not edit the event, or
+/// when the write changes a read-only field
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventAccessError;
 
@@ -108,11 +109,12 @@ impl<'a, E: EventKind> EventRef<'a, E> {
     /// Replaces the event record on the host with `data`
     ///
     /// The change is visible to later handlers right away. The record is moved, including any
-    /// resource handles in it
+    /// resource handles in it. Read-only fields must be returned unchanged
     ///
     /// # Errors
     ///
-    /// Returns [`EventAccessError`] when this handler was registered as a notification
+    /// Returns [`EventAccessError`] when this handler was registered as a notification or the
+    /// record changes a read-only field
     pub fn set(&self, data: E) -> Result<(), EventAccessError> {
         data.set(self.event)
     }

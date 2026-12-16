@@ -1203,26 +1203,30 @@ impl ToFromWasmEvent for AsyncPlayerChatEvent {
             .expect("failed to add text-component resource");
         Self::Wit {
             player,
-            message: self.message.clone(),
+            message: self.message().to_owned(),
             format,
             cancelled: self.cancelled,
         }
     }
 
+    fn validate_wasm_event(&self, data: &Self::Wit) -> bool {
+        data.message == self.message()
+    }
+
     fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
         let returned = Self::from_wasm_event(data, state);
         self.cancelled = returned.cancelled;
-        self.message = returned.message;
         self.format = returned.format;
     }
 
     fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
-        Self {
-            player: consume_player(state, &data.player),
-            message: data.message,
-            format: consume_text_component(state, &data.format),
-            cancelled: data.cancelled,
-        }
+        let mut event = Self::new(
+            consume_player(state, &data.player),
+            data.message,
+            consume_text_component(state, &data.format),
+        );
+        event.cancelled = data.cancelled;
+        event
     }
 }
 

@@ -369,7 +369,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         }
         release_pending_bytes(ctx, packet.reserved.saturating_sub(len));
         let mut packet_waypoint = packet.waypoint.take();
-        let mut frames = Vec::with_capacity(data.len() + extras.len());
+        let mut frames = Vec::with_capacity(usize::from(data.is_some()) + extras.len());
         for data in data.into_iter().chain(extras) {
             frames.push(FramePacket {
                 reserved: data.len(),
@@ -732,7 +732,7 @@ async fn write_ready_frames<W: AsyncWrite + Unpin + Send + 'static>(
     let (close_token, id) = (&ctx.close_token, ctx.id);
     while !ready.is_empty() {
         let frame_batch = take_frame_batch(ready);
-        let (returned_writer, returned_batch, mut frame, frame_err) =
+        let (returned_writer, mut returned_batch, mut frame, frame_err) =
             match frame_batch_maybe_offload(writer, frame_batch).await {
                 Ok(result) => result,
                 Err(err) => {

@@ -31,6 +31,7 @@ use super::{
     palette::{BiomePalette, BlockPalette},
 };
 pub mod anvil;
+pub mod legacy;
 pub mod linear;
 pub mod pump;
 mod zstd;
@@ -588,6 +589,7 @@ impl ChunkData {
         let status = match status_str {
             "minecraft:structure_starts" => ChunkStatus::StructureStarts,
             "minecraft:structure_references" => ChunkStatus::StructureReferences,
+            "minecraft:noise_biomes" => ChunkStatus::NoiseBiomes,
             "minecraft:biomes" => ChunkStatus::Biomes,
             "minecraft:terrain" | "minecraft:noise" | "minecraft:surface" | "minecraft:carvers" => {
                 ChunkStatus::Terrain
@@ -699,6 +701,7 @@ impl ChunkData {
             ChunkStatus::Empty => "minecraft:empty",
             ChunkStatus::StructureStarts => "minecraft:structure_starts",
             ChunkStatus::StructureReferences => "minecraft:structure_references",
+            ChunkStatus::NoiseBiomes => "minecraft:noise_biomes",
             ChunkStatus::Biomes => "minecraft:biomes",
             ChunkStatus::Terrain => "minecraft:terrain",
             ChunkStatus::Features => "minecraft:features",
@@ -946,6 +949,8 @@ impl ChunkData {
             ChunkStatus::Light => 7,
             ChunkStatus::Spawn => 8,
             ChunkStatus::Full => 9,
+            // Appended so existing files keep their ids.
+            ChunkStatus::NoiseBiomes => 10,
         };
 
         let mut out = Vec::with_capacity(16 * 1024);
@@ -1062,7 +1067,7 @@ impl ChunkData {
             )));
         }
 
-        let _data_version = buf.get_i32();
+        let remap = legacy::remap_for(buf.get_i32());
         let x_pos = buf.get_i32();
         let z_pos = buf.get_i32();
         if x_pos != position.x || z_pos != position.y {
@@ -1081,6 +1086,7 @@ impl ChunkData {
             1 => ChunkStatus::StructureStarts,
             2 => ChunkStatus::StructureReferences,
             3 => ChunkStatus::Biomes,
+            10 => ChunkStatus::NoiseBiomes,
             4 => ChunkStatus::Terrain,
             5 => ChunkStatus::Features,
             6 => ChunkStatus::InitializeLight,
@@ -1132,8 +1138,8 @@ impl ChunkData {
         let mut sky_lights = Vec::with_capacity(section_count);
 
         for _ in 0..section_count {
-            block_palettes.push(BlockPalette::read_pump_binary(&mut buf)?);
-            biome_palettes.push(BiomePalette::read_pump_binary(&mut buf)?);
+            block_palettes.push(BlockPalette::read_pump_binary(&mut buf, remap)?);
+            biome_palettes.push(BiomePalette::read_pump_binary(&mut buf, remap)?);
 
             if !buf.has_remaining() {
                 return Err(ChunkParsingError::ErrorDeserializingChunk(
@@ -1195,6 +1201,7 @@ impl ChunkData {
             let delay = buf.get_u8();
             let priority = i32::from(buf.get_i8());
             let raw_id = buf.get_u16();
+            let raw_id = remap.map_or(raw_id, |remap| remap.block(raw_id));
             if let Ok(priority) = TickPriority::try_from(priority)
                 && let Some(block_id) = BlockId::new(raw_id)
             {
@@ -1226,6 +1233,7 @@ impl ChunkData {
             let delay = buf.get_u8();
             let priority = i32::from(buf.get_i8());
             let raw_id = buf.get_u16();
+            let raw_id = remap.map_or(raw_id, |remap| remap.fluid(raw_id));
             if let Ok(priority) = TickPriority::try_from(priority)
                 && let Some(fluid) = Fluid::from_id(raw_id)
             {

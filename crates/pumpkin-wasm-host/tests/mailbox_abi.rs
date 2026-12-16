@@ -1,5 +1,5 @@
 //! Builds the same guest for `wasm32-wasip3` and Linux native WIT.
-//! Run with `cargo test -p pumpkin-wasm-host --features v0_2 --test mailbox_abi`.
+//! Run with `cargo test -p pumpkin-wasm-host --test mailbox_abi`.
 #![cfg(target_os = "linux")]
 
 use std::{
@@ -53,7 +53,7 @@ fn build_fixture(target_dir: &Path, wasm: bool) -> PathBuf {
             "build",
             "--locked",
             "-p",
-            "pumpkin-plugin-api-v0_2",
+            "pumpkin-plugin-api",
             "--example",
             "mailbox_fixture",
             "--target-dir",

@@ -8,9 +8,10 @@
 //! entity can be spawned through this interface, and the body is never persisted.
 //!
 //! Only the Overworld is supported, and the full hitbox extent must fit the world's
-//! build height and coordinate limit. The plugin must export `damage-admission`. The
-//! hitbox is a Java-edition attack target; it is invisible, and a mixed Java/Bedrock
-//! server is not refused.
+//! build height and coordinate limit. This requires the opted-in Wasm world and its
+//! `damage-admission` export; a canonical guest is refused up front. The hitbox is a
+//! Java-edition attack target; it is invisible, and a mixed Java/Bedrock server is not
+//! refused.
 //!
 //! Keep the returned `CoreBody` alive for as long as the core exists. Dropping it
 //! before publication releases the registration and discards the body; dropping it

@@ -534,7 +534,7 @@ impl ItemEntity {
         let entity = &self.entity;
 
         entity.move_entity(caller, move_velo);
-        entity.tick_block_collisions(caller);
+        entity.apply_effects_from_blocks(caller);
 
         // air drag
         let air_drag = 0.98;
@@ -607,6 +607,14 @@ impl ItemEntity {
 }
 
 impl EntityBase for ItemEntity {
+    fn ignore_explosion(
+        &self,
+        explosion: &crate::world::Explosion<'_>,
+        world: &crate::world::World,
+    ) -> bool {
+        !explosion.should_affect_blocklike_entities(world)
+    }
+
     fn dampens_vibrations(&self) -> bool {
         self.item_stack
             .lock()
@@ -989,7 +997,11 @@ impl EntityBase for ItemEntity {
         self
     }
 
-    fn send_bedrock_spawn_packet(&self, client: &crate::net::bedrock::BedrockClient) {
+    fn send_bedrock_spawn_packets(
+        &self,
+        client: &crate::net::bedrock::BedrockClient,
+        send: &mut dyn FnMut(bytes::Bytes),
+    ) {
         let entity = &self.entity;
         let runtime_id = entity.entity_id as u64;
         let data = {
@@ -1009,14 +1021,18 @@ impl EntityBase for ItemEntity {
             client.serialize_packet(&packet).ok()
         };
         if let Some(data) = data {
-            client.try_enqueue_packet(data);
+            send(data);
         }
     }
 
-    fn send_java_spawn_packet(&self, client: &crate::net::java::JavaClient) {
+    fn send_java_spawn_packets(
+        &self,
+        client: &crate::net::java::JavaClient,
+        send: &mut dyn FnMut(bytes::Bytes),
+    ) {
         let spawn_packet = self.entity.create_spawn_packet();
         if let Ok(data) = client.serialize_packet(&spawn_packet) {
-            client.try_enqueue_packet(data);
+            send(data);
         }
 
         let metadata = Metadata::new(
@@ -1036,7 +1052,7 @@ impl EntityBase for ItemEntity {
             data.push(255);
             let meta_packet = CSetEntityMetadata::new(self.entity.entity_id.into(), data.into());
             if let Ok(meta_data) = client.serialize_packet(&meta_packet) {
-                client.try_enqueue_packet(meta_data);
+                send(meta_data);
             }
         }
     }

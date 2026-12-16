@@ -638,13 +638,16 @@ mod tests {
         };
         let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
 
+        let biomes = crate::net::java::chunk_data::section_biomes(&chunk, &world.level);
+        let online = CChunkData::new(&chunk, &biomes, world.dimension.has_skylight);
+
         let mut plain = Vec::new();
-        CChunkData(&chunk)
+        online
             .write_packet_data(&mut plain, &CURRENT_MC_VERSION)
             .unwrap();
 
         let mut obfuscated = Vec::new();
-        CChunkData(&chunk)
+        online
             .write_packet_data_anti_xray(
                 &mut obfuscated,
                 &CURRENT_MC_VERSION,

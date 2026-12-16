@@ -9,11 +9,9 @@ use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
 /// Checks if a position has a hole (downward flow opportunity) below it.
-fn is_hole(world: &Arc<World>, fluid: &'static Fluid, pos: &BlockPos) -> bool {
+fn is_hole(world: &Arc<World>, pos: &BlockPos) -> bool {
     let below_pos = pos.down();
-    let below_state = world.get_block_state(&below_pos);
-    let below_block = Block::from_state_id(below_state.id);
-    physics::can_be_replaced(below_state, below_block, fluid)
+    physics::can_be_replaced(world.get_block(&below_pos))
         && !world.is_in_protected_region(&below_pos)
 }
 
@@ -48,7 +46,7 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
         let side_fluid_props = fluid_impl.get_effective_props(fluid, side_state_id);
 
         // Check if we can pass through (not a solid source block or waterlogged)
-        if !physics::can_be_replaced(side_state, side_block, fluid)
+        if !physics::can_be_replaced(side_block)
             || world.is_in_protected_region(&side_pos)
             || side_fluid_props
                 .as_ref()
@@ -63,7 +61,7 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
         };
 
         // Holes get distance 0
-        let slope_dist = if is_hole(world, fluid, &side_pos) {
+        let slope_dist = if is_hole(world, &side_pos) {
             0
         } else {
             get_in_flow_down_distance_iterative(
@@ -134,7 +132,7 @@ pub fn get_in_flow_down_distance_iterative<T: FlowingFluid + Sync + ?Sized>(
         let (pos, distance) = queue[head];
         head += 1;
 
-        if is_hole(world, fluid, &pos) {
+        if is_hole(world, &pos) {
             return distance;
         }
         if distance == reach {
@@ -154,7 +152,7 @@ pub fn get_in_flow_down_distance_iterative<T: FlowingFluid + Sync + ?Sized>(
 
             let next_state = world.get_block_state(&next_pos);
             let next_block = Block::from_state_id(next_state.id);
-            if !physics::can_be_replaced(next_state, next_block, fluid)
+            if !physics::can_be_replaced(next_block)
                 || world.is_in_protected_region(&next_pos)
             {
                 continue;

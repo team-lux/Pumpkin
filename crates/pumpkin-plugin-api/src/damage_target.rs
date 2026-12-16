@@ -19,7 +19,7 @@
 //! invalidates the older lease, and dropping the older lease cannot remove the
 //! replacement.
 //!
-//! Without the `damage-admission` feature and its export, the host denies every
-//! hit aimed at a registered target instead of falling back to native damage.
+//! This requires the opted-in Wasm world and its `damage-admission` export. A
+//! canonical guest without that export is refused up front.
 
 pub use crate::wit::pumpkin::plugin::damage_target::{TargetRegistration, register_target};

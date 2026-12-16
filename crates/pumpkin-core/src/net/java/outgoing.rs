@@ -29,6 +29,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use super::waypoint_lease::WaypointOutput;
 use crate::net::{MAX_PENDING_BYTES, decrement_pending_bytes};
 
 /// Max wait for the disconnect flush (`kick_explicit`, writer drain on close).
@@ -162,6 +163,7 @@ pub(super) enum OutgoingPacket {
         transform: Option<Transform>,
         completion: Option<Completion>,
         chunk_batch: Option<ChunkBatchPacket>,
+        waypoint: Option<WaypointOutput>,
     },
     /// End-of-tick barrier (`Connection.flushChannel`).
     Flush,
@@ -174,13 +176,17 @@ struct FramePacket {
     transform: Option<Transform>,
     completion: Option<Completion>,
     chunk_batch: Option<ChunkBatchPacket>,
+    waypoint: Option<WaypointOutput>,
 }
 
 impl FramePacket {
-    fn discard(self, ctx: &WriterCtx) {
+    fn discard(mut self, ctx: &WriterCtx) {
         if let Some(ChunkBatchPacket::Chunk(batch)) = self.chunk_batch {
             batch.dropped_chunks.fetch_add(1, Ordering::Relaxed);
         }
+        // Roll back the waypoint transition before the capacity callback runs, so cleanup sees
+        // the freed transition slot and reservation.
+        drop(self.waypoint.take());
         release_pending_bytes(ctx, self.reserved);
         complete_dropped(self.completion);
     }
@@ -195,6 +201,7 @@ impl OutgoingPacket {
             transform: None,
             completion: None,
             chunk_batch: None,
+            waypoint: None,
         }
     }
 
@@ -206,6 +213,7 @@ impl OutgoingPacket {
             transform: None,
             completion: Some(Completion::Framed(completion)),
             chunk_batch: None,
+            waypoint: None,
         }
     }
 
@@ -217,6 +225,7 @@ impl OutgoingPacket {
             transform: None,
             completion: Some(Completion::Flushed(completion)),
             chunk_batch: None,
+            waypoint: None,
         }
     }
 
@@ -239,6 +248,14 @@ impl OutgoingPacket {
         self
     }
 
+    #[must_use]
+    pub(super) fn with_waypoint_output(mut self, waypoint: Option<WaypointOutput>) -> Self {
+        if let Self::Data { waypoint: slot, .. } = &mut self {
+            *slot = waypoint;
+        }
+        self
+    }
+
     fn ingest(self, flush_request: &mut FlushRequest, packets: &mut VecDeque<FramePacket>) {
         match self {
             Self::Flush => *flush_request = flush_request.merge(FlushRequest::Always),
@@ -249,6 +266,7 @@ impl OutgoingPacket {
                 transform,
                 completion,
                 chunk_batch,
+                waypoint,
             } => {
                 *flush_request = flush_request.merge(FlushRequest::IfNotSuspended);
                 packets.push_back(FramePacket {
@@ -258,6 +276,7 @@ impl OutgoingPacket {
                     transform,
                     completion,
                     chunk_batch,
+                    waypoint,
                 });
             }
         }
@@ -349,14 +368,24 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             return Some(());
         }
         release_pending_bytes(ctx, packet.reserved.saturating_sub(len));
-        ready.extend(data.into_iter().chain(extras).map(|data| FramePacket {
-            reserved: data.len(),
-            data,
-            group: PacketGroup::Single,
-            transform: None,
-            completion: None,
-            chunk_batch: None,
-        }));
+        let mut packet_waypoint = packet.waypoint.take();
+        let mut frames = Vec::with_capacity(data.len() + extras.len());
+        for data in data.into_iter().chain(extras) {
+            frames.push(FramePacket {
+                reserved: data.len(),
+                data,
+                group: PacketGroup::Single,
+                transform: None,
+                completion: None,
+                chunk_batch: None,
+                waypoint: if frames.is_empty() {
+                    packet_waypoint.take()
+                } else {
+                    None
+                },
+            });
+        }
+        ready.extend(frames);
         return Some(());
     }
     if let Some(data) = data {
@@ -386,6 +415,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             transform: None,
             completion: None,
             chunk_batch: None,
+            waypoint: None,
         });
     }
     Some(())
@@ -729,12 +759,17 @@ async fn write_ready_frames<W: AsyncWrite + Unpin + Send + 'static>(
         }
 
         let written_bytes: usize = returned_batch.iter().map(|packet| packet.reserved).sum();
+        for packet in &mut returned_batch {
+            if let Some(waypoint) = packet.waypoint.take() {
+                waypoint.commit();
+            }
+        }
         release_pending_bytes(ctx, written_bytes);
 
         // The frame is in the `BufWriter`
         state.unflushed = true;
-        for packet in returned_batch {
-            complete(packet.completion, &mut state.on_flush);
+        for mut packet in returned_batch {
+            complete(packet.completion.take(), &mut state.on_flush);
         }
     }
 
@@ -1430,6 +1465,7 @@ mod tests {
             transform: Some(transform(Some(&[0]), &[&[1], &[2], &[0]])),
             completion: None,
             chunk_batch: None,
+            waypoint: None,
         })
         .map_err(|_| "writer stopped")?;
         drop(tx);

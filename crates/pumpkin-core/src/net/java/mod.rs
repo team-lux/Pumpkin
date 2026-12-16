@@ -154,7 +154,7 @@ fn finish_outgoing_event(
         .extra_packets
         .into_iter()
         .filter_map(|(id, payload)| frame_packet(id, &payload))
-        .filter(|extra| waypoint.accepts_waypoint_extra(extra.as_ref()))
+        .filter(|extra| !current_version || !waypoint_lease::is_waypoint_packet(extra.as_ref()))
         .collect();
     let packet = if event.cancelled {
         None
@@ -825,7 +825,11 @@ impl JavaClient {
 
     /// Adds `packet_len` to the pending bytes. `None` (and the connection closed) on overflow.
     fn reserve_bytes(&self, packet_len: usize) -> Option<usize> {
-        reserve_bytes(&self.pending_bytes, &self.close_token, self.id, packet_len)
+        let reserved = reserve_bytes(&self.pending_bytes, &self.close_token, self.id, packet_len);
+        if reserved.is_none() {
+            self.notify_capacity_released();
+        }
+        reserved
     }
 
     /// `PacketSentEvent` for clients the multiversion plugin admitted below
@@ -973,6 +977,7 @@ impl JavaClient {
                 transform: Some(transform),
                 completion: None,
                 chunk_batch: None,
+                waypoint: None,
             },
             reserved,
         );
@@ -1114,7 +1119,11 @@ impl JavaClient {
         if is_waypoint {
             self.queue_outgoing_checked_waypoint(packet, packet_len)
         } else {
-            self.queue_outgoing_raw(packet, packet_len)
+            let queued = self.queue_outgoing_raw(packet, packet_len);
+            if !queued {
+                self.notify_capacity_released();
+            }
+            queued
         }
     }
 
@@ -1201,6 +1210,7 @@ impl JavaClient {
                 .is_err()
             {
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
+                self.notify_capacity_released();
                 // Expected: the writer task is already gone.
                 debug!(
                     "Disconnect packet for client {} dropped: outgoing packet queue closed",
@@ -1364,7 +1374,8 @@ impl JavaClient {
         let drain_pending_bytes = self.pending_bytes.clone();
         let drain_close_token = self.close_token.clone();
         let capacity_released: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
-            waypoint.drain_pending_waypoint_untracks(
+            waypoint_lease::WaypointShared::drain_pending_waypoint_untracks(
+                &waypoint,
                 &drain_sender,
                 &drain_pending_bytes,
                 &drain_close_token,

@@ -9,11 +9,13 @@
 //! pending untrack and retries it when the outbound writer releases capacity or another send path
 //! runs. That cleanup remains best effort and is not promised on a full queue.
 //!
-//! A leased or pending-cleanup identifier is reserved on that connection. Generic and raw player
-//! sends targeting it are refused or dropped, including extra packets added by `PacketSentEvent`
-//! handlers, while the lease's own direct packets stay outside that path. Generic Track/Update
-//! packets record stateless ownership of their identifier (bounded at 1024 per connection) until
-//! a generic Untrack; lease admission rejects identifiers that collide with stateless ownership.
+//! A leased or pending-cleanup/queued-untrack identifier is reserved on that connection. Generic
+//! and raw player sends targeting it are refused or dropped, and waypoint extra packets added by
+//! `PacketSentEvent` handlers are dropped, while the lease's own direct packets stay outside that
+//! path. Generic Track/Update packets pre-reserve stateless ownership of their identifier (bounded
+//! at 1024 per connection) until a generic Untrack, with the final ownership transition applied
+//! only when the writer commits or rolls back the packet's actual output; lease admission rejects
+//! identifiers that collide with in-flight or committed stateless ownership.
 //!
 //! A cancelled guest call is not shown to be a prompt release in the retained case. The focused
 //! tests in this module use synthetic components, not the full `plugin` world or the exact

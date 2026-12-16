@@ -45,11 +45,13 @@ interface player-waypoint {
         /// queued immediately: the lease was already released, the connection is closed or no
         /// longer a current-version Java play connection, the packet could not be encoded, or the
         /// outbound buffer is full. Releasing is one-way: a false result still leaves the lease
-        /// released, so a later update or untrack is refused. When the outbound buffer was full,
-        /// the host retains a bounded pending untrack and retries it when outbound capacity
-        /// returns; a new track with the same identifier is refused while that cleanup is pending.
-        /// Delivery remains best effort; a queued untrack is not a delivery acknowledgement.
-        /// Dropping the handle releases the lease as well, with the same best-effort untrack.
+        /// released, so a later update or untrack is refused. The identifier remains reserved on
+        /// the connection until the writer commits the untrack output or drops it; a new track
+        /// with the same identifier is refused while cleanup or a queued untrack is pending.
+        /// When the outbound buffer was full, the host retains a bounded pending untrack and
+        /// retries it when outbound capacity returns. Delivery remains best effort; a queued
+        /// untrack is not a delivery acknowledgement. Dropping the handle releases the lease as
+        /// well, with the same best-effort untrack.
         untrack: async func() -> bool;
     }
 
@@ -106,13 +108,15 @@ interface player-waypoint {
     /// `PacketSentEvent` handler may replace or cancel it.
     ///
     /// Returns false when the player is not a Java player, the packet cannot be encoded, its
-    /// identifier is reserved by an active lease or pending cleanup on that connection, a new
-    /// stateless Track or Update would exceed the connection's 1024 distinct tracked stateless
-    /// identifiers, a `PacketSentEvent` handler cancels it, the connection is closed, or the
-    /// outbound buffer is full. Raw and generic player sends targeting a reserved identifier or
-    /// exceeding that stateless tracking bound are dropped. A stateless Track or Update records
-    /// ownership of its identifier so lease admission cannot collide with it; a stateless Untrack
-    /// releases that record.
+    /// identifier is reserved by an active lease or pending cleanup/queued untrack on that
+    /// connection, a new stateless Track or Update would exceed the connection's 1024 distinct
+    /// tracked stateless identifiers or 1024 pending waypoint transitions, a `PacketSentEvent`
+    /// handler cancels it, the connection is closed, or the outbound buffer is full. Raw and
+    /// generic player sends targeting a reserved identifier or exceeding those bounds are dropped.
+    /// A stateless Track or Update pre-reserves and records ownership of its identifier, and a
+    /// stateless Untrack releases it, when the writer commits or rolls back the packet's final
+    /// output; lease admission cannot collide with an in-flight or committed stateless waypoint.
+    /// Waypoint packets added as `PacketSentEvent` extras are dropped.
     ///
     /// Acceptance is not delivery. Bytes can still be lost if the connection closes or the process
     /// stops before the writer flushes them; there is no retry or acknowledgement. Delivery is

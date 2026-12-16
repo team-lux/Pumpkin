@@ -12,12 +12,12 @@ use wasmtime::Store;
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Func, Instance};
 
+use crate::plugin::WasmPlugin;
 use crate::{
     Plugin,
     pumpkin::plugin::{damage_types::DamageType, uuid::Uuid},
     state::PluginHostState,
 };
-use crate::plugin::WasmPlugin;
 
 const EXPORT: &str = "pumpkin:plugin/damage-admission@0.2.0";
 const ADMIT: &str = "admit-damage";

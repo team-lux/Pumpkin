@@ -2,10 +2,10 @@ use pumpkin_util::math::position::BlockPos;
 use wasmtime::component::Resource;
 
 use crate::{
-    state::PluginHostState,
     pumpkin::plugin::{
         common::BlockPos as WitBlockPos, loaded_blocks::Host, world::World as WitWorld,
     },
+    state::PluginHostState,
 };
 
 impl Host for PluginHostState {

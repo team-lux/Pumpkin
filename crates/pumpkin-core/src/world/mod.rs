@@ -7329,11 +7329,8 @@ impl World {
             };
             // Callbacks before the drop event: whatever it places here then no longer
             // meets the replaced-block callbacks, which break a partner half.
-            let change = self.replace_broken_block_state(
-                position,
-                flags,
-                Some((previous, replacement)),
-            );
+            let change =
+                self.replace_broken_block_state(position, flags, Some((previous, replacement)));
             if let Some(items) = rolled {
                 crate::block::emit_loot(self, position, items);
                 crate::block::drop_loot_experience(self, broken_block, position, &params);
@@ -9265,25 +9262,21 @@ impl World {
             if updates.len() == 1 {
                 let (position, state) = updates[0];
                 let packet = CBlockUpdate::new(position, VarInt(i32::from(state.as_u16())));
-                let recipients =
-                    players
-                        .iter()
-                        .filter(|player| watched(*player))
-                        .filter_map(|player| match player.client.as_ref() {
-                            ClientPlatform::Java(client) => Some(client),
-                            ClientPlatform::Bedrock(_) | ClientPlatform::SimulatedPlayer(_) => None,
-                        });
+                let recipients = players.iter().filter(|player| watched(player)).filter_map(
+                    |player| match player.client.as_ref() {
+                        ClientPlatform::Java(client) => Some(client),
+                        ClientPlatform::Bedrock(_) | ClientPlatform::SimulatedPlayer(_) => None,
+                    },
+                );
                 Self::broadcast_java_clients(&packet, recipients);
             } else {
                 let packet = CMultiBlockUpdate::new(updates);
-                let recipients =
-                    players
-                        .iter()
-                        .filter(|player| watched(*player))
-                        .filter_map(|player| match player.client.as_ref() {
-                            ClientPlatform::Java(client) => Some(client),
-                            ClientPlatform::Bedrock(_) | ClientPlatform::SimulatedPlayer(_) => None,
-                        });
+                let recipients = players.iter().filter(|player| watched(player)).filter_map(
+                    |player| match player.client.as_ref() {
+                        ClientPlatform::Java(client) => Some(client),
+                        ClientPlatform::Bedrock(_) | ClientPlatform::SimulatedPlayer(_) => None,
+                    },
+                );
                 Self::broadcast_java_clients(&packet, recipients);
             }
             return;
@@ -9292,14 +9285,13 @@ impl World {
         let server = self.server.upgrade();
         let mut bypass_clients = Vec::new();
         let mut hidden_clients = Vec::new();
-        for player in players.iter().filter(|player| watched(*player)) {
+        for player in players.iter().filter(|player| watched(player)) {
             let ClientPlatform::Java(client) = player.client.as_ref() else {
                 continue;
             };
-            let modifies = match server.as_deref() {
-                Some(server) => anti_xray.should_modify(server, player),
-                None => true,
-            };
+            let modifies = server
+                .as_deref()
+                .is_none_or(|server| anti_xray.should_modify(server, player));
             if modifies {
                 hidden_clients.push(client);
             } else {
@@ -9343,10 +9335,7 @@ impl World {
         if !anti_xray.is_hidden_at(&self.level, position, state) {
             return false;
         }
-        match server {
-            Some(server) => anti_xray.should_modify(server, player),
-            None => true,
-        }
+        server.is_none_or(|server| anti_xray.should_modify(server, player))
     }
 
     /// State safe to send to a Java viewer at `position`; hidden blocks are replaced by a
@@ -9399,10 +9388,9 @@ impl World {
                 .watched_section
                 .load()
                 .is_within_distance(chunk_pos.x, chunk_pos.y)
-                && match server.as_deref() {
-                    Some(server) => !anti_xray.should_modify(server, *player),
-                    None => false,
-                }
+                && server
+                    .as_deref()
+                    .is_some_and(|server| !anti_xray.should_modify(server, player))
         });
         Self::broadcast_java_players(packet, recipients);
     }

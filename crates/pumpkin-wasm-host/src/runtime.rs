@@ -383,7 +383,7 @@ impl HasData for WasiIoTable {
     type Data<'a> = &'a mut ResourceTable;
 }
 
-fn wasi_io_table(state: &mut PluginHostState) -> &mut ResourceTable {
+const fn wasi_io_table(state: &mut PluginHostState) -> &mut ResourceTable {
     &mut state.resource_table
 }
 

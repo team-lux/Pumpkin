@@ -157,6 +157,7 @@ struct WaypointLeaseRecord {
     owner: u64,
 }
 
+#[derive(Clone, Copy)]
 enum WaypointTransitionRecord {
     Stateless {
         identifier: Uuid,
@@ -181,7 +182,7 @@ pub(super) struct WaypointOutput {
 }
 
 impl WaypointOutput {
-    fn new(shared: Arc<WaypointShared>, transition: WaypointTransitionRecord) -> Self {
+    const fn new(shared: Arc<WaypointShared>, transition: WaypointTransitionRecord) -> Self {
         Self {
             shared,
             transition: Some(transition),
@@ -212,14 +213,17 @@ pub(super) struct WaypointRegistry {
 }
 
 impl WaypointRegistry {
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.leases.len()
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.leases.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn contains_key(&self, identifier: &Uuid) -> bool {
         self.leases.contains_key(identifier)
     }
@@ -245,7 +249,7 @@ impl WaypointRegistry {
             || self.stateless.len() < MAX_STATELESS_WAYPOINTS_PER_CONNECTION
     }
 
-    fn can_begin_transition(&self) -> bool {
+    const fn can_begin_transition(&self) -> bool {
         self.pending_transitions < MAX_PENDING_WAYPOINT_TRANSITIONS
     }
 
@@ -295,8 +299,7 @@ impl WaypointRegistry {
         committed: bool,
     ) {
         self.pending_transitions = self.pending_transitions.saturating_sub(1);
-        let mut remove = false;
-        if let Some(state) = self.stateless.get_mut(&identifier) {
+        let remove = if let Some(state) = self.stateless.get_mut(&identifier) {
             state.pending = state.pending.saturating_sub(1);
             if committed {
                 match operation {
@@ -304,8 +307,10 @@ impl WaypointRegistry {
                     WaypointOperation::Untrack => state.active = false,
                 }
             }
-            remove = state.pending == 0 && !state.active;
-        }
+            state.pending == 0 && !state.active
+        } else {
+            false
+        };
         if remove {
             self.stateless.remove(&identifier);
         }
@@ -738,16 +743,12 @@ impl JavaClient {
         packet: OutgoingPacket,
         packet_len: usize,
     ) -> bool {
-        if matches!(packet, OutgoingPacket::Flush) {
+        let OutgoingPacket::Data { data, .. } = &packet else {
             return self.queue_outgoing_raw(packet, packet_len);
-        }
+        };
         let gate = self.play_gate();
         let record = {
             let mut leases = self.waypoint_leases();
-            let data = match &packet {
-                OutgoingPacket::Data { data, .. } => data,
-                OutgoingPacket::Flush => unreachable!(),
-            };
             let active = self.version.load() == CURRENT_MC_VERSION
                 && self.connection_state.load() == ConnectionState::Play;
             if active {
@@ -756,14 +757,11 @@ impl JavaClient {
                 Ok(None)
             }
         }; // drop registry lock
-        let record = match record {
-            Ok(record) => record,
-            Err(()) => {
-                drop(gate);
-                decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.notify_capacity_released();
-                return false;
-            }
+        let Ok(record) = record else {
+            drop(gate);
+            decrement_pending_bytes(&self.pending_bytes, packet_len);
+            self.notify_capacity_released();
+            return false;
         };
         let waypoint = record.map(|record| WaypointOutput::new(Arc::clone(&self.waypoint), record));
         let queued = self.queue_outgoing_raw(packet.with_waypoint_output(waypoint), packet_len);

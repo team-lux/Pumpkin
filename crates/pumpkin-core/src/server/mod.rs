@@ -209,7 +209,7 @@ pub struct Server {
     local_console_command_bridge: std::sync::Mutex<Option<LocalConsoleCommandBridge>>,
 }
 
-fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
+const fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
     total.removed += next.removed;
     total.retained_with_item_data += next.retained_with_item_data;
     total.retained_uninspectable += next.retained_uninspectable;

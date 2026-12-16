@@ -829,6 +829,8 @@ impl BlockRegistry {
                 .to_state_id(placed_block);
         }
 
+        // Keeps the break permits alive until placement finishes.
+        #[allow(clippy::collection_is_never_read)]
         let mut placement_permits = Vec::new();
         if let Some(behaviour) = self.get_pumpkin_block(placed_block.id) {
             let mut footprint =

@@ -51,6 +51,7 @@
 
 use std::sync::Arc;
 
+use crate::state::{FromResource, ResourceCapacity, ResourceCapacityReservation};
 use pumpkin_core::net::ClientPlatform;
 use pumpkin_core::net::java::{
     WaypointLease as CoreWaypointLease, WaypointLeaseError as CoreWaypointLeaseError,
@@ -61,9 +62,6 @@ use pumpkin_protocol::java::client::play::{
     CWaypoint as ProtocolWaypoint, TrackedWaypoint, WaypointIcon, WaypointOperation, WaypointTarget,
 };
 use pumpkin_util::version::JavaMinecraftVersion;
-use crate::state::{
-    FromResource, ResourceCapacity, ResourceCapacityReservation,
-};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
 use crate::{
@@ -162,6 +160,7 @@ fn commit_lease_with_capacity_for_owner(
     })
 }
 
+#[cfg(test)]
 fn commit_lease_with_capacity(
     client: &Arc<ClientPlatform>,
     capacity: &Arc<ResourceCapacity>,
@@ -193,7 +192,7 @@ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
         icon: Option<WitWaypointIcon>,
         target: WitTarget,
     ) -> wasmtime::Result<Result<Resource<WitWaypointLease>, String>> {
-        track_waypoint_impl(accessor, player, None, icon, target).await
+        track_waypoint_impl(accessor, &player, None, icon, target)
     }
 
     #[allow(clippy::unused_async)]
@@ -208,7 +207,7 @@ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
         if identifier.is_nil() {
             return Ok(Err("waypoint identifier must not be nil".to_string()));
         }
-        track_waypoint_impl(accessor, player, Some(identifier), icon, target).await
+        track_waypoint_impl(accessor, &player, Some(identifier), icon, target)
     }
 
     async fn try_send_waypoint(
@@ -235,14 +234,14 @@ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
     }
 }
 
-async fn track_waypoint_impl(
+fn track_waypoint_impl(
     accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
-    player: Resource<WitJavaPlayer>,
+    player: &Resource<WitJavaPlayer>,
     identifier: Option<uuid::Uuid>,
     icon: Option<WitWaypointIcon>,
     target: WitTarget,
 ) -> wasmtime::Result<Result<Resource<WitWaypointLease>, String>> {
-    let player = accessor.get_res(&player)?;
+    let player = accessor.get_res(player)?;
     let Some(java) = player.client.java() else {
         return Ok(Err("player is not a Java player".to_string()));
     };
@@ -790,12 +789,12 @@ mod cancellation_tests {
 mod store_limit_tests {
     use std::sync::{Arc, Weak};
 
+    use crate::state::ResourceCapacity;
     use bytes::Bytes;
     use pumpkin_core::net::java::JavaClient;
     use pumpkin_core::net::java::pending::PendingConnection;
     use pumpkin_core::net::{ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig};
     use pumpkin_protocol::ConnectionState;
-    use crate::state::ResourceCapacity;
 
     use super::{LeaseAdmissionError, commit_lease_with_capacity};
 

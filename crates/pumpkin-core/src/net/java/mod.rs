@@ -898,6 +898,7 @@ impl JavaClient {
 
     /// Keep a projectile's motion and power in one writer turn. A plugin can
     /// replace the viewer during either event, invalidating both packets.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn enqueue_entity_packets(
         &self,
         data: Bytes,
@@ -1175,7 +1176,11 @@ impl JavaClient {
 
     /// Queues without checking lease reservations. Used by lease-owned packets and by
     /// [`Self::queue_outgoing`] after its generic-path check.
-    pub(super) fn queue_outgoing_raw(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
+    pub(in crate::net::java) fn queue_outgoing_raw(
+        &self,
+        packet: OutgoingPacket,
+        packet_len: usize,
+    ) -> bool {
         if self.outgoing_packet_queue_send.send(packet).is_ok() {
             return true;
         }

@@ -152,9 +152,7 @@ pub fn get_in_flow_down_distance_iterative<T: FlowingFluid + Sync + ?Sized>(
 
             let next_state = world.get_block_state(&next_pos);
             let next_block = Block::from_state_id(next_state.id);
-            if !physics::can_be_replaced(next_block)
-                || world.is_in_protected_region(&next_pos)
-            {
+            if !physics::can_be_replaced(next_block) || world.is_in_protected_region(&next_pos) {
                 continue;
             }
 

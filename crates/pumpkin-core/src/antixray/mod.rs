@@ -298,10 +298,14 @@ impl AntiXray {
     pub fn client_state_for(&self, position: BlockPos) -> BlockStateId {
         self.get_preset_block_states(position.0.y >> 4)
             .and_then(|presets| presets.first().copied())
-            .unwrap_or_else(|| match self.dimension {
-                Dimension::THE_NETHER => Block::NETHERRACK.default_state.id,
-                Dimension::THE_END => Block::END_STONE.default_state.id,
-                _ => Block::STONE.default_state.id,
+            .unwrap_or_else(|| {
+                if self.dimension == Dimension::THE_NETHER {
+                    Block::NETHERRACK.default_state.id
+                } else if self.dimension == Dimension::THE_END {
+                    Block::END_STONE.default_state.id
+                } else {
+                    Block::STONE.default_state.id
+                }
             })
     }
 

@@ -328,7 +328,8 @@ impl JavaClient {
     fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {
         let real_state_id = world.get_block_state_id(&position);
         let player = self.player.load_full();
-        let synced_state_id = player.as_ref().map_or(real_state_id, |player| {
+        let player = player.as_ref().as_ref();
+        let synced_state_id = player.map_or(real_state_id, |player| {
             world.visible_block_state_for_player(player, position, real_state_id)
         });
         self.try_send_packet(&CBlockUpdate::new(
@@ -339,7 +340,7 @@ impl JavaClient {
         // it empty (sign text, banner patterns, skull profile... vanish). Re-send its data after
         // the block-change ACK so the client applies it to the restored block. Hidden blocks were
         // replaced by a filler state above, so they have no client-visible entity to resync.
-        let visible = player.as_ref().is_none_or(|player| {
+        let visible = player.is_none_or(|player| {
             let server = world.server.upgrade();
             world.block_entity_visible_to_player(server.as_deref(), player, position, real_state_id)
         });

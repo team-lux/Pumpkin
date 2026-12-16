@@ -680,8 +680,6 @@ pub async fn on_load(
     let waypoint_lease_store_limit = crate::player_waypoint::resolve_store_lease_limit(
         plugin_config.waypoint_leases_per_store,
         plugin_override.and_then(|limit| limit.waypoint_leases_per_store),
-        plugin_config.waypoint_leases_per_connection,
-        context.server.advanced_config.networking.java.max_players,
     );
     let wasi_ctx = builder.build();
     let server = context.server.clone();

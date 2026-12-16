@@ -24,9 +24,9 @@
 //!
 //! Closing is not a synchronization point with the direct queue. A lease operation that passed
 //! the close check can still commit one packet, and `close` does not clear the registry. Records
-//! are bounded per connection by the configured limit (default 64) and by the host's per-store
-//! limit, and are removed by lease release, lease drop, or `JavaClient` drop. They are not a
-//! permanent leak.
+//! are bounded per connection by the configured limit (default 64, supported maximum 1024) and by
+//! the host's per-store limit, and are removed by lease release, lease drop, or `JavaClient` drop.
+//! They are not a permanent leak.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -56,6 +56,13 @@ use crate::net::{ClientPlatform, decrement_pending_bytes};
 /// `plugins.waypoint_leases_per_connection` setting overrides this default per connection;
 /// omitted or zero uses this value.
 pub const MAX_WAYPOINT_LEASES_PER_CONNECTION: usize = 64;
+
+/// Hard supported maximum for the configured per-connection lease limit.
+///
+/// Matches the per-connection stateless identifier and pending transition bounds so linear
+/// registry scans and transition bookkeeping stay bounded to the same finite size. Configured
+/// values above this are clamped to it.
+pub const MAX_SUPPORTED_WAYPOINT_LEASES_PER_CONNECTION: usize = 1024;
 
 /// Most stateless/generic waypoint identifiers one connection tracks for collision checks.
 ///
@@ -554,6 +561,9 @@ pub enum WaypointLeaseError {
     LimitReached,
     /// The connection is closed, outside Play, or refused the packet.
     NotQueued,
+    /// The connection already has its bounded waypoint transitions in flight; retry after queued
+    /// packets are written or dropped.
+    TransitionLimitReached,
 }
 
 /// A tracked waypoint whose identifier the host keeps for one connection and owner.
@@ -765,12 +775,14 @@ impl JavaClient {
     }
 
     /// Applies the server-wide per-connection lease limit before leases can be admitted.
-    /// Omitted, zero, or unconvertible values keep the built-in default.
+    /// Omitted, zero, or unconvertible values keep the built-in default; positive values above
+    /// [`MAX_SUPPORTED_WAYPOINT_LEASES_PER_CONNECTION`] are clamped to the supported maximum.
     pub(crate) fn configure_waypoint_lease_limit(&self, configured: Option<u32>) {
         let limit = configured
             .filter(|limit| *limit > 0)
             .and_then(|limit| usize::try_from(limit).ok())
-            .unwrap_or(MAX_WAYPOINT_LEASES_PER_CONNECTION);
+            .unwrap_or(MAX_WAYPOINT_LEASES_PER_CONNECTION)
+            .min(MAX_SUPPORTED_WAYPOINT_LEASES_PER_CONNECTION);
         self.waypoint.set_lease_limit(limit);
     }
 
@@ -850,11 +862,17 @@ impl JavaClient {
                 self.drain_pending_waypoint_untracks_locked();
                 return Err(WaypointLeaseError::LimitReached);
             }
-            if !leases.can_begin_transition() || !self.accepts_waypoint_lease() {
+            if !self.accepts_waypoint_lease() {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
                 self.drain_pending_waypoint_untracks_locked();
                 return Err(WaypointLeaseError::NotQueued);
+            }
+            if !leases.can_begin_transition() {
+                drop(leases);
+                decrement_pending_bytes(&self.pending_bytes, packet_len);
+                self.drain_pending_waypoint_untracks_locked();
+                return Err(WaypointLeaseError::TransitionLimitReached);
             }
             leases
                 .leases

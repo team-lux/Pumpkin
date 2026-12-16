@@ -34,12 +34,13 @@
 //! is held. The exact production WIT handoff is not verified; if the resource is retained, cleanup
 //! waits for store teardown, and if it is not, normal resource drop performs cleanup. Dropping a
 //! handle the guest received and explicit `untrack` are the prompt paths. The host registry is
-//! bounded by configured limits: by default 64 active-or-pending leases per connection and
-//! `max(256, max_players * effective per-connection limit)` retained lease resources per plugin
-//! store, or 256 when `max_players` is 0 or the product does not fit; positive server or per-plugin
-//! configuration overrides those defaults. Reaching the connection bound returns a connection-limit
-//! error, while reaching the store bound returns a store-limit error before any lease or queue
-//! commit is created, so repeated cancellation and reconnects stay bounded.
+//! bounded by configured limits: by default 64 active-or-pending leases per connection and a
+//! capped 256 retained lease resources per plugin store. Positive server or per-plugin
+//! configuration overrides those defaults; connection values are clamped to the supported maximum
+//! of 1024, and store overrides are trusted operator choices. Reaching the connection bound
+//! returns a connection-limit error, reaching the store bound returns a store-limit error before
+//! any lease or queue commit is created, and exceeding the 1024 bounded in-flight waypoint
+//! transitions returns a retryable transition-limit error after queued packets drain.
 //!
 //! Closing a connection does not clear records immediately and is not a barrier with the direct
 //! queue; a lease operation that passed the close check can still queue one packet.

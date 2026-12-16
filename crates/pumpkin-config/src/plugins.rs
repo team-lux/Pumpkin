@@ -62,18 +62,19 @@ pub struct PluginsConfig {
     /// Maximum active-or-pending Java waypoint leases one connection may hold, shared by every
     /// plugin store on that connection.
     ///
-    /// Omitted or 0 uses the built-in default (64). Set this at least as high as the number of
-    /// tracked cores one viewer may need. This setting is server-wide; per-plugin overrides cannot
-    /// change a shared connection bound.
+    /// Omitted or 0 uses the built-in default (64). Positive values are clamped to the supported
+    /// maximum of 1024, matching the per-connection stateless waypoint and pending-transition
+    /// bounds. Set this at least as high as the number of tracked cores one viewer may need. This
+    /// setting is server-wide; per-plugin overrides cannot change a shared connection bound.
     #[toml(default = Self::default().waypoint_leases_per_connection)]
     pub waypoint_leases_per_connection: Option<u32>,
     /// Maximum waypoint-lease resources one plugin store may retain.
     ///
     /// This also covers resources retained by cancelled calls until store teardown. Omitted or 0
-    /// uses a server-derived default: `max(256, max_players * effective connection limit)`, or 256
-    /// when `max_players` is 0 (unlimited) or the product does not fit this platform. A per-plugin
-    /// override takes precedence over this global value. Explicit values are trusted operator
-    /// configuration and bound host resource use for that store.
+    /// uses the capped default of 256 retained resources. An explicit positive value is trusted
+    /// operator configuration that bounds host resource use for that store; choose it to cover the
+    /// configured maximum players and cores per viewer with headroom for retained cleanup handles.
+    /// A per-plugin override takes precedence over this global value.
     #[toml(default = Self::default().waypoint_leases_per_store)]
     pub waypoint_leases_per_store: Option<u32>,
 }
@@ -129,8 +130,8 @@ pub struct PluginOverride {
     /// Maximum waypoint-lease resources this plugin's store may retain.
     ///
     /// Overrides the global `waypoint_leases_per_store` value. Omitted or 0 falls back to the
-    /// global value, then to the server-derived default. This does not change the shared
-    /// per-connection bound; `waypoint_leases_per_connection` is server-wide.
+    /// global value, then to the capped default of 256 retained resources. This does not change
+    /// the shared per-connection bound; `waypoint_leases_per_connection` is server-wide.
     #[toml(default = Self::default().waypoint_leases_per_store)]
     pub waypoint_leases_per_store: Option<u32>,
 }

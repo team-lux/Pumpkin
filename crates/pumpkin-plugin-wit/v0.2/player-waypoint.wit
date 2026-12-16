@@ -23,13 +23,13 @@ interface player-waypoint {
     /// requesting plugin store is recorded as the owner of the lease.
     ///
     /// The host enforces configured per-connection and per-store lease limits. The built-in
-    /// connection default is 64 active-or-pending leases; the built-in store default is
-    /// `max(256, max_players * effective per-connection limit)`, or 256 when the server's
-    /// `max_players` is 0 or the product does not fit. Explicit positive server or per-plugin
-    /// configuration overrides these defaults. Active records and pending cleanup untracks share
-    /// the connection bound. The host reserves a store slot before queueing the track and holds
-    /// it until the resource is dropped or the store is torn down, so any retained resource still
-    /// counts. A resource
+    /// connection default is 64 active-or-pending leases and configured positive values are
+    /// clamped to the supported maximum of 1024; the built-in store default is a capped 256
+    /// retained resources. A trusted operator may set explicit positive connection or store
+    /// values, with per-plugin store overrides taking precedence over the global store value.
+    /// Active records and pending cleanup untracks share the connection bound. The host reserves a
+    /// store slot before queueing the track and holds it until the resource is dropped or the store
+    /// is torn down, so any retained resource still counts. A resource
     /// retained in the store is removed at store teardown; whether a cancelled production call
     /// leaves one is not verified here. Closing a connection neither clears the connection's
     /// records immediately nor acts as a barrier with the direct queue: a lease operation that
@@ -47,15 +47,16 @@ interface player-waypoint {
         ///
         /// Returns true only when the untrack was queued immediately. False means it was not
         /// queued immediately: the lease was already released, the connection is closed or no
-        /// longer a current-version Java play connection, the packet could not be encoded, or the
-        /// outbound buffer is full. Releasing is one-way: a false result still leaves the lease
-        /// released, so a later update or untrack is refused. The identifier remains reserved on
-        /// the connection until the writer commits the untrack output or drops it; a new track
-        /// with the same identifier is refused while cleanup or a queued untrack is pending.
-        /// When the outbound buffer was full, the host retains a bounded pending untrack and
-        /// retries it when outbound capacity returns. Delivery remains best effort; a queued
-        /// untrack is not a delivery acknowledgement. Dropping the handle releases the lease as
-        /// well, with the same best-effort untrack.
+        /// longer a current-version Java play connection, the packet could not be encoded, the
+        /// outbound buffer is full, or the connection's bounded waypoint transitions are in
+        /// flight. Releasing is one-way: a false result still leaves the lease released, so a
+        /// later update or untrack is refused. The identifier remains reserved on the connection
+        /// until the writer commits the untrack output or drops it; a new track with the same
+        /// identifier is refused while cleanup or a queued untrack is pending. When the outbound
+        /// buffer or transition bound prevented immediate queueing, the host retains a bounded
+        /// pending untrack and retries it when capacity or a transition slot returns. Delivery
+        /// remains best effort; a queued untrack is not a delivery acknowledgement. Dropping the
+        /// handle releases the lease as well, with the same best-effort untrack.
         untrack: async func() -> bool;
     }
 
@@ -76,9 +77,10 @@ interface player-waypoint {
     ///
     /// Returns an error when the player is not a Java play connection on the current protocol
     /// version, when the connection or the plugin store already holds its configured maximum
-    /// number of leases, when the connection is closed, or when the outbound buffer is full. A
-    /// rejected admission creates no lease and consumes no queue slot or store reservation.
-    /// Waypoint
+    /// number of leases, when the connection's bounded waypoint transitions are in flight (a
+    /// retryable condition after queued packets are written or dropped), when the connection is
+    /// closed, or when the outbound buffer is full. A rejected admission creates no lease and
+    /// consumes no queue slot or store reservation. Waypoint
     /// leases are Java-only; another call must be made after a reconnect because leases do not
     /// survive it. Cleanup is prompt when the returned handle is dropped or explicitly untracked;
     /// a cancelled call can leave the handle to store teardown. A full outbound queue during
@@ -99,8 +101,9 @@ interface player-waypoint {
     /// including packets a `PacketSentEvent` handler would add.
     ///
     /// Bounds and cleanup are the same as `track-waypoint`: configured active-or-pending lease
-    /// limits per connection and per plugin store, Java current-version Play only, and the outbound
-    /// queue is never exceeded. A failed or full queue result is not
+    /// limits per connection (positive values clamped to 1024) and per plugin store (default 256
+    /// unless explicitly overridden), Java current-version Play only, and the outbound queue is
+    /// never exceeded. A failed or full queue result is not
     /// delivery, and cleanup on a full queue is retried best effort from a bounded pending record
     /// when the outbound writer releases capacity or another send path runs.
     track-waypoint-with-id: async func(player: borrow<java-player>, identifier: uuid, icon: option<waypoint-icon>, target: waypoint-target) -> result<waypoint-lease, string>;
@@ -116,8 +119,9 @@ interface player-waypoint {
     /// Returns false when the player is not a Java player, the packet cannot be encoded, its
     /// identifier is reserved by an active lease or pending cleanup/queued untrack on that
     /// connection, a new stateless Track or Update would exceed the connection's 1024 distinct
-    /// tracked stateless identifiers or 1024 pending waypoint transitions, a `PacketSentEvent`
-    /// handler cancels it, the connection is closed, or the outbound buffer is full. Raw and
+    /// tracked stateless identifiers or 1024 pending waypoint transitions (retryable after queued
+    /// packets are written or dropped), a `PacketSentEvent` handler cancels it, the connection is
+    /// closed, or the outbound buffer is full. Raw and
     /// generic player sends targeting a reserved identifier or exceeding those bounds are dropped.
     /// A stateless Track or Update pre-reserves and records ownership of its identifier, and a
     /// stateless Untrack releases it, when the writer commits or rolls back the packet's final

@@ -131,6 +131,27 @@ struct SavedLeashHolder {
     uuid: Uuid,
 }
 
+/// Active host-owned transient glow leases on one entity.
+///
+/// Lease tokens are never reused, so a lease dropped after its entity was removed
+/// or after its token was cleared cannot release a newer lease on the same entity.
+#[derive(Default)]
+struct TransientGlowState {
+    next_token: u64,
+    leases: HashSet<u64>,
+}
+
+impl TransientGlowState {
+    fn allocate(&mut self) -> u64 {
+        loop {
+            self.next_token = self.next_token.wrapping_add(1);
+            if self.next_token != 0 && self.leases.insert(self.next_token) {
+                return self.next_token;
+            }
+        }
+    }
+}
+
 const LEASH_RESTORE_TIMEOUT: i32 = 100;
 
 /// The maximum number of scoreboard tags an entity can carry, matching Vanilla.
@@ -1790,6 +1811,8 @@ pub struct Entity {
     pub glowing: AtomicBool,
     pub has_glowing_tag: AtomicBool,
     pub glowing_from_effect: AtomicBool,
+    /// Serializes glowing source changes and holds active transient glow lease tokens.
+    transient_glow: std::sync::Mutex<TransientGlowState>,
     /// Indicates whether the entity is flying due to a fall
     pub fall_flying: AtomicBool,
     /// The entity's current velocity vector, aka knockback
@@ -2178,6 +2201,7 @@ impl Entity {
             glowing: AtomicBool::new(false),
             has_glowing_tag: AtomicBool::new(false),
             glowing_from_effect: AtomicBool::new(false),
+            transient_glow: std::sync::Mutex::new(TransientGlowState::default()),
             world: ArcSwap::new(world),
             sprinting: AtomicBool::new(false),
             fall_flying: AtomicBool::new(false),
@@ -4629,18 +4653,55 @@ impl Entity {
     }
 
     pub fn set_glowing(&self, glowing: bool) {
+        let state = self.lock_transient_glow();
         self.has_glowing_tag.store(glowing, Ordering::Relaxed);
-        self.update_glowing_flag();
+        self.update_glowing_flag_locked(&state);
     }
 
     pub fn set_glowing_from_effect(&self, glowing: bool) {
+        let state = self.lock_transient_glow();
         self.glowing_from_effect.store(glowing, Ordering::Relaxed);
-        self.update_glowing_flag();
+        self.update_glowing_flag_locked(&state);
     }
 
-    fn update_glowing_flag(&self) {
+    /// Acquires one transient glow lease, or returns none when the entity is removed.
+    pub fn acquire_glow_lease(&self) -> Option<u64> {
+        let mut state = self.lock_transient_glow();
+        if self.is_removed() || self.removed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let token = state.allocate();
+        self.update_glowing_flag_locked(&state);
+        Some(token)
+    }
+
+    /// Releases one transient glow lease. Releasing an inactive token does nothing.
+    pub fn release_glow_lease(&self, token: u64) {
+        let mut state = self.lock_transient_glow();
+        if state.leases.remove(&token) {
+            self.update_glowing_flag_locked(&state);
+        }
+    }
+
+    /// Drops every transient glow lease, for example when the entity is removed.
+    pub fn clear_glow_leases(&self) {
+        let mut state = self.lock_transient_glow();
+        if !state.leases.is_empty() {
+            state.leases.clear();
+            self.update_glowing_flag_locked(&state);
+        }
+    }
+
+    fn lock_transient_glow(&self) -> std::sync::MutexGuard<'_, TransientGlowState> {
+        self.transient_glow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update_glowing_flag_locked(&self, state: &TransientGlowState) {
         let glowing = self.has_glowing_tag.load(Ordering::Relaxed)
-            || self.glowing_from_effect.load(Ordering::Relaxed);
+            || self.glowing_from_effect.load(Ordering::Relaxed)
+            || !state.leases.is_empty();
         if self.glowing.load(Ordering::Relaxed) != glowing {
             self.glowing.store(glowing, Ordering::Relaxed);
             self.set_flag(Flag::Glowing, glowing);
@@ -5410,6 +5471,7 @@ impl Entity {
             return None;
         }
         self.removed.store(true, Ordering::Release);
+        self.clear_glow_leases();
 
         let yaw_delta = yaw.map(|y| y - self.yaw.load());
 

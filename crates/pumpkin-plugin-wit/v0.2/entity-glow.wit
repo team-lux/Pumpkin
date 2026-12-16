@@ -1,0 +1,36 @@
+package pumpkin:plugin@0.2.0;
+
+/// Host-owned transient glowing for players and entities.
+///
+/// A lease marks one entity as glowing for as long as the handle is held. It is
+/// independent of the entity's persistent `Glowing` NBT flag and of the Glowing
+/// status effect: acquiring or releasing a lease never changes either source, and
+/// the entity stays glowing while any other source remains active.
+///
+/// Leases can overlap on the same entity, including across plugin stores. The host
+/// tracks each lease separately and keeps the entity glowing until the last active
+/// lease is released. Entity NBT does not include lease state; saving an entity
+/// while it is glowing only through a lease does not write `Glowing`, and loading
+/// an entity starts with no leases.
+///
+/// Entity removal clears that entity's transient leases. This covers player
+/// disconnects and chunk or world unloads, so a lease held across one of those
+/// events does not keep a removed or reloaded entity glowing. Tearing down the
+/// plugin store drops its retained lease resources and releases their leases too.
+/// Acquiring a lease is synchronous, so cancellation cannot leave a partially
+/// acquired lease; a failed attempt leaves the entity unchanged.
+interface entity-glow {
+    use %world.{entity};
+
+    /// A transient glow lease on one entity.
+    resource glow-lease;
+
+    /// Acquires a transient glow lease for `target`.
+    ///
+    /// Returns an error when `target` is already removed. Otherwise the entity
+    /// glows through the normal entity glowing metadata flag until this lease is
+    /// released or the entity is removed. Dropping the handle releases only this
+    /// lease; other overlapping leases and the persistent or potion sources keep
+    /// their own effect. The host does not persist any lease state.
+    acquire-glow-lease: func(target: borrow<entity>) -> result<glow-lease, string>;
+}

@@ -6522,6 +6522,7 @@ impl World {
         }
         entity.on_remove(RemovalReason::Discarded);
         base_entity.removed.store(true, Ordering::Release);
+        base_entity.clear_glow_leases();
 
         if let Some(vehicle) = base_entity.get_vehicle() {
             vehicle
@@ -6644,6 +6645,7 @@ impl World {
                 {
                     base.removed.store(true, Ordering::Release);
                 }
+                base.clear_glow_leases();
                 true
             });
             if !removed {
@@ -6665,6 +6667,7 @@ impl World {
             {
                 base.removed.store(true, Ordering::Release);
             }
+            base.clear_glow_leases();
             self.entity_tracker.remove_entity(entity.as_ref(), self);
             self.spawn_state.load().remove_entity(self, entity.as_ref());
             if let Some(mob) = entity.get_mob() {

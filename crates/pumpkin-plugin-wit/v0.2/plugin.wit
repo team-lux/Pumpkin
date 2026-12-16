@@ -44,6 +44,8 @@ world plugin {
     import core-slime;
     /// Provides entity types and manipulation.
     import entity;
+    /// Provides host-owned transient entity glow leases.
+    import entity-glow;
     /// Provides boss bar creation and management.
     import boss-bar;
     /// Provides Bedrock custom forms.

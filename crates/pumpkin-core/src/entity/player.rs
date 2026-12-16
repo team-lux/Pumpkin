@@ -1700,6 +1700,7 @@ impl Player {
         {
             entity.removed.store(true, Ordering::Release);
         }
+        entity.clear_glow_leases();
 
         if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             return;

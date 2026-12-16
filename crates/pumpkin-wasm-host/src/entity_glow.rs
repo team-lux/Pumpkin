@@ -8,8 +8,11 @@
 //! retained lease handle. Each store reserves one quota slot before acquiring a
 //! lease or allocating its resource and keeps that reservation in the resource, so
 //! retained handles stay bounded and teardown releases both the lease and the slot.
-//! Entity removal clears its leases, and dropping the store's resource table
-//! releases any retained handle through its destructor.
+//! The quota defaults to 256 retained resources and comes from a positive
+//! per-plugin `glow_leases_per_store` override, then global
+//! `plugins.glow_leases_per_store`, otherwise the default. Entity removal clears
+//! its leases, and dropping the store's resource table releases any retained
+//! handle through its destructor.
 
 use std::sync::{Arc, Weak};
 
@@ -24,8 +27,28 @@ use crate::{
     state::{PluginHostState, ResourceCapacity, ResourceCapacityReservation},
 };
 
-/// Capped default for glow-lease resources one plugin store may retain.
+/// Default for glow-lease resources one plugin store may retain.
 pub const DEFAULT_GLOW_LEASES_PER_STORE: usize = 256;
+
+fn positive_limit(limit: Option<u32>) -> Option<usize> {
+    limit
+        .filter(|limit| *limit > 0)
+        .and_then(|limit| usize::try_from(limit).ok())
+}
+
+/// Resolves the per-store glow-lease capacity from plugin configuration.
+///
+/// A positive per-plugin override wins over the global setting; otherwise the default of 256
+/// retained resources applies. Omitted, zero, or unconvertible values use that default. Explicit
+/// positive values are trusted operator configuration.
+pub(crate) fn resolve_store_lease_limit(
+    configured_global: Option<u32>,
+    configured_override: Option<u32>,
+) -> usize {
+    positive_limit(configured_override)
+        .or_else(|| positive_limit(configured_global))
+        .unwrap_or(DEFAULT_GLOW_LEASES_PER_STORE)
+}
 
 struct GlowLeaseResource {
     entity: Weak<dyn EntityBase>,
@@ -52,9 +75,10 @@ impl Host for PluginHostState {
                 .get_or_init(|| Arc::new(ResourceCapacity::new(DEFAULT_GLOW_LEASES_PER_STORE))),
         );
         let Some(reservation) = capacity.try_reserve() else {
-            return Ok(Err(
-                "glow lease limit for this plugin store reached".to_string()
-            ));
+            return Ok(Err(format!(
+                "glow lease limit for this plugin store reached (limit {}); drop a lease or raise plugins.glow_leases_per_store",
+                capacity.limit()
+            )));
         };
         let Some(token) = entity.get_entity().acquire_glow_lease() else {
             return Ok(Err("entity is removed".to_string()));

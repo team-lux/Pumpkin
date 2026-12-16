@@ -77,6 +77,15 @@ pub struct PluginsConfig {
     /// A per-plugin override takes precedence over this global value.
     #[toml(default = Self::default().waypoint_leases_per_store)]
     pub waypoint_leases_per_store: Option<u32>,
+    /// Maximum transient glow-lease resources one plugin store may retain.
+    ///
+    /// This covers active and retained glow-lease handles until store teardown. Omitted or 0
+    /// uses the default of 256 retained resources. An explicit positive value is trusted
+    /// operator configuration that bounds host resource use for that store; choose it to cover
+    /// the configured maximum players and entities with headroom for retained handles. A
+    /// per-plugin override takes precedence over this global value.
+    #[toml(default = Self::default().glow_leases_per_store)]
+    pub glow_leases_per_store: Option<u32>,
 }
 
 impl Default for PluginsConfig {
@@ -95,6 +104,7 @@ impl Default for PluginsConfig {
             verify_signatures: true,
             waypoint_leases_per_connection: None,
             waypoint_leases_per_store: None,
+            glow_leases_per_store: None,
         }
     }
 }
@@ -134,6 +144,14 @@ pub struct PluginOverride {
     /// the shared per-connection bound; `waypoint_leases_per_connection` is server-wide.
     #[toml(default = Self::default().waypoint_leases_per_store)]
     pub waypoint_leases_per_store: Option<u32>,
+    /// Maximum transient glow-lease resources this plugin's store may retain.
+    ///
+    /// Overrides the global `glow_leases_per_store` value. Omitted or 0 falls back to the
+    /// global value, then to the default of 256 retained resources. Positive values are trusted
+    /// operator configuration that bounds host resource use for this store; choose them to
+    /// cover the configured maximum players and entities with headroom for retained handles.
+    #[toml(default = Self::default().glow_leases_per_store)]
+    pub glow_leases_per_store: Option<u32>,
 }
 
 impl Default for PluginOverride {
@@ -147,6 +165,7 @@ impl Default for PluginOverride {
             loopback_only: None,
             environment: HashMap::new(),
             waypoint_leases_per_store: None,
+            glow_leases_per_store: None,
         }
     }
 }

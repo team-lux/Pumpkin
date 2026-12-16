@@ -681,6 +681,10 @@ pub async fn on_load(
         plugin_config.waypoint_leases_per_store,
         plugin_override.and_then(|limit| limit.waypoint_leases_per_store),
     );
+    let glow_lease_store_limit = crate::entity_glow::resolve_store_lease_limit(
+        plugin_config.glow_leases_per_store,
+        plugin_override.and_then(|limit| limit.glow_leases_per_store),
+    );
     let wasi_ctx = builder.build();
     let server = context.server.clone();
     let name = metadata.name.clone();
@@ -708,6 +712,10 @@ pub async fn on_load(
                         .data_mut()
                         .waypoint_lease_capacity
                         .set(Arc::new(ResourceCapacity::new(waypoint_lease_store_limit)));
+                    let _ = store
+                        .data_mut()
+                        .glow_lease_capacity
+                        .set(Arc::new(ResourceCapacity::new(glow_lease_store_limit)));
                 });
 
                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;

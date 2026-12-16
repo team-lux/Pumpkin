@@ -74,8 +74,6 @@ impl JavaClient {
             );
 
             'after: {
-                info!("<chat> {}: {}", gameprofile.name, event.message);
-
                 let config = &server.advanced_config;
 
                 let message = match seasonal_events::modify_chat_message(&event.message, config) {
@@ -88,6 +86,25 @@ impl JavaClient {
                     &gameprofile.name,
                     &message,
                 );
+
+                // `AsyncPlayerChatEvent` exposes the final formatted component
+                // to plugins. A plugin may replace `format` with its own styled
+                // component while leaving the raw `message` intact for logs and
+                // management publication. The raw message stays authoritative
+                // in both secure and unsigned modes; cancelling drops the
+                // broadcast and its log line.
+                let mut format_event = crate::plugin::api::events::player::async_player_chat::AsyncPlayerChatEvent {
+                    player: player.clone(),
+                    message: message.clone(),
+                    format: decorated_message,
+                    cancelled: false,
+                };
+                format_event = server.plugin_manager.fire(server, format_event).await;
+                if format_event.cancelled {
+                    return;
+                }
+                info!("<chat> {}: {}", gameprofile.name, event.message);
+                let decorated_message = format_event.format;
 
                 let entity = &player.get_entity();
                 let world = entity.world.load_full();

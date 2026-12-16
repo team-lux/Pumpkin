@@ -466,21 +466,16 @@ impl WaypointShared {
             sender,
             pending_bytes,
             close_token,
-            None,
         );
     }
 
-    /// Returns whether `target` was queued by this drain call. The result is based on the enqueue
-    /// outcome itself, not on pending state a writer may commit concurrently.
     fn drain_pending_waypoint_untracks_locked(
         shared: &Arc<Self>,
         accepts: bool,
         sender: &UnboundedSender<OutgoingPacket>,
         pending_bytes: &AtomicUsize,
         close_token: &CancellationToken,
-        target: Option<Uuid>,
-    ) -> bool {
-        let mut target_queued = false;
+    ) {
         loop {
             let next = {
                 let mut leases = shared.leases();
@@ -489,7 +484,7 @@ impl WaypointShared {
                         .pending_untracks
                         .retain(|pending| pending.state == PendingUntrackState::Queued);
                     shared.has_pending_untracks.store(false, Ordering::Release);
-                    return target_queued;
+                    return;
                 }
                 let Some(pos) = leases
                     .pending_untracks
@@ -497,15 +492,15 @@ impl WaypointShared {
                     .position(|pending| pending.state == PendingUntrackState::Pending)
                 else {
                     shared.has_pending_untracks.store(false, Ordering::Release);
-                    return target_queued;
+                    return;
                 };
                 if !leases.can_begin_transition() {
-                    return target_queued;
+                    return;
                 }
                 let identifier = leases.pending_untracks[pos].identifier;
                 let packet = leases.pending_untracks[pos].packet.clone();
                 let Some(packet_len) = try_reserve_bytes(pending_bytes, packet.len()) else {
-                    return target_queued;
+                    return;
                 };
                 leases.pending_untracks[pos].state = PendingUntrackState::Queued;
                 leases.pending_transitions += 1;
@@ -516,10 +511,9 @@ impl WaypointShared {
                 (
                     OutgoingPacket::normal(packet).with_waypoint_output(Some(waypoint)),
                     packet_len,
-                    identifier,
                 )
             };
-            let (packet, packet_len, identifier) = next;
+            let (packet, packet_len) = next;
             if sender.send(packet).is_err() {
                 decrement_pending_bytes(pending_bytes, packet_len);
                 if !close_token.is_cancelled() {
@@ -528,10 +522,7 @@ impl WaypointShared {
                 let mut leases = shared.leases();
                 leases.pending_untracks.clear();
                 shared.has_pending_untracks.store(false, Ordering::Release);
-                return target_queued;
-            }
-            if target == Some(identifier) {
-                target_queued = true;
+                return;
             }
         }
     }
@@ -612,7 +603,7 @@ impl WaypointLease {
         }
         let java = client.java().ok_or(WaypointLeaseError::NotQueued)?;
         let _gate = java.play_gate();
-        java.drain_pending_waypoint_untracks_locked(None);
+        java.drain_pending_waypoint_untracks_locked();
         let generation = java.try_commit_waypoint_track(packet_data, identifier, owner)?;
         Ok(Self {
             client: Arc::downgrade(client),
@@ -782,9 +773,8 @@ impl JavaClient {
         );
     }
 
-    /// Retries pending untracks while the outbound queue has capacity. Returns whether `target`
-    /// was queued immediately by this call.
-    fn drain_pending_waypoint_untracks_locked(&self, target: Option<Uuid>) -> bool {
+    /// Retries pending untracks while the outbound queue has capacity.
+    fn drain_pending_waypoint_untracks_locked(&self) {
         let accepts = self.accepts_waypoint_lease();
         WaypointShared::drain_pending_waypoint_untracks_locked(
             &self.waypoint,
@@ -792,8 +782,7 @@ impl JavaClient {
             &self.outgoing_packet_queue_send,
             &self.pending_bytes,
             &self.close_token,
-            target,
-        )
+        );
     }
 
     /// Retries pending waypoint untracks from paths that do not already hold the Play gate.
@@ -802,7 +791,7 @@ impl JavaClient {
             return;
         }
         let _gate = self.play_gate();
-        self.drain_pending_waypoint_untracks_locked(None);
+        self.drain_pending_waypoint_untracks_locked();
     }
 
     /// Returns the committed generation. Callers hold [`Self::play_gate`].
@@ -828,19 +817,19 @@ impl JavaClient {
             if leases.is_identifier_reserved(&identifier) {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.drain_pending_waypoint_untracks_locked(None);
+                self.drain_pending_waypoint_untracks_locked();
                 return Err(WaypointLeaseError::IdentifierInUse);
             }
             if leases.used() >= MAX_WAYPOINT_LEASES_PER_CONNECTION {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.drain_pending_waypoint_untracks_locked(None);
+                self.drain_pending_waypoint_untracks_locked();
                 return Err(WaypointLeaseError::LimitReached);
             }
             if !leases.can_begin_transition() || !self.accepts_waypoint_lease() {
                 drop(leases);
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
-                self.drain_pending_waypoint_untracks_locked(None);
+                self.drain_pending_waypoint_untracks_locked();
                 return Err(WaypointLeaseError::NotQueued);
             }
             leases
@@ -859,7 +848,7 @@ impl JavaClient {
             packet_len,
         );
         if !queued {
-            self.drain_pending_waypoint_untracks_locked(None);
+            self.drain_pending_waypoint_untracks_locked();
             return Err(WaypointLeaseError::NotQueued);
         }
         Ok(generation)
@@ -887,7 +876,7 @@ impl JavaClient {
         if !leases.holds(&identifier, generation, owner) || !self.accepts_waypoint_lease() {
             drop(leases);
             decrement_pending_bytes(&self.pending_bytes, packet_len);
-            self.drain_pending_waypoint_untracks_locked(None);
+            self.drain_pending_waypoint_untracks_locked();
             return false;
         }
         // The registry lock is held across the commit so a release cannot land between the check
@@ -895,7 +884,7 @@ impl JavaClient {
         let queued = self.queue_outgoing_raw(OutgoingPacket::normal(packet_data), packet_len);
         drop(leases);
         if !queued {
-            self.drain_pending_waypoint_untracks_locked(None);
+            self.drain_pending_waypoint_untracks_locked();
         }
         queued
     }
@@ -903,6 +892,9 @@ impl JavaClient {
     /// Removes this generation and publishes its untrack reservation until final writer output.
     ///
     /// A released generation never removes a newer record. Callers hold [`Self::play_gate`].
+    /// Publication and the optional first enqueue happen under the same registry lock, so a
+    /// concurrent capacity callback cannot drain the new pending record between the two and turn
+    /// an immediate enqueue into a `false` result.
     fn release_waypoint_lease(
         &self,
         identifier: Uuid,
@@ -910,7 +902,7 @@ impl JavaClient {
         owner: u64,
         packet_data: Option<Bytes>,
     ) -> bool {
-        {
+        let queued = {
             let mut leases = self.waypoint_leases();
             if !leases.holds(&identifier, generation, owner) {
                 return false;
@@ -924,22 +916,69 @@ impl JavaClient {
                 return false;
             };
             leases.leases.remove(&identifier);
-            if !leases
+            if let Some(pending) = leases
                 .pending_untracks
                 .iter()
-                .any(|pending| pending.identifier == identifier)
+                .find(|pending| pending.identifier == identifier)
             {
+                return pending.state == PendingUntrackState::Queued;
+            }
+            if leases.can_begin_transition()
+                && let Some(packet_len) = try_reserve_bytes(&self.pending_bytes, packet_data.len())
+            {
+                leases.pending_untracks.push_back(PendingWaypointUntrack {
+                    identifier,
+                    packet: packet_data.clone(),
+                    state: PendingUntrackState::Queued,
+                });
+                leases.pending_transitions += 1;
+                let waypoint = WaypointOutput::new(
+                    Arc::clone(&self.waypoint),
+                    WaypointTransitionRecord::LeaseUntrack { identifier },
+                );
+                let packet =
+                    OutgoingPacket::normal(packet_data).with_waypoint_output(Some(waypoint));
+                self.store_has_pending(&leases);
+                Some((packet, packet_len))
+            } else {
                 leases.pending_untracks.push_back(PendingWaypointUntrack {
                     identifier,
                     packet: packet_data,
                     state: PendingUntrackState::Pending,
                 });
-                self.waypoint
-                    .has_pending_untracks
-                    .store(true, Ordering::Release);
+                self.store_has_pending(&leases);
+                None
             }
+        };
+        let Some((packet, packet_len)) = queued else {
+            return false;
+        };
+        if self.outgoing_packet_queue_send.send(packet).is_err() {
+            decrement_pending_bytes(&self.pending_bytes, packet_len);
+            if !self.close_token.is_cancelled() {
+                self.close_token.cancel();
+            }
+            let mut leases = self.waypoint_leases();
+            leases.pending_untracks.clear();
+            self.waypoint
+                .has_pending_untracks
+                .store(false, Ordering::Release);
+            return false;
         }
-        self.drain_pending_waypoint_untracks_locked(Some(identifier))
+        // Retry any older pending records opportunistically; this one is already queued and the
+        // writer owns its final commit or rollback.
+        self.drain_pending_waypoint_untracks_locked();
+        true
+    }
+
+    fn store_has_pending(&self, leases: &WaypointRegistry) {
+        let has_pending = leases
+            .pending_untracks
+            .iter()
+            .any(|pending| pending.state == PendingUntrackState::Pending);
+        self.waypoint
+            .has_pending_untracks
+            .store(has_pending, Ordering::Release);
     }
 }
 

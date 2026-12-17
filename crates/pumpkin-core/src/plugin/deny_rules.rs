@@ -8,22 +8,25 @@
 //! store left behind. Nothing here is persisted.
 //!
 //! [`DenyActions::BREW`] is enforced by the Overworld brewing stand output guard,
-//! and [`DenyActions::LOGIN_CLEANUP`] is enforced during Java Overworld login
-//! carried-item cleanup. Other action labels remain declarative data. The
-//! existing opt-in banned-potion login and brewing guards remain separate and
-//! unchanged.
+//! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard, and
+//! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
+//! cleanup. Other action labels remain declarative data. The existing opt-in
+//! banned-potion login and brewing guards remain separate and unchanged.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use bitflags::bitflags;
+use pumpkin_data::dimension::Dimension;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
+use crate::entity::player::Player;
 use crate::item::carried::CarriedItemMatch;
 use crate::item::potion::PotionContents;
+use crate::net::ClientPlatform;
 use crate::server::Server;
 
 /// Maximum UTF-8 byte length of a deny rule's item key.
@@ -38,9 +41,10 @@ pub const MAX_DENY_RULES: usize = 4096;
 bitflags! {
     /// Declarative action labels attached to a deny rule.
     ///
-    /// [`Self::BREW`] is enforced for Overworld brewing stand outputs, and
-    /// [`Self::LOGIN_CLEANUP`] is enforced for Java player carried-item cleanup
-    /// in the Overworld at login; the other labels remain registry data.
+    /// [`Self::BREW`] is enforced for Overworld brewing stand outputs,
+    /// [`Self::CRAFT`] for Java Overworld player crafting outputs, and
+    /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
+    /// Overworld at login; the other labels remain registry data.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct DenyActions: u8 {
         /// Item-use action label.
@@ -183,9 +187,9 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared item deny rules.
 ///
-/// The registry is in memory only. Only the Overworld brewing stand output guard
-/// and Java Overworld login carried-item cleanup consult it; other action labels
-/// are not enforced.
+/// The registry is in memory only. Only the Overworld brewing stand output guard,
+/// the Java Overworld player crafting output guard, and Java Overworld login
+/// carried-item cleanup consult it; other action labels are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -482,4 +486,28 @@ pub fn login_cleanup_match(server: &Server, stack: &ItemStack) -> CarriedItemMat
         return CarriedItemMatch::Uninspectable;
     }
     CarriedItemMatch::NoMatch
+}
+
+/// Returns whether a registered rule denies `action` for this player and stack.
+///
+/// Only Java players in the Overworld are in scope; Bedrock, simulated, and
+/// other-dimension players are never denied by declarative rules. Empty stacks
+/// do not match. A rule without a base potion matches any contents; a rule
+/// naming a base potion matches only that effective named vanilla potion id.
+pub fn java_overworld_action_denied(
+    server: &Server,
+    player: &Player,
+    stack: &ItemStack,
+    action: DenyActions,
+) -> bool {
+    if stack.is_empty()
+        || !matches!(player.client.as_ref(), ClientPlatform::Java(_))
+        || player.world().dimension != Dimension::OVERWORLD
+    {
+        return false;
+    }
+    let base_potion_id = PotionContents::base_potion_id(stack);
+    server
+        .deny_rule_actions(stack.item.registry_key, base_potion_id)
+        .contains(action)
 }

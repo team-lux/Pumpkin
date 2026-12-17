@@ -3,12 +3,14 @@
 //! [`register_rule`] takes a [`DenyRule`] naming a vanilla item registry key,
 //! an optional named vanilla base potion, and one or more action labels
 //! ([`DenyAction`]). Rules are additive, in memory only, and indexed by item key
-//! and optional base potion. The host consults them locally, with no guest
-//! callback, for two actions only: `Brew` on Overworld brewing stand outputs, and
-//! `LoginCleanup` on Java player login carried-item cleanup in the Overworld.
-//! Other action labels are data only. Login cleanup never runs for Bedrock or
-//! simulated players or in other dimensions; the brew guard does not cover other
-//! dimensions, and neither scans inventories continuously. The existing opt-in
+//! and optional base potion. Registering a rule itself does not deny, remove,
+//! scan, or change anything. The host consults registered rules locally, with no
+//! guest callback, for three actions only: `Craft` on Java Overworld player
+//! crafting outputs, `Brew` on Overworld brewing stand outputs, and `LoginCleanup`
+//! on Java player login carried-item cleanup in the Overworld. Other action
+//! labels and routes are not enforced. Player-facing guards never cover Bedrock
+//! or simulated players or other dimensions; the brew guard does not cover other
+//! dimensions, and none scan inventories continuously. The existing opt-in
 //! banned-potion login and brewing guards remain separate and unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing

@@ -1107,6 +1107,11 @@ impl Slot for ResultSlot {
     fn set_id(&self, id: usize) {
         self.id.store(id as u8, Ordering::Relaxed);
     }
+    fn can_take_items(&self, player: &dyn InventoryPlayer) -> bool {
+        // Gate the take itself so clicks, shift-clicks, swaps and drops refuse
+        // a denied result before any recipe input or stat changes.
+        !player.denies_crafted_item(&self.get_cloned_stack())
+    }
     fn on_quick_move_crafted(&self, _stack: ItemStack, _stack_prev: ItemStack) {
         self.refill_output();
     }

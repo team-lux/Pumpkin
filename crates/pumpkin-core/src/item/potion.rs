@@ -99,6 +99,28 @@ impl PotionContents {
         Vec::new()
     }
 
+    /// Returns the effective named vanilla base potion id in `stack`'s
+    /// `PotionContents` component, if any.
+    ///
+    /// Uses the same effective component lookup as
+    /// [`Self::is_banned_potion_variant`]: the first patch entry replaces the
+    /// item default, a removed component is absent, and a stored type that does
+    /// not match its id is uninspectable. Uninspectable contents, custom-effect
+    /// contents without a named potion id, and ids that do not resolve to a
+    /// vanilla potion return `None`. The item type is not checked.
+    #[must_use]
+    pub fn base_potion_id(stack: &ItemStack) -> Option<u8> {
+        let EffectivePotionContents::Present(contents) = Self::effective_potion_contents(stack)
+        else {
+            return None;
+        };
+        contents
+            .potion_id
+            .and_then(|id| u8::try_from(id).ok())
+            .and_then(Potion::from_id)
+            .map(|potion| potion.id)
+    }
+
     /// Whether `stack` is a drinkable, splash, or lingering potion whose named
     /// vanilla variant is banned for possession by §26 of
     /// `docs/design/reference/lux.md`.
@@ -138,28 +160,6 @@ impl PotionContents {
             .and_then(|id| u8::try_from(id).ok())
             .and_then(Potion::from_id)
             .is_some_and(|potion| BANNED_IDS.contains(&potion.id))
-    }
-
-    /// Returns the effective named vanilla base potion id in `stack`'s
-    /// `PotionContents` component, if any.
-    ///
-    /// Uses the same effective component lookup as
-    /// [`Self::is_banned_potion_variant`]: the first patch entry replaces the
-    /// item default, a removed component is absent, and a stored type that does
-    /// not match its id is uninspectable. Uninspectable contents, custom-effect
-    /// contents without a named potion id, and ids that do not resolve to a
-    /// vanilla potion return `None`. The item type is not checked.
-    #[must_use]
-    pub fn base_potion_id(stack: &ItemStack) -> Option<u8> {
-        let EffectivePotionContents::Present(contents) = Self::effective_potion_contents(stack)
-        else {
-            return None;
-        };
-        contents
-            .potion_id
-            .and_then(|id| u8::try_from(id).ok())
-            .and_then(Potion::from_id)
-            .map(|potion| potion.id)
     }
 
     /// Whether `stack`'s effective `PotionContents` value has a stored type that

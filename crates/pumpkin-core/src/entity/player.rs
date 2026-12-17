@@ -10374,6 +10374,18 @@ impl InventoryPlayer for Player {
         );
     }
 
+    fn denies_crafted_item(&self, stack: &pumpkin_data::item_stack::ItemStack) -> bool {
+        let Some(server) = self.world().server.upgrade() else {
+            return false;
+        };
+        crate::plugin::java_overworld_action_denied(
+            &server,
+            self,
+            stack,
+            crate::plugin::DenyActions::CRAFT,
+        )
+    }
+
     fn on_recipe_crafted(&self, item: &pumpkin_data::item_stack::ItemStack) {
         let key = item.item.registry_key.to_string();
         self.trigger_advancement(

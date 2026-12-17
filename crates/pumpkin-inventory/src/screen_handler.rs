@@ -246,6 +246,15 @@ pub trait InventoryPlayer: Send + Sync {
     /// Called when the player successfully enchants an item in an enchanting table.
     fn on_enchanted_item(&self, _levels: i32) {}
 
+    /// Returns whether a declarative deny rule forbids this player from taking
+    /// `stack` as a crafting output.
+    ///
+    /// Default implementations never deny. Only the live Java player in the
+    /// Overworld consults registered plugin rules for the `CRAFT` action.
+    fn denies_crafted_item(&self, _stack: &ItemStack) -> bool {
+        false
+    }
+
     /// Called when the player takes a crafted item from a crafting result slot.
     fn on_recipe_crafted(&self, _item: &ItemStack) {}
 

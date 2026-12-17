@@ -1760,9 +1760,11 @@ impl Server {
     /// Returns the union of declared action labels for an item key and optional
     /// named vanilla base potion.
     ///
-    /// A rule without a base potion matches any base potion; a rule naming one
-    /// matches only that named vanilla potion id. This is a registry query only:
-    /// no gameplay path calls it in this increment.
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing. A rule without
+    /// a base potion matches any base potion; a rule naming one matches only that
+    /// named vanilla potion id. This is a registry query only: no gameplay path
+    /// calls it in this increment.
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)

@@ -276,10 +276,15 @@ impl DenyRuleRegistry {
 
     /// Returns the union of declared action labels matching the item and base potion.
     ///
-    /// A rule without a base potion matches any base potion; a rule naming one
-    /// matches only that named vanilla potion id.
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing. A rule without
+    /// a base potion matches any base potion; a rule naming one matches only that
+    /// named vanilla potion id.
     #[must_use]
     pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
+        // Mirror the single optional namespace prefix stripped by
+        // `Item::from_registry_key` during registration, without allocating.
+        let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
         let inner = self.lock_read();
         let Some(index) = inner.by_item.get(item_key) else {
             return DenyActions::empty();

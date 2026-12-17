@@ -36,6 +36,8 @@ world plugin {
     import %world;
     /// Provides runtime-only protected block regions.
     import protected-regions;
+    /// Provides runtime-only declarative item deny-rule registration.
+    import deny-rules;
     /// Provides read-only names for loaded blocks.
     import loaded-blocks;
     /// Provides runtime-only damage-target registrations.

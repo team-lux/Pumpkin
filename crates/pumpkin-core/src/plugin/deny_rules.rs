@@ -1,0 +1,346 @@
+//! Runtime-only plugin registrations of declarative item deny rules.
+//!
+//! Rules are additive data entries indexed by a canonical vanilla item key and
+//! an optional named vanilla base potion. Each registration is owned by the
+//! plugin store that created it through a [`DenyRuleOwnerId`]. A
+//! [`DenyRuleLease`] removes only its own registration on drop; because plugin
+//! store teardown drops retained host resources, it also removes every rule that
+//! store left behind. Nothing here is persisted, and no gameplay path consults
+//! these rules in this increment: registering a rule has no gameplay effect.
+
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+
+use bitflags::bitflags;
+use pumpkin_data::item::Item;
+use pumpkin_data::potion::Potion;
+use rustc_hash::{FxHashMap, FxHashSet};
+use thiserror::Error;
+
+use crate::server::Server;
+
+/// Maximum UTF-8 byte length of a deny rule's item key.
+pub const MAX_DENY_RULE_ITEM_KEY_LEN: usize = 128;
+/// Maximum number of actions one deny rule may declare.
+pub const MAX_DENY_RULE_ACTIONS: usize = 5;
+/// Maximum number of live deny rules one plugin store may own.
+pub const MAX_DENY_RULES_PER_STORE: usize = 256;
+/// Maximum number of live deny rules across the server registry.
+pub const MAX_DENY_RULES: usize = 4096;
+
+bitflags! {
+    /// Declarative action labels attached to a deny rule.
+    ///
+    /// These labels are registry data only in this increment; no gameplay path
+    /// enforces them.
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+    pub struct DenyActions: u8 {
+        /// Item-use action label.
+        const USE = 1 << 0;
+        /// Player item-pickup action label.
+        const PLAYER_PICKUP = 1 << 1;
+        /// Crafting action label.
+        const CRAFT = 1 << 2;
+        /// Brewing action label.
+        const BREW = 1 << 3;
+        /// Login carried-item cleanup action label.
+        const LOGIN_CLEANUP = 1 << 4;
+    }
+}
+
+/// Identifies the plugin store that owns a deny rule registration.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct DenyRuleOwnerId(u64);
+
+impl DenyRuleOwnerId {
+    /// Creates an owner identifier from a store-unique value.
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// Returns the store-unique value this owner was created with.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Identifies one deny rule registration across the server registry.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct DenyRuleRegistrationId(u64);
+
+/// A failure to construct a declarative deny rule.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DenyRuleError {
+    /// No action was listed.
+    #[error("a deny rule must include at least one action")]
+    EmptyActions,
+    /// The canonical item key is empty or too long.
+    #[error("a deny rule item key must be 1 to {MAX_DENY_RULE_ITEM_KEY_LEN} UTF-8 bytes")]
+    InvalidItemKeyLength,
+}
+
+/// A validated declarative deny rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenyRule {
+    item_key: &'static str,
+    base_potion_id: Option<u8>,
+    actions: DenyActions,
+}
+
+impl DenyRule {
+    /// Builds a rule for a vanilla item and optional named vanilla base potion.
+    ///
+    /// The action set must not be empty. The stored item key is the item
+    /// registry's canonical key; the item and potion values come from the
+    /// generated vanilla registries, so an unknown item or potion cannot reach
+    /// this constructor.
+    pub fn new(
+        item: &'static Item,
+        base_potion: Option<&'static Potion>,
+        actions: DenyActions,
+    ) -> Result<Self, DenyRuleError> {
+        let item_key = item.registry_key;
+        if item_key.is_empty() || item_key.len() > MAX_DENY_RULE_ITEM_KEY_LEN {
+            return Err(DenyRuleError::InvalidItemKeyLength);
+        }
+        if actions.is_empty() {
+            return Err(DenyRuleError::EmptyActions);
+        }
+        Ok(Self {
+            item_key,
+            base_potion_id: base_potion.map(|potion| potion.id),
+            actions,
+        })
+    }
+
+    /// Returns the canonical vanilla item registry key this rule is indexed by.
+    #[must_use]
+    pub const fn item_key(&self) -> &'static str {
+        self.item_key
+    }
+
+    /// Returns the named vanilla base potion id this rule requires, if any.
+    #[must_use]
+    pub const fn base_potion_id(&self) -> Option<u8> {
+        self.base_potion_id
+    }
+
+    /// Returns the action labels this rule declares.
+    #[must_use]
+    pub const fn actions(&self) -> DenyActions {
+        self.actions
+    }
+}
+
+/// A failure to register a deny rule in the server registry.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DenyRuleRegistrationError {
+    /// The plugin store already owns its maximum number of live rules.
+    #[error("deny rule limit for this plugin store reached (limit {limit})")]
+    StoreLimitReached {
+        /// The per-store limit that was reached.
+        limit: usize,
+    },
+    /// The server registry already holds its maximum number of live rules.
+    #[error("server deny rule registry is full (limit {limit})")]
+    RegistryFull {
+        /// The registry-wide limit that was reached.
+        limit: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct RuleEntry {
+    item_key: &'static str,
+    base_potion_id: Option<u8>,
+    owner: DenyRuleOwnerId,
+    actions: DenyActions,
+}
+
+#[derive(Default)]
+struct RuleIndex {
+    any_potion: FxHashSet<DenyRuleRegistrationId>,
+    by_potion: FxHashMap<u8, FxHashSet<DenyRuleRegistrationId>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_id: u64,
+    rules: FxHashMap<DenyRuleRegistrationId, RuleEntry>,
+    by_item: FxHashMap<&'static str, RuleIndex>,
+    owner_counts: FxHashMap<DenyRuleOwnerId, usize>,
+}
+
+/// Server-owned registry of plugin-declared item deny rules.
+///
+/// The registry is in memory only. No gameplay path reads it in this increment.
+#[derive(Default)]
+pub struct DenyRuleRegistry {
+    inner: RwLock<Inner>,
+}
+
+impl DenyRuleRegistry {
+    /// Adds one validated rule under its owner, enforcing per-store and server bounds.
+    ///
+    /// All checks happen before any mutation, under one write lock.
+    pub fn register(
+        &self,
+        owner: DenyRuleOwnerId,
+        rule: DenyRule,
+    ) -> Result<DenyRuleRegistrationId, DenyRuleRegistrationError> {
+        let mut inner = self.lock_write();
+        if inner.rules.len() >= MAX_DENY_RULES {
+            return Err(DenyRuleRegistrationError::RegistryFull {
+                limit: MAX_DENY_RULES,
+            });
+        }
+        let owner_count = inner.owner_counts.get(&owner).copied().unwrap_or(0);
+        if owner_count >= MAX_DENY_RULES_PER_STORE {
+            return Err(DenyRuleRegistrationError::StoreLimitReached {
+                limit: MAX_DENY_RULES_PER_STORE,
+            });
+        }
+
+        let id = DenyRuleRegistrationId(inner.next_id);
+        inner.next_id += 1;
+        inner.rules.insert(
+            id,
+            RuleEntry {
+                item_key: rule.item_key,
+                base_potion_id: rule.base_potion_id,
+                owner,
+                actions: rule.actions,
+            },
+        );
+        let index = inner.by_item.entry(rule.item_key).or_default();
+        match rule.base_potion_id {
+            Some(potion_id) => {
+                index.by_potion.entry(potion_id).or_default().insert(id);
+            }
+            None => {
+                index.any_potion.insert(id);
+            }
+        }
+        *inner.owner_counts.entry(owner).or_insert(0) += 1;
+        Ok(id)
+    }
+
+    /// Removes a registration by id. Returns whether it existed.
+    #[must_use]
+    pub fn unregister(&self, id: DenyRuleRegistrationId) -> bool {
+        let mut inner = self.lock_write();
+        let Some(entry) = inner.rules.remove(&id) else {
+            return false;
+        };
+
+        let remove_item = if let Some(index) = inner.by_item.get_mut(entry.item_key) {
+            let mut remove_potion = None;
+            match entry.base_potion_id {
+                Some(potion_id) => {
+                    let empty = index.by_potion.get_mut(&potion_id).is_some_and(|ids| {
+                        ids.remove(&id);
+                        ids.is_empty()
+                    });
+                    if empty {
+                        remove_potion = Some(potion_id);
+                    }
+                }
+                None => {
+                    index.any_potion.remove(&id);
+                }
+            }
+            if let Some(potion_id) = remove_potion {
+                index.by_potion.remove(&potion_id);
+            }
+            index.any_potion.is_empty() && index.by_potion.is_empty()
+        } else {
+            false
+        };
+        if remove_item {
+            inner.by_item.remove(entry.item_key);
+        }
+
+        let remove_owner = inner
+            .owner_counts
+            .get_mut(&entry.owner)
+            .is_some_and(|count| {
+                *count -= 1;
+                *count == 0
+            });
+        if remove_owner {
+            inner.owner_counts.remove(&entry.owner);
+        }
+        true
+    }
+
+    /// Returns the union of declared action labels matching the item and base potion.
+    ///
+    /// A rule without a base potion matches any base potion; a rule naming one
+    /// matches only that named vanilla potion id.
+    #[must_use]
+    pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
+        let inner = self.lock_read();
+        let Some(index) = inner.by_item.get(item_key) else {
+            return DenyActions::empty();
+        };
+        let mut actions = DenyActions::empty();
+        for id in &index.any_potion {
+            if let Some(entry) = inner.rules.get(id) {
+                actions |= entry.actions;
+            }
+        }
+        if let Some(potion_id) = base_potion_id
+            && let Some(ids) = index.by_potion.get(&potion_id)
+        {
+            for id in ids {
+                if let Some(entry) = inner.rules.get(id) {
+                    actions |= entry.actions;
+                }
+            }
+        }
+        actions
+    }
+
+    fn lock_write(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_read(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Keeps one declarative deny rule registered until dropped.
+///
+/// Dropping the lease removes only its own registration. A lease whose server or
+/// registration is already gone is a no-op, so plugin store teardown does not
+/// depend on ordering.
+#[must_use = "dropping the lease unregisters the deny rule"]
+pub struct DenyRuleLease {
+    server: Weak<Server>,
+    id: DenyRuleRegistrationId,
+}
+
+impl DenyRuleLease {
+    pub fn new(server: &Arc<Server>, id: DenyRuleRegistrationId) -> Self {
+        Self {
+            server: Arc::downgrade(server),
+            id,
+        }
+    }
+
+    /// Returns the registration this lease keeps alive.
+    #[must_use]
+    pub const fn id(&self) -> DenyRuleRegistrationId {
+        self.id
+    }
+}
+
+impl Drop for DenyRuleLease {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.upgrade() {
+            let _ = server.unregister_deny_rule(self.id);
+        }
+    }
+}

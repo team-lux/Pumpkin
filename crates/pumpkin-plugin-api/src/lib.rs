@@ -37,6 +37,7 @@ pub mod core_slime;
 pub mod damage_admission;
 pub mod damage_target;
 pub mod datapack;
+pub mod deny_rules;
 pub mod enchantment;
 pub mod entity_glow;
 mod ext;

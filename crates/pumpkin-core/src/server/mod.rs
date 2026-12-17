@@ -15,10 +15,13 @@ use crate::net::management::local_events::{
     LocalChatBridge, LocalConsoleCommandBridge, LocalEventBridge, LocalPlayerSnapshotBridge,
 };
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
-use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
 use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
+use crate::plugin::{
+    DenyActions, DenyRule, DenyRuleLease, DenyRuleOwnerId, DenyRuleRegistrationError,
+    DenyRuleRegistrationId, DenyRuleRegistry, PluginManager,
+};
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
 use crate::world::custom_bossbar::CustomBossbars;
@@ -100,6 +103,9 @@ pub struct Server {
 
     /// Plugin manager
     pub plugin_manager: Arc<PluginManager>,
+
+    /// Declarative item deny rules registered by plugins. No gameplay path consults it yet.
+    deny_rules: DenyRuleRegistry,
 
     /// Permission manager for the server.
     pub permission_manager: Arc<PermissionManager>,
@@ -427,6 +433,7 @@ impl Server {
             telemetry_sessions: crate::telemetry::TelemetrySessionTracker::default(),
             data: vanilla_data,
             plugin_manager: Arc::new(PluginManager::new(plugin_loaders)),
+            deny_rules: DenyRuleRegistry::default(),
             permission_manager,
             container_id: 0.into(),
             recipe_manager: Arc::new(recipe::RecipeManager::new()),
@@ -1728,6 +1735,37 @@ impl Server {
     /// Notifies a joining player in chat if they are an operator and a Pumpkin update is available.
     pub fn notify_update_if_op(&self, player: &Player) {
         crate::update_checker::notify_update_if_op(self, player);
+    }
+
+    /// Registers one declarative item deny rule for `owner`.
+    ///
+    /// The rule is in memory only and is removed when the returned lease drops
+    /// or when the server is dropped. No gameplay path consults the registry in
+    /// this increment.
+    pub fn register_deny_rule(
+        self: &Arc<Self>,
+        owner: DenyRuleOwnerId,
+        rule: DenyRule,
+    ) -> Result<DenyRuleLease, DenyRuleRegistrationError> {
+        let id = self.deny_rules.register(owner, rule)?;
+        Ok(DenyRuleLease::new(self, id))
+    }
+
+    /// Removes one deny rule registration. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_deny_rule(&self, id: DenyRuleRegistrationId) -> bool {
+        self.deny_rules.unregister(id)
+    }
+
+    /// Returns the union of declared action labels for an item key and optional
+    /// named vanilla base potion.
+    ///
+    /// A rule without a base potion matches any base potion; a rule naming one
+    /// matches only that named vanilla potion id. This is a registry query only:
+    /// no gameplay path calls it in this increment.
+    #[must_use]
+    pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
+        self.deny_rules.actions_for(item_key, base_potion_id)
     }
 
     /// Generates a new container id.

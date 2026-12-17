@@ -13,7 +13,12 @@ use wasmtime_wasi_http::{
 };
 
 use crate::plugin::WasmPlugin;
-use pumpkin_core::{entity::player::Player, plugin::Context, server::Server, world::World};
+use pumpkin_core::{
+    entity::player::Player,
+    plugin::{Context, DenyRuleOwnerId},
+    server::Server,
+    world::World,
+};
 
 pub struct WasmCommand {
     pub names: Vec<String>,
@@ -184,6 +189,7 @@ impl Drop for ResourceCapacityReservation {
 }
 
 static NEXT_WAYPOINT_OWNER: AtomicU64 = AtomicU64::new(1);
+static NEXT_DENY_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 
 pub struct PluginHostState {
     pub wasi_ctx: WasiCtx,
@@ -198,6 +204,8 @@ pub struct PluginHostState {
     pub name: Option<String>,
     /// Unique owner identity for this plugin store, scoping waypoint lease records.
     pub waypoint_owner: u64,
+    /// Unique owner identity for this plugin store, scoping declarative deny rules.
+    pub deny_rule_owner: DenyRuleOwnerId,
     /// Lazily initialized admission slots for v0.2 waypoint lease resources. The host sets the
     /// limit; this state only owns the per-store counter.
     pub waypoint_lease_capacity: OnceLock<Arc<ResourceCapacity>>,
@@ -234,6 +242,9 @@ impl PluginHostState {
             permissions: Vec::new(),
             name: None,
             waypoint_owner: NEXT_WAYPOINT_OWNER.fetch_add(1, Ordering::Relaxed),
+            deny_rule_owner: DenyRuleOwnerId::new(
+                NEXT_DENY_RULE_OWNER.fetch_add(1, Ordering::Relaxed),
+            ),
             waypoint_lease_capacity: OnceLock::new(),
             glow_lease_capacity: OnceLock::new(),
             marketplace_metadata: None,

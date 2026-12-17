@@ -1,0 +1,155 @@
+//! Runtime-only registration of declarative item deny rules.
+//!
+//! The guest submits one declarative rule per synchronous host call. The whole
+//! rule is validated before the server registry changes, so a rejected call
+//! installs nothing. Registered rules are additive, in memory only, and are not
+//! consulted by any gameplay path in this increment. The returned host resource
+//! owns one registration; dropping the guest handle deletes the resource and
+//! drops its lease, and plugin store teardown drops retained handles too.
+
+use pumpkin_core::plugin::{
+    DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,
+};
+use pumpkin_data::item::Item;
+use pumpkin_data::potion::Potion;
+use wasmtime::component::Resource;
+
+use crate::{
+    RequireServer,
+    pumpkin::plugin::{
+        deny_rules::{
+            DenyAction as WitDenyAction, DenyRule as WitDenyRule,
+            DenyRuleRegistration as WitDenyRuleRegistration, Host, HostDenyRuleRegistration,
+        },
+        potions::PotionType as WitPotionType,
+    },
+    state::PluginHostState,
+};
+
+struct DenyRuleHandle {
+    _lease: DenyRuleLease,
+}
+
+impl Host for PluginHostState {
+    fn register_rule(
+        &mut self,
+        rule: WitDenyRule,
+    ) -> wasmtime::Result<Result<Resource<WitDenyRuleRegistration>, String>> {
+        let rule = match parse_rule(&rule) {
+            Ok(rule) => rule,
+            Err(error) => return Ok(Err(error)),
+        };
+        let server = self.require_server()?.clone();
+        let lease = match server.register_deny_rule(self.deny_rule_owner, rule) {
+            Ok(lease) => lease,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let resource = self.resource_table.push(DenyRuleHandle { _lease: lease })?;
+        Ok(Ok(Resource::new_own(resource.rep())))
+    }
+}
+
+impl HostDenyRuleRegistration for PluginHostState {
+    fn drop(&mut self, resource: Resource<WitDenyRuleRegistration>) -> wasmtime::Result<()> {
+        self.resource_table
+            .delete::<DenyRuleHandle>(Resource::new_own(resource.rep()))?;
+        Ok(())
+    }
+}
+
+fn parse_rule(rule: &WitDenyRule) -> Result<DenyRule, String> {
+    if rule.item_key.is_empty() || rule.item_key.len() > MAX_DENY_RULE_ITEM_KEY_LEN {
+        return Err(format!(
+            "a deny rule item key must be 1 to {MAX_DENY_RULE_ITEM_KEY_LEN} UTF-8 bytes"
+        ));
+    }
+    let Some(item) = Item::from_registry_key(&rule.item_key) else {
+        return Err("unknown vanilla item key".to_string());
+    };
+    if rule.actions.is_empty() {
+        return Err("a deny rule must include at least one action".to_string());
+    }
+    if rule.actions.len() > MAX_DENY_RULE_ACTIONS {
+        return Err(format!(
+            "a deny rule may declare at most {MAX_DENY_RULE_ACTIONS} actions"
+        ));
+    }
+
+    let mut actions = DenyActions::empty();
+    for action in &rule.actions {
+        let flag = action_flag(*action);
+        if actions.contains(flag) {
+            return Err("a deny rule may not repeat an action".to_string());
+        }
+        actions |= flag;
+    }
+
+    let base_potion = rule
+        .base_potion
+        .as_ref()
+        .map(|potion| potion_from_wit(*potion));
+    DenyRule::new(item, base_potion, actions).map_err(|error| error.to_string())
+}
+
+const fn action_flag(action: WitDenyAction) -> DenyActions {
+    match action {
+        WitDenyAction::Use => DenyActions::USE,
+        WitDenyAction::PlayerPickup => DenyActions::PLAYER_PICKUP,
+        WitDenyAction::Craft => DenyActions::CRAFT,
+        WitDenyAction::Brew => DenyActions::BREW,
+        WitDenyAction::LoginCleanup => DenyActions::LOGIN_CLEANUP,
+    }
+}
+
+const fn potion_from_wit(potion: WitPotionType) -> &'static Potion {
+    match potion {
+        WitPotionType::Water => &Potion::WATER,
+        WitPotionType::Mundane => &Potion::MUNDANE,
+        WitPotionType::Thick => &Potion::THICK,
+        WitPotionType::Awkward => &Potion::AWKWARD,
+        WitPotionType::NightVision => &Potion::NIGHT_VISION,
+        WitPotionType::LongNightVision => &Potion::LONG_NIGHT_VISION,
+        WitPotionType::Invisibility => &Potion::INVISIBILITY,
+        WitPotionType::LongInvisibility => &Potion::LONG_INVISIBILITY,
+        WitPotionType::Leaping => &Potion::LEAPING,
+        WitPotionType::LongLeaping => &Potion::LONG_LEAPING,
+        WitPotionType::StrongLeaping => &Potion::STRONG_LEAPING,
+        WitPotionType::FireResistance => &Potion::FIRE_RESISTANCE,
+        WitPotionType::LongFireResistance => &Potion::LONG_FIRE_RESISTANCE,
+        WitPotionType::Swiftness => &Potion::SWIFTNESS,
+        WitPotionType::LongSwiftness => &Potion::LONG_SWIFTNESS,
+        WitPotionType::StrongSwiftness => &Potion::STRONG_SWIFTNESS,
+        WitPotionType::Slowness => &Potion::SLOWNESS,
+        WitPotionType::LongSlowness => &Potion::LONG_SLOWNESS,
+        WitPotionType::StrongSlowness => &Potion::STRONG_SLOWNESS,
+        WitPotionType::TurtleMaster => &Potion::TURTLE_MASTER,
+        WitPotionType::LongTurtleMaster => &Potion::LONG_TURTLE_MASTER,
+        WitPotionType::StrongTurtleMaster => &Potion::STRONG_TURTLE_MASTER,
+        WitPotionType::WaterBreathing => &Potion::WATER_BREATHING,
+        WitPotionType::LongWaterBreathing => &Potion::LONG_WATER_BREATHING,
+        WitPotionType::Healing => &Potion::HEALING,
+        WitPotionType::StrongHealing => &Potion::STRONG_HEALING,
+        WitPotionType::Harming => &Potion::HARMING,
+        WitPotionType::StrongHarming => &Potion::STRONG_HARMING,
+        WitPotionType::Poison => &Potion::POISON,
+        WitPotionType::LongPoison => &Potion::LONG_POISON,
+        WitPotionType::StrongPoison => &Potion::STRONG_POISON,
+        WitPotionType::Regeneration => &Potion::REGENERATION,
+        WitPotionType::LongRegeneration => &Potion::LONG_REGENERATION,
+        WitPotionType::StrongRegeneration => &Potion::STRONG_REGENERATION,
+        WitPotionType::Strength => &Potion::STRENGTH,
+        WitPotionType::LongStrength => &Potion::LONG_STRENGTH,
+        WitPotionType::StrongStrength => &Potion::STRONG_STRENGTH,
+        WitPotionType::Weakness => &Potion::WEAKNESS,
+        WitPotionType::LongWeakness => &Potion::LONG_WEAKNESS,
+        WitPotionType::Luck => &Potion::LUCK,
+        WitPotionType::SlowFalling => &Potion::SLOW_FALLING,
+        WitPotionType::LongSlowFalling => &Potion::LONG_SLOW_FALLING,
+        WitPotionType::WindCharged => &Potion::WIND_CHARGED,
+        WitPotionType::Weaving => &Potion::WEAVING,
+        WitPotionType::Oozing => &Potion::OOZING,
+        WitPotionType::Infested => &Potion::INFESTED,
+        WitPotionType::Freezing => &Potion::FREEZING,
+        WitPotionType::LongFreezing => &Potion::LONG_FREEZING,
+    }
+}

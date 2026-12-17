@@ -1,0 +1,21 @@
+//! Runtime-only registration of declarative item deny rules.
+//!
+//! [`register_rule`] takes a [`DenyRule`] naming a vanilla item registry key,
+//! an optional named vanilla base potion, and one or more action labels
+//! ([`DenyAction`]). Rules are additive, in memory only, and indexed by item key
+//! and optional base potion. Registering a rule does not deny, remove, scan, or
+//! change anything, and no gameplay path consults the registry in this
+//! increment.
+//!
+//! Registration is synchronous and validates the complete rule before changing
+//! the registry: the item key must be a known vanilla item key of at most 128
+//! UTF-8 bytes (plain or `minecraft:`-prefixed), and the action list must be
+//! non-empty, duplicate-free, and at most five entries. Each plugin store may
+//! hold at most 256 live registrations, and the server registry holds at most
+//! 4096. Keep the returned [`DenyRuleRegistration`] alive while the rule should
+//! remain registered; dropping it removes only that registration, and tearing
+//! down the plugin store removes retained registrations too.
+
+pub use crate::wit::pumpkin::plugin::deny_rules::{
+    DenyAction, DenyRule, DenyRuleRegistration, register_rule,
+};

@@ -1,0 +1,66 @@
+package pumpkin:plugin@0.2.0;
+
+/// Runtime-only registration of declarative item deny rules.
+///
+/// A rule names a vanilla item registry key, an optional named vanilla base
+/// potion, and one or more action labels. Rules are additive: registrations from
+/// one plugin store do not replace another plugin store's rules. The host indexes
+/// them by item key and optional base potion, but no gameplay path consults the
+/// registry in this increment. Registration does not deny, remove, scan, mutate,
+/// or cancel anything, and it runs no callback.
+///
+/// Registration is synchronous and validates the whole rule before changing the
+/// registry, so a malformed rule registers nothing. The item key must be a
+/// non-empty vanilla item registry key of at most 128 UTF-8 bytes, with an
+/// optional `minecraft:` prefix; unknown items are rejected. The action list must
+/// be non-empty, contain no duplicates, and have at most five entries. Each
+/// plugin store may hold at most 256 live registrations, and the server registry
+/// holds at most 4096 live registrations.
+///
+/// Registrations are in memory only and are not persisted. Dropping the returned
+/// handle removes only that registration; tearing down the plugin store removes
+/// every registration still retained by that store, including after a trap.
+interface deny-rules {
+    use potions.{potion-type};
+
+    /// The action label a deny rule declares. These are data labels only in this
+    /// increment; no gameplay route enforces them.
+    enum deny-action {
+        /// Item-use action label.
+        %use,
+        /// Player item-pickup action label.
+        player-pickup,
+        /// Crafting action label.
+        craft,
+        /// Brewing action label.
+        brew,
+        /// Login carried-item cleanup action label.
+        login-cleanup,
+    }
+
+    /// A declarative deny rule for one vanilla item key.
+    record deny-rule {
+        /// Vanilla item registry key, plain or prefixed with `minecraft:`. The
+        /// host canonicalizes it to the item registry's key.
+        item-key: string,
+        /// Named vanilla base potion to match, or `none` to leave the base
+        /// potion unconstrained for this item key. Only named `potion-type`
+        /// variants are representable; custom potion effects are not matched.
+        base-potion: option<potion-type>,
+        /// Non-empty list of action labels without duplicates.
+        actions: list<deny-action>,
+    }
+
+    /// A live rule registration owned by the plugin store that created it.
+    resource deny-rule-registration;
+
+    /// Registers one declarative deny rule and returns its lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule remains
+    /// until the handle is dropped or the plugin store or server is torn down.
+    /// Dropping a handle cannot remove another store's registration. The call is
+    /// synchronous and runs no guest callback. A registered rule is a declaration
+    /// only and has no gameplay effect in this increment.
+    register-rule: func(rule: deny-rule) -> result<deny-rule-registration, string>;
+}

@@ -7,7 +7,8 @@ use crate::data::player_server::ServerPlayerData;
 use crate::entity::NBTStorage;
 use crate::entity::player::CustomScoreboard;
 use crate::entity::player::simulated_player::SimulatedPlayer;
-use crate::item::potion::{BannedPotionRemoval, PotionContents};
+use crate::item::carried::{CarriedItemRemoval, remove_matching_carried_items};
+use crate::item::potion::PotionContents;
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
 #[cfg(target_os = "linux")]
@@ -20,7 +21,7 @@ use crate::plugin::player::player_login::PlayerLoginEvent;
 use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
 use crate::plugin::{
     DenyActions, DenyRule, DenyRuleLease, DenyRuleOwnerId, DenyRuleRegistrationError,
-    DenyRuleRegistrationId, DenyRuleRegistry, PluginManager,
+    DenyRuleRegistrationId, DenyRuleRegistry, PluginManager, login_cleanup_match,
 };
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
@@ -35,6 +36,7 @@ use connection_cache::{CachedBranding, CachedStatus};
 use key_store::KeyStore;
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_data::dimension::Dimension;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_util::permission::PermissionManager;
 use pumpkin_util::text::color::NamedColor;
 use pumpkin_world::generation::generator::GeneratorInit;
@@ -104,7 +106,8 @@ pub struct Server {
     /// Plugin manager
     pub plugin_manager: Arc<PluginManager>,
 
-    /// Declarative item deny rules registered by plugins. No gameplay path consults it yet.
+    /// Declarative item deny rules registered by plugins. Consulted at login for
+    /// Java Overworld carried-item cleanup for its registered action only.
     deny_rules: DenyRuleRegistry,
 
     /// Permission manager for the server.
@@ -215,7 +218,7 @@ pub struct Server {
     local_console_command_bridge: std::sync::Mutex<Option<LocalConsoleCommandBridge>>,
 }
 
-const fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
+const fn merge_carried_item_removal(total: &mut CarriedItemRemoval, next: CarriedItemRemoval) {
     total.removed += next.removed;
     total.retained_with_item_data += next.retained_with_item_data;
     total.retained_uninspectable += next.retained_uninspectable;
@@ -223,11 +226,14 @@ const fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: Bann
     total.unscanned |= next.unscanned;
 }
 
-/// Removes prohibited potion variants from a player's carried stacks: the main
-/// inventory, armor, off-hand, and containers nested inside them. Ender chest
-/// contents are deliberately excluded.
-fn remove_banned_potions_from_carried(player: &Player) -> BannedPotionRemoval {
-    let mut total = BannedPotionRemoval::default();
+/// Applies `clean` to each carried stack: the main inventory, armor, off-hand,
+/// and containers nested inside them. Ender chest contents are deliberately
+/// excluded.
+fn clean_carried_items(
+    player: &Player,
+    mut clean: impl FnMut(&mut ItemStack) -> CarriedItemRemoval,
+) -> CarriedItemRemoval {
+    let mut total = CarriedItemRemoval::default();
 
     {
         let mut inventory = player
@@ -236,8 +242,8 @@ fn remove_banned_potions_from_carried(player: &Player) -> BannedPotionRemoval {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stack in inventory.iter_mut() {
-            let outcome = PotionContents::remove_banned_potions(stack);
-            merge_banned_potion_removal(&mut total, outcome);
+            let outcome = clean(stack);
+            merge_carried_item_removal(&mut total, outcome);
         }
     }
 
@@ -248,12 +254,27 @@ fn remove_banned_potions_from_carried(player: &Player) -> BannedPotionRemoval {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stack in equipment.equipment.values_mut() {
-            let outcome = PotionContents::remove_banned_potions(stack);
-            merge_banned_potion_removal(&mut total, outcome);
+            let outcome = clean(stack);
+            merge_carried_item_removal(&mut total, outcome);
         }
     }
 
     total
+}
+
+/// Removes prohibited potion variants from a player's carried stacks.
+fn remove_banned_potions_from_carried(player: &Player) -> CarriedItemRemoval {
+    clean_carried_items(player, |stack| PotionContents::remove_banned_potions(stack))
+}
+
+/// Removes carried stacks matching registered login-cleanup deny rules.
+fn remove_declarative_login_cleanup_from_carried(
+    server: &Server,
+    player: &Player,
+) -> CarriedItemRemoval {
+    clean_carried_items(player, |stack| {
+        remove_matching_carried_items(stack, |stack| login_cleanup_match(server, stack))
+    })
 }
 
 impl Server {
@@ -973,6 +994,19 @@ impl Server {
             if !outcome.is_complete() {
                 warn!(
                     "Prohibited potion login cleanup for {} did not complete; prohibited potions may remain in the carried inventory.",
+                    player.gameprofile.name
+                );
+            }
+        }
+
+        if matches!(player.client.as_ref(), ClientPlatform::Java(_))
+            && player.world().dimension == Dimension::OVERWORLD
+            && self.has_deny_rule_action(DenyActions::LOGIN_CLEANUP)
+        {
+            let outcome = remove_declarative_login_cleanup_from_carried(self, &player);
+            if !outcome.is_complete() {
+                warn!(
+                    "Declarative login cleanup for {} did not complete; restricted items may remain in the carried inventory.",
                     player.gameprofile.name
                 );
             }
@@ -1740,8 +1774,8 @@ impl Server {
     /// Registers one declarative item deny rule for `owner`.
     ///
     /// The rule is in memory only and is removed when the returned lease drops
-    /// or when the server is dropped. No gameplay path consults the registry in
-    /// this increment.
+    /// or when the server is dropped. Only Java Overworld login carried-item
+    /// cleanup consults the registry, and only for its action label.
     pub fn register_deny_rule(
         self: &Arc<Self>,
         owner: DenyRuleOwnerId,
@@ -1757,14 +1791,28 @@ impl Server {
         self.deny_rules.unregister(id)
     }
 
+    /// Returns whether any declarative deny rule declares `action`.
+    #[must_use]
+    pub(crate) fn has_deny_rule_action(&self, action: DenyActions) -> bool {
+        self.deny_rules.has_action(action)
+    }
+
+    /// Returns the union of declared action labels for every rule indexed by
+    /// `item_key`, across all base potion constraints.
+    #[must_use]
+    pub(crate) fn deny_rule_item_actions(&self, item_key: &str) -> DenyActions {
+        self.deny_rules.item_actions(item_key)
+    }
+
     /// Returns the union of declared action labels for an item key and optional
     /// named vanilla base potion.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id. This is a registry query only: no gameplay path
-    /// calls it in this increment.
+    /// named vanilla potion id. Java Overworld login carried-item cleanup consults
+    /// this through its guard path for its own action; other actions are not
+    /// enforced.
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)

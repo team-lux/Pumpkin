@@ -5,17 +5,24 @@
 //! plugin store that created it through a [`DenyRuleOwnerId`]. A
 //! [`DenyRuleLease`] removes only its own registration on drop; because plugin
 //! store teardown drops retained host resources, it also removes every rule that
-//! store left behind. Nothing here is persisted, and no gameplay path consults
-//! these rules in this increment: registering a rule has no gameplay effect.
+//! store left behind. Nothing here is persisted.
+//!
+//! [`DenyActions::LOGIN_CLEANUP`] is enforced during carried-item cleanup for a
+//! Java player in the Overworld when that player logs in. Other action labels
+//! remain declarative data. The existing opt-in banned-potion login guard
+//! remains separate and unchanged.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use bitflags::bitflags;
 use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
+use crate::item::carried::CarriedItemMatch;
+use crate::item::potion::PotionContents;
 use crate::server::Server;
 
 /// Maximum UTF-8 byte length of a deny rule's item key.
@@ -30,8 +37,8 @@ pub const MAX_DENY_RULES: usize = 4096;
 bitflags! {
     /// Declarative action labels attached to a deny rule.
     ///
-    /// These labels are registry data only in this increment; no gameplay path
-    /// enforces them.
+    /// [`Self::LOGIN_CLEANUP`] is enforced for Java players in the Overworld at
+    /// login; the other labels remain registry data.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct DenyActions: u8 {
         /// Item-use action label.
@@ -174,7 +181,8 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared item deny rules.
 ///
-/// The registry is in memory only. No gameplay path reads it in this increment.
+/// The registry is in memory only. Only Java Overworld login carried-item
+/// cleanup consults it; other action labels are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -274,6 +282,43 @@ impl DenyRuleRegistry {
         true
     }
 
+    /// Returns whether any registered rule declares `action`.
+    #[must_use]
+    pub fn has_action(&self, action: DenyActions) -> bool {
+        self.lock_read()
+            .rules
+            .values()
+            .any(|entry| entry.actions.contains(action))
+    }
+
+    /// Returns the union of declared action labels for every rule indexed by
+    /// `item_key`, across all base potion constraints.
+    ///
+    /// `item_key` accepts the same plain or `minecraft:`-prefixed form as
+    /// [`Self::actions_for`].
+    #[must_use]
+    pub fn item_actions(&self, item_key: &str) -> DenyActions {
+        let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
+        let inner = self.lock_read();
+        let Some(index) = inner.by_item.get(item_key) else {
+            return DenyActions::empty();
+        };
+        let mut actions = DenyActions::empty();
+        for id in &index.any_potion {
+            if let Some(entry) = inner.rules.get(id) {
+                actions |= entry.actions;
+            }
+        }
+        for ids in index.by_potion.values() {
+            for id in ids {
+                if let Some(entry) = inner.rules.get(id) {
+                    actions |= entry.actions;
+                }
+            }
+        }
+        actions
+    }
+
     /// Returns the union of declared action labels matching the item and base potion.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
@@ -348,4 +393,44 @@ impl Drop for DenyRuleLease {
             let _ = server.unregister_deny_rule(self.id);
         }
     }
+}
+
+/// Matches one carried stack against registered [`DenyActions::LOGIN_CLEANUP`]
+/// rules without running a guest callback.
+///
+/// A rule without a base potion matches the item key alone. A rule naming a
+/// vanilla base potion matches only the stack's effective named potion id; when
+/// that potion entry exists but its stored type cannot be inspected, the result
+/// is [`CarriedItemMatch::Uninspectable`] if a named-potion rule could apply, so
+/// cleanup preserves and reports the stack instead of guessing. Empty stacks
+/// never match.
+#[must_use]
+pub fn login_cleanup_match(server: &Server, stack: &ItemStack) -> CarriedItemMatch {
+    if stack.is_empty() {
+        return CarriedItemMatch::NoMatch;
+    }
+    let item_key = stack.item.registry_key;
+    if server
+        .deny_rule_actions(item_key, None)
+        .contains(DenyActions::LOGIN_CLEANUP)
+    {
+        return CarriedItemMatch::Match;
+    }
+    if let Some(base_potion_id) = PotionContents::base_potion_id(stack) {
+        if server
+            .deny_rule_actions(item_key, Some(base_potion_id))
+            .contains(DenyActions::LOGIN_CLEANUP)
+        {
+            return CarriedItemMatch::Match;
+        }
+        return CarriedItemMatch::NoMatch;
+    }
+    if PotionContents::has_uninspectable_potion_contents(stack)
+        && server
+            .deny_rule_item_actions(item_key)
+            .contains(DenyActions::LOGIN_CLEANUP)
+    {
+        return CarriedItemMatch::Uninspectable;
+    }
+    CarriedItemMatch::NoMatch
 }

@@ -3,9 +3,11 @@
 //! [`register_rule`] takes a [`DenyRule`] naming a vanilla item registry key,
 //! an optional named vanilla base potion, and one or more action labels
 //! ([`DenyAction`]). Rules are additive, in memory only, and indexed by item key
-//! and optional base potion. Registering a rule does not deny, remove, scan, or
-//! change anything, and no gameplay path consults the registry in this
-//! increment.
+//! and optional base potion. The host consults them locally, with no guest
+//! callback, for Java player login carried-item cleanup (`LoginCleanup`) in the
+//! Overworld only. Other action labels are data only; Bedrock players, simulated
+//! players, other dimensions, and continuous inventory scanning are not covered.
+//! The existing opt-in banned-potion login guard remains separate and unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128

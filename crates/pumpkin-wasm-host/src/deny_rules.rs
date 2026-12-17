@@ -2,10 +2,12 @@
 //!
 //! The guest submits one declarative rule per synchronous host call. The whole
 //! rule is validated before the server registry changes, so a rejected call
-//! installs nothing. Registered rules are additive, in memory only, and are not
-//! consulted by any gameplay path in this increment. The returned host resource
-//! owns one registration; dropping the guest handle deletes the resource and
-//! drops its lease, and plugin store teardown drops retained handles too.
+//! installs nothing. Registered rules are additive, in memory only, and are
+//! consulted by Java Overworld login carried-item cleanup for the
+//! `login-cleanup` action only; other actions remain data only. The returned
+//! host resource owns one registration; dropping the guest handle deletes the
+//! resource and drops its lease, and plugin store teardown drops retained
+//! handles too.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,

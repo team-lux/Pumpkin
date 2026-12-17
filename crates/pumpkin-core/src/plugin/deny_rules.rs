@@ -8,10 +8,12 @@
 //! store left behind. Nothing here is persisted.
 //!
 //! [`DenyActions::BREW`] is enforced by the Overworld brewing stand output guard,
-//! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard, and
+//! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard,
 //! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
-//! cleanup. Other action labels remain declarative data. The existing opt-in
-//! banned-potion login and brewing guards remain separate and unchanged.
+//! cleanup, and [`DenyActions::PLAYER_PICKUP`] by the Java Overworld direct
+//! player pickup guard. Other action labels remain declarative data. The
+//! existing opt-in banned-potion login and brewing guards remain separate and
+//! unchanged.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -42,9 +44,10 @@ bitflags! {
     /// Declarative action labels attached to a deny rule.
     ///
     /// [`Self::BREW`] is enforced for Overworld brewing stand outputs,
-    /// [`Self::CRAFT`] for Java Overworld player crafting outputs, and
+    /// [`Self::CRAFT`] for Java Overworld player crafting outputs,
     /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
-    /// Overworld at login; the other labels remain registry data.
+    /// Overworld at login, and [`Self::PLAYER_PICKUP`] for direct Java
+    /// Overworld player pickup; the other labels remain registry data.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct DenyActions: u8 {
         /// Item-use action label.
@@ -188,8 +191,9 @@ struct Inner {
 /// Server-owned registry of plugin-declared item deny rules.
 ///
 /// The registry is in memory only. Only the Overworld brewing stand output guard,
-/// the Java Overworld player crafting output guard, and Java Overworld login
-/// carried-item cleanup consult it; other action labels are not enforced.
+/// the Java Overworld player crafting output guard, direct Java Overworld player
+/// pickup, and Java Overworld login carried-item cleanup consult it; other action
+/// labels are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -500,7 +504,8 @@ pub fn java_overworld_action_denied(
     stack: &ItemStack,
     action: DenyActions,
 ) -> bool {
-    if stack.is_empty()
+    if !server.has_deny_rules()
+        || stack.is_empty()
         || !matches!(player.client.as_ref(), ClientPlatform::Java(_))
         || player.world().dimension != Dimension::OVERWORLD
     {

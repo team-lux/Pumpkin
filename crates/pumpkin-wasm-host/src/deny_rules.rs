@@ -3,13 +3,20 @@
 //! The guest submits one declarative rule per synchronous host call. The whole
 //! rule is validated before the server registry changes, so a rejected call
 //! installs nothing. Registered rules are additive, in memory only, and the
-//! host consults them locally, with no guest callback, for four actions only:
+//! host consults them locally, with no guest callback, for five actions only:
+//! `use` only for Java Overworld players using the three vanilla potion item
+//! types (`potion`, `splash_potion`, `lingering_potion`) at item-use entry,
+//! authoritative active-drink completion, splash/lingering throw, and
+//! potion-specific use-on-block behavior after ordinary block interaction;
 //! `craft` on Java Overworld player crafting outputs, `player-pickup` on direct
 //! Java Overworld item pickup, `brew` on Overworld brewing stand outputs, and
-//! `login-cleanup` during Java Overworld login carried-item cleanup. Other
-//! actions remain data only. The returned host resource owns one registration;
-//! dropping the guest handle deletes the resource and drops its lease, and
-//! plugin store teardown drops retained handles too.
+//! `login-cleanup` during Java Overworld login carried-item cleanup. Each action
+//! decision is evaluated at one point in time; a rule registered after that
+//! decision may apply to the next action, and a read guard is not held across a
+//! plugin callback. Other actions and other item-use routes remain data only.
+//! The returned host resource owns one registration; dropping the guest handle
+//! deletes the resource and drops its lease, and plugin store teardown drops
+//! retained handles too.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,

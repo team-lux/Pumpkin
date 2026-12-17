@@ -42,6 +42,7 @@ pub use deny_rules::{
 };
 pub(crate) use deny_rules::{
     DenyRuleReadGuard, DenyRuleRegistry, java_overworld_action_denied, java_overworld_in_scope,
+    potion_use_denied_in,
 };
 use unload::{UnloadGuard, release_library};
 

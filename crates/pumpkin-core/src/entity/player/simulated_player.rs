@@ -257,13 +257,14 @@ impl SimulatedPlayer {
         } else if held.is_empty() {
             false
         } else {
-            let item_result = server.item_registry.use_on_block(
+            let item_result = server.item_registry.use_on_block_with_hand(
                 &mut held,
                 &self.player,
                 *position,
                 face,
                 cursor_pos,
                 block,
+                Some(hand),
                 &server,
             );
             if should_try_block_placement(&item_result)

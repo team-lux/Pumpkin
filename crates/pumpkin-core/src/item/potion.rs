@@ -216,7 +216,7 @@ impl PotionContents {
             .position(|(component_id, _)| *component_id == id)
     }
 
-    fn is_potion_item(stack: &ItemStack) -> bool {
+    pub fn is_potion_item(stack: &ItemStack) -> bool {
         stack.item == &Item::POTION
             || stack.item == &Item::SPLASH_POTION
             || stack.item == &Item::LINGERING_POTION

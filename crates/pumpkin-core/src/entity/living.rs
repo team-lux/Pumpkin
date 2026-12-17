@@ -1258,6 +1258,32 @@ impl LivingEntity {
         self.set_bedrock_blocking(false);
     }
 
+    /// Returns the active hand when a registered `USE` rule denies the active
+    /// potion use, including a rule registered after the use began.
+    ///
+    /// Only a potion in the active item slot is cancellable; a denied potion
+    /// merely held in the live hand must not cancel an unrelated active item.
+    fn denied_active_potion_hand(
+        &self,
+        caller: &dyn EntityBase,
+        rules: &crate::plugin::DenyRuleReadGuard<'_>,
+        item: &ItemStack,
+    ) -> Option<Hand> {
+        if !crate::item::potion::PotionContents::is_potion_item(item) {
+            return None;
+        }
+        let player = caller.get_player()?;
+        let hand = (*self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .unwrap_or(Hand::Right);
+        let live_stack = player.inventory().get_stack_in_hand(hand);
+        (crate::plugin::potion_use_denied_in(rules, player, item)
+            || crate::plugin::potion_use_denied_in(rules, player, &live_stack))
+        .then_some(hand)
+    }
+
     pub fn was_recently_stabbed(&self, target_id: i32, now: i32, allowed_ticks: i32) -> bool {
         self.recent_kinetic_enemies
             .lock()
@@ -5206,9 +5232,23 @@ impl EntityBase for LivingEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(item) = item_in_use.as_ref() {
-                server
-                    .item_registry
-                    .on_use_tick(item, caller, remaining_use_ticks);
+                let denied_hand = {
+                    let rules = crate::item::potion::PotionContents::is_potion_item(item)
+                        .then(|| server.deny_rules_read());
+                    rules
+                        .as_ref()
+                        .and_then(|rules| self.denied_active_potion_hand(caller, rules, item))
+                };
+                if let Some(hand) = denied_hand {
+                    self.clear_active_hand();
+                    if let Some(player) = caller.get_player() {
+                        crate::net::java::play::use_item::force_hand_slot(player, hand);
+                    }
+                } else {
+                    server
+                        .item_registry
+                        .on_use_tick(item, caller, remaining_use_ticks);
+                }
             }
         }
 
@@ -5242,75 +5282,91 @@ impl EntityBase for LivingEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(item) = item_in_use.as_ref() {
-                // Consume item
-                self.consume_food_and_effects(caller, item);
-
-                if let Some(player) = caller.get_player() {
-                    player.trigger_advancement(
-                        crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
-                            item_id: format!("minecraft:{}", item.item.registry_key),
-                        },
-                    );
-
-                    // Vanilla `ItemStack.finishUsingItem`: consume one, then apply `use_remainder`.
-                    let finish_using = |stack: ItemStack| {
-                        Self::apply_use_remainder(
-                            item,
-                            stack,
-                            player.gamemode.load() == GameMode::Creative,
-                            |mut extra| {
-                                if !player.inventory.insert_stack_anywhere(&mut extra)
-                                    && !extra.is_empty()
-                                {
-                                    player.drop_item(extra);
-                                }
-                            },
-                        )
-                    };
-
-                    // Prefer modifying the exact stack that matches the consumed item:
-                    // 1) selected hotbar (held_item)
-                    // 2) off-hand
-                    // 3) fallback to active_hand if the above didn't match
-                    let mut handled = false;
-
-                    // Check main hand (hotbar selected)
-                    let held = player.inventory.held_item();
-                    if held.are_items_and_components_equal(item) {
-                        player.inventory.set_held_item(finish_using(held));
-                        handled = true;
+                // Evaluate the rule once for this completion decision. A rule
+                // registered after this point applies to the next action, and the
+                // guard is dropped before consumption can fire plugin callbacks.
+                let denied_hand = {
+                    let rules = crate::item::potion::PotionContents::is_potion_item(item)
+                        .then(|| server.deny_rules_read());
+                    rules
+                        .as_ref()
+                        .and_then(|rules| self.denied_active_potion_hand(caller, rules, item))
+                };
+                if let Some(hand) = denied_hand {
+                    if let Some(player) = caller.get_player() {
+                        crate::net::java::play::use_item::force_hand_slot(player, hand);
                     }
+                } else {
+                    // Consume item
+                    self.consume_food_and_effects(caller, item);
 
-                    if !handled {
-                        // Check off-hand
-                        let off_hand = player.inventory.off_hand_item();
-                        if off_hand.are_items_and_components_equal(item) {
-                            player
-                                .inventory
-                                .set_stack_in_hand(Hand::Left, finish_using(off_hand));
+                    if let Some(player) = caller.get_player() {
+                        player.trigger_advancement(
+                            crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
+                                item_id: format!("minecraft:{}", item.item.registry_key),
+                            },
+                        );
+
+                        // Vanilla `ItemStack.finishUsingItem`: consume one, then apply `use_remainder`.
+                        let finish_using = |stack: ItemStack| {
+                            Self::apply_use_remainder(
+                                item,
+                                stack,
+                                player.gamemode.load() == GameMode::Creative,
+                                |mut extra| {
+                                    if !player.inventory.insert_stack_anywhere(&mut extra)
+                                        && !extra.is_empty()
+                                    {
+                                        player.drop_item(extra);
+                                    }
+                                },
+                            )
+                        };
+
+                        // Prefer modifying the exact stack that matches the consumed item:
+                        // 1) selected hotbar (held_item)
+                        // 2) off-hand
+                        // 3) fallback to active_hand if the above didn't match
+                        let mut handled = false;
+
+                        // Check main hand (hotbar selected)
+                        let held = player.inventory.held_item();
+                        if held.are_items_and_components_equal(item) {
+                            player.inventory.set_held_item(finish_using(held));
                             handled = true;
                         }
-                    }
 
-                    if !handled {
-                        // Use stored active_hand (as a fallback)
-                        let active_hand = *self
-                            .active_hand
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let hand_to_modify = active_hand.unwrap_or(Hand::Right);
-                        let item_stack = self.get_stack_in_hand(caller, hand_to_modify);
-                        player
-                            .inventory
-                            .set_stack_in_hand(hand_to_modify, finish_using(item_stack));
-                    }
+                        if !handled {
+                            // Check off-hand
+                            let off_hand = player.inventory.off_hand_item();
+                            if off_hand.are_items_and_components_equal(item) {
+                                player
+                                    .inventory
+                                    .set_stack_in_hand(Hand::Left, finish_using(off_hand));
+                                handled = true;
+                            }
+                        }
 
-                    if let Some(cooldown) = item.get_use_cooldown() {
-                        let group = cooldown
-                            .cooldown_group
-                            .clone()
-                            .unwrap_or_else(|| item.item.registry_key.to_string());
-                        player.start_cooldown(group, (cooldown.seconds * 20.0) as i32);
+                        if !handled {
+                            // Use stored active_hand (as a fallback)
+                            let active_hand = *self
+                                .active_hand
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let hand_to_modify = active_hand.unwrap_or(Hand::Right);
+                            let item_stack = self.get_stack_in_hand(caller, hand_to_modify);
+                            player
+                                .inventory
+                                .set_stack_in_hand(hand_to_modify, finish_using(item_stack));
+                        }
+
+                        if let Some(cooldown) = item.get_use_cooldown() {
+                            let group = cooldown
+                                .cooldown_group
+                                .clone()
+                                .unwrap_or_else(|| item.item.registry_key.to_string());
+                            player.start_cooldown(group, (cooldown.seconds * 20.0) as i32);
+                        }
                     }
                 }
 

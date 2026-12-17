@@ -5,12 +5,12 @@ use pumpkin_util::math::position::BlockPos;
 use wasmtime::component::Resource;
 
 use crate::{
-    state::PluginHostState,
     pumpkin::plugin::{
         common::BlockPos as WitBlockPos,
         protected_regions::{Host, ProtectedRegion as WitProtectedRegion},
         world::World as WitWorld,
     },
+    state::PluginHostState,
 };
 
 struct RegionHandle {

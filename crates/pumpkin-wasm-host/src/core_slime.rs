@@ -16,12 +16,12 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use crate::state::PluginHostState;
 use pumpkin_core::entity::EntityBase;
 use pumpkin_core::entity::mob::slime::SlimeEntity;
 use pumpkin_core::world::{TargetDamageLease, World};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_util::math::vector3::Vector3;
-use crate::state::PluginHostState;
 use uuid::Uuid;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 

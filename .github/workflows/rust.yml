@@ -132,7 +132,9 @@ jobs:
       - name: Generate bindings and validate WIT packages
         run: |
           for version in v0.2; do
-            wit-bindgen rust "crates/pumpkin-plugin-wit/$version" --out-dir "$RUNNER_TEMP/bindings-$version"
+            for world in plugin plugin-with-damage-admission; do
+              wit-bindgen rust "crates/pumpkin-plugin-wit/$version" --world "$world" --out-dir "$RUNNER_TEMP/bindings-$version-$world"
+            done
             wasm-tools component wit "crates/pumpkin-plugin-wit/$version" --wasm -o "$RUNNER_TEMP/pumpkin-$version.wasm"
             wasm-tools validate "$RUNNER_TEMP/pumpkin-$version.wasm"
           done

@@ -12,11 +12,11 @@
 
 use std::sync::{Arc, Weak};
 
+use crate::{plugin::WasmPlugin, state::PluginHostState};
 use pumpkin_core::server::Server;
 use pumpkin_core::world::{TargetDamageAdmission, TargetDamageLease, TargetDamageRequest};
 use pumpkin_data::damage::DamageType as NativeDamageType;
 use pumpkin_data::entity::EntityType;
-use crate::{plugin::WasmPlugin, state::PluginHostState};
 use wasmtime::component::Resource;
 
 use crate::{

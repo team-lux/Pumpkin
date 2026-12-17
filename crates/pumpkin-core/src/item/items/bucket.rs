@@ -425,6 +425,7 @@ fn try_place_powder_snow(
     Some(target_pos)
 }
 
+#[allow(clippy::too_many_lines)]
 fn try_place_liquid(
     world: &Arc<World>,
     item: &Item,

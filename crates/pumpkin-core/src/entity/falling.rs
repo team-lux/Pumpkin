@@ -227,6 +227,7 @@ impl EntityBase for FallingEntity {
         !self.get_entity().is_removed()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
         let entity = &self.entity;
         if self.block_state_id.load() == BlockStateId::AIR {

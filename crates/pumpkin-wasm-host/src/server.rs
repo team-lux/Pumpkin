@@ -572,7 +572,7 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (nation_id, sender, message);
+            let _ = (&server, nation_id, sender, message);
             Ok(Err("local management events are unavailable".to_string()))
         }
     }
@@ -605,7 +605,7 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (nation, actor, action, target);
+            let _ = (&server, nation, actor, action, target);
             Ok(Err("local management events are unavailable".to_string()))
         }
     }

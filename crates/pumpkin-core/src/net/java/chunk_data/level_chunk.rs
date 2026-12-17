@@ -59,6 +59,7 @@ impl CChunkData<'_> {
         self.write_packet_data_inner(&mut write, version, Some((anti_xray, level)))
     }
 
+    #[allow(clippy::too_many_lines, clippy::trivially_copy_pass_by_ref)]
     fn write_packet_data_inner(
         &self,
         mut write: impl Write,

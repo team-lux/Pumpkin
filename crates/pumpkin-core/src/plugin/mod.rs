@@ -2490,6 +2490,7 @@ impl PluginManager {
     }
 }
 
+#[cfg(test)]
 fn required_permissions(requested: &[String], is_blocked: impl Fn(&str) -> bool) -> Vec<String> {
     requested
         .iter()

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use pumpkin_core::item::potion::{BannedPotionRemoval, PotionContents};
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{
@@ -7,6 +9,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
 
+#[allow(clippy::needless_pass_by_value)]
 fn potion(item: &'static Item, variant: Potion) -> ItemStack {
     let mut stack = ItemStack::new(1, item);
     stack.set_data_component(PotionContentsImpl {

@@ -169,9 +169,7 @@ pub trait FlowingFluid: Send + Sync {
             && !world.is_in_protected_region(&below_pos);
 
         // Try to flow down first
-        if is_hole
-            && let Some(permit) = world.acquire_break_permit(&below_pos)
-        {
+        if is_hole && let Some(permit) = world.acquire_break_permit(&below_pos) {
             let falling_props = self.get_flowing(Level::L8, true);
             self.spread_to(world, fluid, &below_pos, falling_props);
             drop(permit);

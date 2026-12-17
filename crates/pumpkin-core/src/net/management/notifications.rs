@@ -36,11 +36,14 @@ use crate::{
 
 const HOST_NOTIFICATION_VERSION: u8 = 1;
 pub(super) const MAX_PLAYER_NAME_BYTES: usize = 256;
+// Used by the Linux-only local event stream and the notification unit tests.
+#[cfg(any(target_os = "linux", test))]
 pub(super) const MAX_COMMAND_BYTES: usize = 512;
 pub(super) const MAX_DEATH_MESSAGE_BYTES: usize = 512;
 pub(super) const MAX_ADVANCEMENT_ID_BYTES: usize = 256;
 pub(super) const MAX_ADVANCEMENT_TITLE_BYTES: usize = 128;
 const MAX_ADVANCEMENT_ICON_BYTES: usize = 256;
+#[cfg(target_os = "linux")]
 pub(super) const COMMAND_ARGUMENTS_OMITTED: &str = " [arguments omitted]";
 const COMMAND_TRUNCATED_SUFFIX: &str = " [truncated]";
 const OP_GLOBAL_CHAT: &str = "global_chat";
@@ -122,6 +125,7 @@ pub(super) fn is_valid_chat_body(message: &str) -> bool {
 ///
 /// Wrapper arguments can hold private text, for example `execute run nc <message>`,
 /// so only the first whitespace-separated token is published there.
+#[cfg(target_os = "linux")]
 pub(super) fn command_summary(command: &str) -> Option<String> {
     let mut tokens = command.split_whitespace();
     let root = tokens.next()?;
@@ -133,6 +137,7 @@ pub(super) fn command_summary(command: &str) -> Option<String> {
     is_valid_command(&summary).then_some(summary)
 }
 
+#[cfg(target_os = "linux")]
 fn is_valid_command(command: &str) -> bool {
     !command.is_empty()
         && command.len() <= MAX_COMMAND_BYTES

@@ -91,7 +91,7 @@ pub(super) struct TransformedExtra {
 }
 
 impl TransformedExtra {
-    pub(super) fn plain(data: Bytes) -> Self {
+    pub(super) const fn plain(data: Bytes) -> Self {
         Self {
             data,
             waypoint: None,
@@ -856,6 +856,7 @@ async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 'static>(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_outgoing_packet_writer_with_capacity_released<
     W: AsyncWrite + Unpin + Send + 'static,
 >(

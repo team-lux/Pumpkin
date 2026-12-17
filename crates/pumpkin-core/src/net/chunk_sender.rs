@@ -47,8 +47,9 @@ pub fn encode_base_payload(
     chunk_buf
         .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
         .ok()?;
-    let biomes = CachedChunkBiomeResolver::new(chunk, &level.loaded_chunks, level.biome_zoom_seed())
-        .fill_sections();
+    let biomes =
+        CachedChunkBiomeResolver::new(chunk, &level.loaded_chunks, level.biome_zoom_seed())
+            .fill_sections();
     let has_skylight = level.world_gen.load().dimension().has_skylight;
     CChunkData::new(chunk, &biomes, has_skylight)
         .write_packet_data_anti_xray(&mut chunk_buf, &CURRENT_MC_VERSION, anti_xray, level)

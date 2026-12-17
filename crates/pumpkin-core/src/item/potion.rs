@@ -335,7 +335,7 @@ impl PotionContents {
             })
     }
 
-    fn is_item_bearing_component(id: DataComponent) -> bool {
+    const fn is_item_bearing_component(id: DataComponent) -> bool {
         matches!(
             id,
             DataComponent::Container

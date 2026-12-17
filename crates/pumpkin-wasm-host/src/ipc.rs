@@ -4,11 +4,11 @@ use crate::pumpkin::{
     self,
     plugin::ipc::{IpcMessage, MailboxError, MailboxMessage, PluginId},
 };
+use crate::state::PluginHostState;
 use pumpkin_core::plugin::{
     Context,
     mailbox::{MAX_MESSAGE_BYTES, MAX_PLUGIN_ID_BYTES, MailboxError as HostMailboxError},
 };
-use crate::state::PluginHostState;
 use std::sync::{Arc, Weak};
 use wasmtime::StoreContextMut;
 use wasmtime::component::{Accessor, HasSelf, Linker, WasmList};

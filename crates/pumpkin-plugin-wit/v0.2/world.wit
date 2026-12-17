@@ -411,6 +411,13 @@ interface %world {
         get-position: func() -> position;
         get-world: func() -> %world;
 
+        /// Restricts this entity's visibility to the listed player UUIDs.
+        /// An empty list hides it from every player. The restriction lasts until
+        /// cleared or the entity is removed.
+        set-viewer-filter: func(viewers: list<uuid>);
+        /// Removes any viewer restriction.
+        clear-viewer-filter: func();
+
         get-yaw: func() -> f32;
         get-pitch: func() -> f32;
         get-head-yaw: func() -> f32;

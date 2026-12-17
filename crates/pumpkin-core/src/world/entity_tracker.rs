@@ -144,6 +144,8 @@ pub struct TrackedEntity {
     pub update_interval: u32,
     pub track_deltas: bool,
     seen_by: RwLock<FxHashMap<Uuid, Arc<TrackingViewer>>>,
+    /// When set, only these player UUIDs may be paired as viewers.
+    viewer_filter: RwLock<Option<FxHashSet<Uuid>>>,
     retired: AtomicBool,
     /// Bedrock players in `seen_by`.
     bedrock_watchers: AtomicU32,
@@ -190,6 +192,7 @@ impl TrackedEntity {
             update_interval,
             track_deltas,
             seen_by: RwLock::default(),
+            viewer_filter: RwLock::new(None),
             retired: AtomicBool::new(false),
             bedrock_watchers: AtomicU32::new(0),
             last_section_pos: AtomicCell::new(last_section_pos),
@@ -223,6 +226,42 @@ impl TrackedEntity {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(uuid)
+    }
+
+    fn is_allowed(&self, uuid: &Uuid) -> bool {
+        self.viewer_filter
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|filter| filter.contains(uuid))
+    }
+
+    /// Restricts viewers to `viewers` (empty hides the entity from everyone),
+    /// then re-pairs online players.
+    pub fn set_viewer_filter(&self, viewers: impl IntoIterator<Item = Uuid>, world: &World) {
+        self.apply_viewer_filter(Some(viewers.into_iter().collect()), world);
+    }
+
+    /// Clears any viewer restriction, then re-pairs online players.
+    pub fn clear_viewer_filter(&self, world: &World) {
+        self.apply_viewer_filter(None, world);
+    }
+
+    fn apply_viewer_filter(&self, filter: Option<FxHashSet<Uuid>>, world: &World) {
+        {
+            let mut viewer_filter = self
+                .viewer_filter
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *viewer_filter == filter {
+                return;
+            }
+            *viewer_filter = filter;
+        }
+        let players = world.players.load();
+        for player in players.iter() {
+            self.update_player(player, world);
+        }
     }
 
     /// Vanilla `ServerEntity.sendChanges`. Non-player entities only.
@@ -618,6 +657,10 @@ impl TrackedEntity {
         effective_range: u32,
         chunk_changed: bool,
     ) {
+        if !self.is_allowed(&player.gameprofile.id) {
+            self.remove_player(player);
+            return;
+        }
         let dx = player_pos.x - entity_pos.x;
         let dz = player_pos.z - entity_pos.z;
         let dist_sq = dx.mul_add(dx, dz * dz);
@@ -1555,6 +1598,9 @@ impl TrackedEntity {
     fn insert_viewer(&self, player: &Arc<Player>) -> Option<Arc<TrackingViewer>> {
         use std::collections::hash_map::Entry;
 
+        if !self.is_allowed(&player.gameprofile.id) {
+            return None;
+        }
         let _transition = self.lock_pairing_transitions();
         let mut viewers = self.seen_by.write().unwrap_or_else(PoisonError::into_inner);
         if self.retired.load(Relaxed) || self.entity.get_entity().is_removed() {
@@ -1982,6 +2028,28 @@ mod tests {
                     .await?
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewer_filter_excludes_unlisted_players() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (target, _target_peer) = java_sound_recipient(&server, &world, "FilterTarget")?;
+        let tracked = TrackedEntity::new(target.clone(), 64, 1, true);
+        let (allowed, _allowed_peer) = java_sound_recipient(&server, &world, "AllowedViewer")?;
+        let (hidden, _hidden_peer) = java_sound_recipient(&server, &world, "HiddenViewer")?;
+
+        tracked.set_viewer_filter([allowed.gameprofile.id], &world);
+        assert!(tracked.is_allowed(&allowed.gameprofile.id));
+        assert!(!tracked.is_allowed(&hidden.gameprofile.id));
+        assert!(tracked.insert_viewer(&allowed).is_some());
+        assert!(tracked.insert_viewer(&hidden).is_none());
+
+        tracked.clear_viewer_filter(&world);
+        assert!(tracked.is_allowed(&hidden.gameprofile.id));
+        server.shutdown().await;
         Ok(())
     }
 

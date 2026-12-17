@@ -107,6 +107,30 @@ impl HostEntity for PluginHostState {
             .map_err(|_| wasmtime::Error::msg("failed to add world resource"))
     }
 
+    fn set_viewer_filter(
+        &mut self,
+        entity: Resource<Entity>,
+        viewers: Vec<Uuid>,
+    ) -> wasmtime::Result<()> {
+        let entity = self.get(&entity)?;
+        let base = entity.get_entity();
+        let world = base.world.load_full();
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(base.entity_id) {
+            tracked.set_viewer_filter(viewers.iter().map(Uuid::from_wit), &world);
+        }
+        Ok(())
+    }
+
+    fn clear_viewer_filter(&mut self, entity: Resource<Entity>) -> wasmtime::Result<()> {
+        let entity = self.get(&entity)?;
+        let base = entity.get_entity();
+        let world = base.world.load_full();
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(base.entity_id) {
+            tracked.clear_viewer_filter(&world);
+        }
+        Ok(())
+    }
+
     fn get_yaw(&mut self, entity: Resource<Entity>) -> wasmtime::Result<f32> {
         let entity = self.get(&entity)?;
         Ok(entity.get_entity().yaw.load())

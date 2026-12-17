@@ -76,10 +76,13 @@ impl CarriedItemRemoval {
 /// [`CarriedItemRemoval::retained_uninspectable`]; a cleared nested stack is
 /// dropped from its container.
 ///
-/// A stack the matcher reports as [`CarriedItemMatch::Uninspectable`] is kept
-/// and counted in [`CarriedItemRemoval::retained_uninspectable`]; the matcher
-/// should use that result only when a rule could apply but its decision depends
-/// on data it cannot inspect.
+/// A matching stack kept for embedded item data is retained as a whole, but its
+/// own inspectable `Container` and `BundleContents` values are still traversed
+/// so other matching stacks inside can be removed. A stack the matcher reports
+/// as [`CarriedItemMatch::Uninspectable`] is likewise kept and counted in
+/// [`CarriedItemRemoval::retained_uninspectable`] while its inspectable carried
+/// containers are still scanned; the matcher should use that result only when
+/// a rule could apply but its decision depends on data it cannot inspect.
 ///
 /// Traversal descends through the effective `Container` (shulker boxes) and
 /// `BundleContents` values by mutating an explicit patch entry in place. A
@@ -97,8 +100,30 @@ pub fn remove_matching_carried_items<F>(stack: &mut ItemStack, matcher: F) -> Ca
 where
     F: Fn(&ItemStack) -> CarriedItemMatch,
 {
+    remove_matching_carried_items_with_retained_policy(stack, matcher, true)
+}
+
+/// Shared traversal with a policy for retained matching stacks.
+///
+/// When `descend_into_retained` is false, a matching stack that must be kept
+/// stops the scan for its subtree, preserving the original focused-removal
+/// behavior. When true, its inspectable carried containers are still traversed.
+pub(crate) fn remove_matching_carried_items_with_retained_policy<F>(
+    stack: &mut ItemStack,
+    matcher: F,
+    descend_into_retained: bool,
+) -> CarriedItemRemoval
+where
+    F: Fn(&ItemStack) -> CarriedItemMatch,
+{
     let mut removal = CarriedItemRemoval::default();
-    remove_matching_at_depth(stack, MAX_NESTED_CONTAINER_DEPTH, &matcher, &mut removal);
+    remove_matching_at_depth(
+        stack,
+        MAX_NESTED_CONTAINER_DEPTH,
+        &matcher,
+        descend_into_retained,
+        &mut removal,
+    );
     removal
 }
 
@@ -279,30 +304,36 @@ fn remove_matching_at_depth(
     stack: &mut ItemStack,
     remaining_depth: u8,
     matcher: &dyn Fn(&ItemStack) -> CarriedItemMatch,
+    descend_into_retained: bool,
     removal: &mut CarriedItemRemoval,
 ) -> bool {
     if !stack.is_empty() {
         match matcher(stack) {
             CarriedItemMatch::Uninspectable => {
                 removal.retained_uninspectable += 1;
-                return false;
-            }
-            CarriedItemMatch::Match => {
-                match stored_item_data(stack) {
-                    StoredItemData::Present => {
-                        removal.retained_with_item_data += 1;
-                        return false;
-                    }
-                    StoredItemData::Uninspectable => {
-                        removal.retained_uninspectable += 1;
-                        return false;
-                    }
-                    StoredItemData::None => {}
+                if !descend_into_retained {
+                    return false;
                 }
-                stack.clear();
-                removal.removed += 1;
-                return true;
             }
+            CarriedItemMatch::Match => match stored_item_data(stack) {
+                StoredItemData::Present => {
+                    removal.retained_with_item_data += 1;
+                    if !descend_into_retained {
+                        return false;
+                    }
+                }
+                StoredItemData::Uninspectable => {
+                    removal.retained_uninspectable += 1;
+                    if !descend_into_retained {
+                        return false;
+                    }
+                }
+                StoredItemData::None => {
+                    stack.clear();
+                    removal.removed += 1;
+                    return true;
+                }
+            },
             CarriedItemMatch::NoMatch => {}
         }
     }
@@ -325,8 +356,8 @@ fn remove_matching_at_depth(
     }
 
     let nested_depth = remaining_depth - 1;
-    remove_from_container(stack, nested_depth, matcher, removal);
-    remove_from_bundle(stack, nested_depth, matcher, removal);
+    remove_from_container(stack, nested_depth, matcher, descend_into_retained, removal);
+    remove_from_bundle(stack, nested_depth, matcher, descend_into_retained, removal);
     false
 }
 
@@ -334,6 +365,7 @@ fn remove_from_container(
     stack: &mut ItemStack,
     remaining_depth: u8,
     matcher: &dyn Fn(&ItemStack) -> CarriedItemMatch,
+    descend_into_retained: bool,
     removal: &mut CarriedItemRemoval,
 ) {
     let Some(position) = first_patch_position(stack, DataComponent::Container) else {
@@ -358,6 +390,7 @@ fn remove_from_container(
                 &mut container.items[read].1,
                 remaining_depth,
                 matcher,
+                descend_into_retained,
                 removal,
             ) {
                 if write != read {
@@ -375,6 +408,7 @@ fn remove_from_bundle(
     stack: &mut ItemStack,
     remaining_depth: u8,
     matcher: &dyn Fn(&ItemStack) -> CarriedItemMatch,
+    descend_into_retained: bool,
     removal: &mut CarriedItemRemoval,
 ) {
     let Some(position) = first_patch_position(stack, DataComponent::BundleContents) else {
@@ -392,7 +426,13 @@ fn remove_from_bundle(
             removal.unscanned = true;
             return;
         };
-        remove_from_bundle_contents(bundle, remaining_depth, matcher, removal);
+        remove_from_bundle_contents(
+            bundle,
+            remaining_depth,
+            matcher,
+            descend_into_retained,
+            removal,
+        );
     }
 }
 
@@ -400,6 +440,7 @@ fn remove_from_bundle_contents(
     bundle: &mut BundleContentsImpl,
     remaining_depth: u8,
     matcher: &dyn Fn(&ItemStack) -> CarriedItemMatch,
+    descend_into_retained: bool,
     removal: &mut CarriedItemRemoval,
 ) {
     let preselected = bundle.selected_item;
@@ -417,6 +458,7 @@ fn remove_from_bundle_contents(
             &mut bundle.items[original],
             remaining_depth,
             matcher,
+            descend_into_retained,
             removal,
         ) {
             removed_any = true;

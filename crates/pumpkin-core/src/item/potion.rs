@@ -1,5 +1,7 @@
 use crate::entity::living::{EffectSource, LivingEntity};
-use crate::item::carried::{CarriedItemMatch, CarriedItemRemoval, remove_matching_carried_items};
+use crate::item::carried::{
+    CarriedItemMatch, CarriedItemRemoval, remove_matching_carried_items_with_retained_policy,
+};
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{DataComponentImpl, PotionContentsImpl};
 use pumpkin_data::effect::StatusEffect;
@@ -177,30 +179,34 @@ impl PotionContents {
     /// containers nested inside it, in place.
     ///
     /// This is the legacy banned-variant guard; [`Self::remove_banned_potions`]
-    /// delegates to the shared [`remove_matching_carried_items`] traversal, which
-    /// applies the same embedded-item and bounds protections described there.
-    /// A potion item whose effective `PotionContents` value has a mismatched
-    /// stored type is kept and counted in
+    /// delegates to the shared carried-item traversal with its original
+    /// non-descending retained-stack policy, so a kept banned stack still stops
+    /// that subtree. A potion item whose effective `PotionContents` value has a
+    /// mismatched stored type is kept and counted in
     /// [`CarriedItemRemoval::retained_uninspectable`] instead of being classified
     /// or cleared.
     #[must_use]
     pub fn remove_banned_potions(stack: &mut ItemStack) -> BannedPotionRemoval {
-        remove_matching_carried_items(stack, |stack| {
-            if !Self::is_potion_item(stack) {
-                return CarriedItemMatch::NoMatch;
-            }
-            if matches!(
-                Self::effective_potion_contents(stack),
-                EffectivePotionContents::Uninspectable
-            ) {
-                return CarriedItemMatch::Uninspectable;
-            }
-            if Self::is_banned_potion_variant(stack) {
-                CarriedItemMatch::Match
-            } else {
-                CarriedItemMatch::NoMatch
-            }
-        })
+        remove_matching_carried_items_with_retained_policy(
+            stack,
+            |stack| {
+                if !Self::is_potion_item(stack) {
+                    return CarriedItemMatch::NoMatch;
+                }
+                if matches!(
+                    Self::effective_potion_contents(stack),
+                    EffectivePotionContents::Uninspectable
+                ) {
+                    return CarriedItemMatch::Uninspectable;
+                }
+                if Self::is_banned_potion_variant(stack) {
+                    CarriedItemMatch::Match
+                } else {
+                    CarriedItemMatch::NoMatch
+                }
+            },
+            false,
+        )
     }
 
     fn first_patch_position(stack: &ItemStack, id: DataComponent) -> Option<usize> {

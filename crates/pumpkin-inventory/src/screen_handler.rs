@@ -255,6 +255,21 @@ pub trait InventoryPlayer: Send + Sync {
         false
     }
 
+    /// Runs `action` while this player is allowed to take `stack` as a crafting
+    /// output.
+    ///
+    /// Implementations with declarative rules keep their read guard held across
+    /// `action` so a concurrent registration cannot interleave between the rule
+    /// check and the transfer. `action` must perform only the transfer and must
+    /// not fire plugin events or guest callbacks.
+    fn with_crafted_item_allowed(&self, stack: &ItemStack, action: &mut dyn FnMut()) -> bool {
+        if self.denies_crafted_item(stack) {
+            return false;
+        }
+        action();
+        true
+    }
+
     /// Called when the player takes a crafted item from a crafting result slot.
     fn on_recipe_crafted(&self, _item: &ItemStack) {}
 
@@ -1086,6 +1101,8 @@ pub trait ScreenHandler: Send + Sync {
 
                 let mut moved_stack = self.quick_move(player, slot_index);
 
+                // Each quick_move revalidates its own take guard, so repeated
+                // crafted outputs cannot reuse the initial permission check.
                 while !moved_stack.is_empty()
                     && ItemStack::are_items_and_components_equal(
                         &slot.get_cloned_stack(),
@@ -1123,19 +1140,28 @@ pub trait ScreenHandler: Send + Sync {
                 {
                     if click_type == MouseClick::Left && !slot_stack.is_empty() {
                         if can_grab
-                            && slot.can_take_items(player)
                             && pumpkin_data::data_component_impl::BundleContentsImpl::can_item_be_in_bundle(&slot_stack)
                         {
                             let max_to_add = cursor_stack
                                 .get_data_component::<pumpkin_data::data_component_impl::BundleContentsImpl>()
                                 .map_or(0, |b| b.max_amount_to_add(&slot_stack));
                             if max_to_add > 0 {
-                                let mut taken =
-                                    slot.safe_take(slot_stack.item_count, max_to_add, player);
-                                if !taken.is_empty()
-                                    && let Some(bundle) = cursor_stack.get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
-                                {
-                                    bundle.try_insert(&mut taken);
+                                let mut taken_callback = None;
+                                let allowed = slot.with_take_items_allowed(player, &mut || {
+                                    let Some(mut taken) = slot.try_take_stack_range_under_permit(
+                                        slot_stack.item_count,
+                                        max_to_add,
+                                        player,
+                                    ) else {
+                                        return;
+                                    };
+                                    taken_callback = Some(taken.clone());
+                                    if let Some(bundle) = cursor_stack.get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>() {
+                                        bundle.try_insert(&mut taken);
+                                    }
+                                });
+                                if allowed && let Some(taken) = taken_callback {
+                                    slot.on_take_item(player, &taken);
                                 }
                             }
                         }
@@ -1278,10 +1304,16 @@ pub trait ScreenHandler: Send + Sync {
                         } else {
                             slot_stack.item_count.div_ceil(2)
                         };
-                        let taken = slot.try_take_stack_range(take_count, u8::MAX, player);
-                        if let Some(taken) = taken {
-                            // Reverse order of operations, shouldn't affect anything
-                            *cursor_stack = taken.clone();
+                        let mut taken = None;
+                        let allowed = slot.with_take_items_allowed(player, &mut || {
+                            taken =
+                                slot.try_take_stack_range_under_permit(take_count, u8::MAX, player);
+                            if let Some(taken) = &taken {
+                                // Reverse order of operations, shouldn't affect anything
+                                *cursor_stack = taken.clone();
+                            }
+                        });
+                        if allowed && let Some(taken) = taken {
                             slot.on_take_item(player, &taken);
 
                             if self.window_type().is_none() && (5..9).contains(&slot_index) {
@@ -1341,16 +1373,22 @@ pub trait ScreenHandler: Send + Sync {
                     } else if can_grab
                         && ItemStack::are_items_and_components_equal(&slot_stack, &cursor_stack)
                     {
-                        let taken = slot.try_take_stack_range(
-                            slot_stack.item_count,
-                            cursor_stack
-                                .get_max_stack_size()
-                                .saturating_sub(cursor_stack.item_count),
-                            player,
-                        );
+                        let max_count = cursor_stack
+                            .get_max_stack_size()
+                            .saturating_sub(cursor_stack.item_count);
+                        let mut taken = None;
+                        let allowed = slot.with_take_items_allowed(player, &mut || {
+                            taken = slot.try_take_stack_range_under_permit(
+                                slot_stack.item_count,
+                                max_count,
+                                player,
+                            );
+                            if let Some(taken) = &taken {
+                                cursor_stack.increment(taken.item_count);
+                            }
+                        });
 
-                        if let Some(taken) = taken {
-                            cursor_stack.increment(taken.item_count);
+                        if allowed && let Some(taken) = taken {
                             slot.on_take_item(player, &taken);
                         }
                     }
@@ -1372,10 +1410,14 @@ pub trait ScreenHandler: Send + Sync {
 
             if !button_stack.is_empty() || !source_stack.is_empty() {
                 if button_stack.is_empty() {
-                    if can_grab && source_slot.can_take_items(player) {
-                        player_inventory.set_stack(button as usize, source_stack.clone());
-                        source_slot.set_stack(ItemStack::EMPTY.clone());
-                        source_slot.on_take_item(player, &source_stack);
+                    if can_grab {
+                        let allowed = source_slot.with_take_items_allowed(player, &mut || {
+                            player_inventory.set_stack(button as usize, source_stack.clone());
+                            source_slot.set_stack(ItemStack::EMPTY.clone());
+                        });
+                        if allowed {
+                            source_slot.on_take_item(player, &source_stack);
+                        }
                     }
                 } else if can_put
                     && source_stack.is_empty()

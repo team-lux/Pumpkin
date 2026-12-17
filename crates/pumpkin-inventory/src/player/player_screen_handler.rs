@@ -148,17 +148,21 @@ impl ScreenHandler for PlayerScreenHandler {
     /// - Hotbar (36-44) -> Main inventory
     fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
         let slot = self.get_behaviour().slots[slot_index as usize].clone();
-
-        if slot.has_stack() && slot.can_take_items(player) {
-            let mut slot_stack = slot.get_stack();
-            let stack_prev = slot_stack.clone();
-
+        if !slot.has_stack() {
+            return ItemStack::EMPTY.clone();
+        }
+        let mut slot_stack = slot.get_stack();
+        let stack_prev = slot_stack.clone();
+        let mut success = false;
+        let mut stack = ItemStack::EMPTY.clone();
+        let mut taken_stack = ItemStack::EMPTY.clone();
+        let allowed = slot.with_take_items_allowed(player, &mut || {
             let equipment_slot = slot_stack
                 .get_data_component::<EquippableImpl>()
                 .map_or(&EquipmentSlot::MAIN_HAND, |equippable| equippable.slot);
 
             // Quick move logic based on source slot
-            let success = if slot_index == 0 {
+            success = if slot_index == 0 {
                 // From crafting result slot (0) -> Player Inventory (9-45, from end)
                 self.insert_item(&mut slot_stack, 9, 45, true)
             } else if (1..5).contains(&slot_index) {
@@ -228,10 +232,10 @@ impl ScreenHandler for PlayerScreenHandler {
             };
 
             if !success {
-                return ItemStack::EMPTY.clone();
+                return;
             }
 
-            let stack = slot_stack.clone();
+            stack = slot_stack.clone();
 
             if stack.is_empty() {
                 slot.set_stack_prev(ItemStack::EMPTY.clone(), stack_prev.clone());
@@ -239,29 +243,29 @@ impl ScreenHandler for PlayerScreenHandler {
                 slot.set_stack(stack.clone());
             }
 
-            if stack.item_count == stack_prev.item_count {
-                return ItemStack::EMPTY.clone();
+            if stack.item_count != stack_prev.item_count {
+                taken_stack = stack_prev.clone();
+                taken_stack.set_count(stack_prev.item_count - stack.item_count);
             }
+        });
 
-            let mut taken_stack = stack_prev.clone();
-            taken_stack.set_count(stack_prev.item_count - stack.item_count);
-            slot.on_take_item(player, &taken_stack);
-
-            if slot_index == 0 {
-                // From crafting result slot (0)
-                // Notify the result slot to refill
-                slot.on_quick_move_crafted(stack.clone(), stack_prev.clone());
-                // For crafting result slot, drop any remaining items
-                if !stack.is_empty() {
-                    player.drop_item(stack, false);
-                }
-            }
-
-            return stack_prev;
+        if !allowed || !success || stack.item_count == stack_prev.item_count {
+            return ItemStack::EMPTY.clone();
         }
 
-        // Nothing changed
-        ItemStack::EMPTY.clone()
+        slot.on_take_item(player, &taken_stack);
+
+        if slot_index == 0 {
+            // From crafting result slot (0)
+            // Notify the result slot to refill
+            slot.on_quick_move_crafted(stack.clone(), stack_prev.clone());
+            // For crafting result slot, drop any remaining items
+            if !stack.is_empty() {
+                player.drop_item(stack, false);
+            }
+        }
+
+        stack_prev
     }
 }
 

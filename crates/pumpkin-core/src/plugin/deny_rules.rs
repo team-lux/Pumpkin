@@ -385,6 +385,27 @@ impl DenyRuleReadGuard<'_> {
             .any(|entry| entry.actions.contains(action))
     }
 
+    /// Returns whether the held rules deny `action` for this Java Overworld
+    /// player and stack.
+    ///
+    /// Keep this guard alive across the actual item transfer so a concurrent
+    /// registration cannot change the rules between the decision and the
+    /// transfer.
+    #[must_use]
+    pub fn java_overworld_action_denied(
+        &self,
+        player: &Player,
+        stack: &ItemStack,
+        action: DenyActions,
+    ) -> bool {
+        if stack.is_empty() || !java_overworld_in_scope(player) {
+            return false;
+        }
+        let base_potion_id = PotionContents::base_potion_id(stack);
+        self.actions_for(stack.item.registry_key, base_potion_id)
+            .contains(action)
+    }
+
     /// Returns the union of declared action labels matching the item and base potion.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
@@ -492,6 +513,14 @@ pub fn login_cleanup_match(server: &Server, stack: &ItemStack) -> CarriedItemMat
     CarriedItemMatch::NoMatch
 }
 
+/// Returns whether this player is in the Java Overworld scope of declarative
+/// rules.
+#[must_use]
+pub fn java_overworld_in_scope(player: &Player) -> bool {
+    matches!(player.client.as_ref(), ClientPlatform::Java(_))
+        && player.world().dimension == Dimension::OVERWORLD
+}
+
 /// Returns whether a registered rule denies `action` for this player and stack.
 ///
 /// Only Java players in the Overworld are in scope; Bedrock, simulated, and
@@ -504,15 +533,9 @@ pub fn java_overworld_action_denied(
     stack: &ItemStack,
     action: DenyActions,
 ) -> bool {
-    if !server.has_deny_rules()
-        || stack.is_empty()
-        || !matches!(player.client.as_ref(), ClientPlatform::Java(_))
-        || player.world().dimension != Dimension::OVERWORLD
-    {
+    if stack.is_empty() || !java_overworld_in_scope(player) {
         return false;
     }
-    let base_potion_id = PotionContents::base_potion_id(stack);
-    server
-        .deny_rule_actions(stack.item.registry_key, base_potion_id)
-        .contains(action)
+    let rules = server.deny_rules_read();
+    rules.java_overworld_action_denied(player, stack, action)
 }

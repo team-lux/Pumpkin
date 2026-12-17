@@ -7,15 +7,20 @@ package pumpkin:plugin@0.2.0;
 /// one plugin store do not replace another plugin store's rules. The host indexes
 /// them by item key and optional base potion.
 ///
-/// The host consults the registry locally, with no guest callback, for one action
-/// label only: `login-cleanup` during Java player login carried-item cleanup in
-/// the Overworld. That cleanup covers the main inventory, armor, off-hand, and
-/// containers nested inside those stacks, excludes ender chests, preserves
-/// nonmatching stacks and embedded items, and reports incomplete scans. It never
-/// runs for Bedrock or simulated players or in other dimensions. Other action
-/// labels are data only; this enforcement does not scan inventories continuously,
-/// and the existing opt-in banned-potion login guard remains separate and
-/// unchanged.
+/// The host consults the registry locally, with no guest callback, for two action
+/// labels only:
+///
+/// - `login-cleanup` during Java player login carried-item cleanup in the
+///   Overworld. That cleanup covers the main inventory, armor, off-hand, and
+///   containers nested inside those stacks, excludes ender chests, preserves
+///   nonmatching stacks and embedded items, and reports incomplete scans. It never
+///   runs for Bedrock or simulated players or in other dimensions, and it does not
+///   scan inventories continuously.
+/// - `brew` on Overworld brewing stand outputs. It does not cover other
+///   dimensions or other brewing routes.
+///
+/// Other action labels are data only, and the existing opt-in banned-potion login
+/// and brewing guards remain separate and unchanged.
 ///
 /// Registration is synchronous and validates the whole rule before changing the
 /// registry, so a malformed rule registers nothing. The item key must be a
@@ -39,10 +44,10 @@ interface deny-rules {
         player-pickup,
         /// Crafting action label. Not enforced in this increment.
         craft,
-        /// Brewing action label. Not enforced in this increment.
+        /// Brewing action label. Enforced for Overworld brewing stand outputs.
         brew,
-        /// Login carried-item cleanup action. Enforced for Java player login in
-        /// the Overworld.
+        /// Login carried-item cleanup action. Enforced for Java player login
+        /// carried-item cleanup in the Overworld.
         login-cleanup,
     }
 
@@ -69,6 +74,8 @@ interface deny-rules {
     /// until the handle is dropped or the plugin store or server is torn down.
     /// Dropping a handle cannot remove another store's registration. The call is
     /// synchronous and runs no guest callback. The registered rule is consulted
-    /// only by the Java Overworld login carried-item cleanup for `login-cleanup`.
+    /// only by the Java Overworld login carried-item cleanup for `login-cleanup`
+    /// and by the Overworld brewing stand output guard for `brew`; other action
+    /// labels remain data only.
     register-rule: func(rule: deny-rule) -> result<deny-rule-registration, string>;
 }

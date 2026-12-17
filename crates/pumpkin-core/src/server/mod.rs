@@ -20,8 +20,9 @@ use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
 use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
 use crate::plugin::{
-    DenyActions, DenyRule, DenyRuleLease, DenyRuleOwnerId, DenyRuleRegistrationError,
-    DenyRuleRegistrationId, DenyRuleRegistry, PluginManager, login_cleanup_match,
+    DenyActions, DenyRule, DenyRuleLease, DenyRuleOwnerId, DenyRuleReadGuard,
+    DenyRuleRegistrationError, DenyRuleRegistrationId, DenyRuleRegistry, PluginManager,
+    login_cleanup_match,
 };
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
@@ -106,8 +107,8 @@ pub struct Server {
     /// Plugin manager
     pub plugin_manager: Arc<PluginManager>,
 
-    /// Declarative item deny rules registered by plugins. Consulted at login for
-    /// Java Overworld carried-item cleanup for its registered action only.
+    /// Declarative item deny rules registered by plugins. Consulted for Java
+    /// Overworld login carried-item cleanup and Overworld brewing stand outputs.
     deny_rules: DenyRuleRegistry,
 
     /// Permission manager for the server.
@@ -1775,7 +1776,7 @@ impl Server {
     ///
     /// The rule is in memory only and is removed when the returned lease drops
     /// or when the server is dropped. Only Java Overworld login carried-item
-    /// cleanup consults the registry, and only for its action label.
+    /// cleanup and the Overworld brewing stand output guard consult the registry.
     pub fn register_deny_rule(
         self: &Arc<Self>,
         owner: DenyRuleOwnerId,
@@ -1804,15 +1805,27 @@ impl Server {
         self.deny_rules.item_actions(item_key)
     }
 
+    /// Returns a stable read guard over the currently registered deny rules.
+    #[must_use]
+    pub(crate) fn deny_rules_read(&self) -> DenyRuleReadGuard<'_> {
+        self.deny_rules.read()
+    }
+
+    /// Returns whether any declarative deny rule is currently registered.
+    #[must_use]
+    pub(crate) fn has_deny_rules(&self) -> bool {
+        !self.deny_rules.is_empty()
+    }
+
     /// Returns the union of declared action labels for an item key and optional
     /// named vanilla base potion.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id. Java Overworld login carried-item cleanup consults
-    /// this through its guard path for its own action; other actions are not
-    /// enforced.
+    /// named vanilla potion id. Java Overworld login carried-item cleanup and the
+    /// Overworld brewing stand output guard consult this for their own actions;
+    /// other actions are not enforced.
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)

@@ -4,10 +4,12 @@
 //! an optional named vanilla base potion, and one or more action labels
 //! ([`DenyAction`]). Rules are additive, in memory only, and indexed by item key
 //! and optional base potion. The host consults them locally, with no guest
-//! callback, for Java player login carried-item cleanup (`LoginCleanup`) in the
-//! Overworld only. Other action labels are data only; Bedrock players, simulated
-//! players, other dimensions, and continuous inventory scanning are not covered.
-//! The existing opt-in banned-potion login guard remains separate and unchanged.
+//! callback, for two actions only: `Brew` on Overworld brewing stand outputs, and
+//! `LoginCleanup` on Java player login carried-item cleanup in the Overworld.
+//! Other action labels are data only. Login cleanup never runs for Bedrock or
+//! simulated players or in other dimensions; the brew guard does not cover other
+//! dimensions, and neither scans inventories continuously. The existing opt-in
+//! banned-potion login and brewing guards remain separate and unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128

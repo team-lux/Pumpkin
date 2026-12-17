@@ -7,10 +7,11 @@
 //! store teardown drops retained host resources, it also removes every rule that
 //! store left behind. Nothing here is persisted.
 //!
-//! [`DenyActions::LOGIN_CLEANUP`] is enforced during carried-item cleanup for a
-//! Java player in the Overworld when that player logs in. Other action labels
-//! remain declarative data. The existing opt-in banned-potion login guard
-//! remains separate and unchanged.
+//! [`DenyActions::BREW`] is enforced by the Overworld brewing stand output guard,
+//! and [`DenyActions::LOGIN_CLEANUP`] is enforced during Java Overworld login
+//! carried-item cleanup. Other action labels remain declarative data. The
+//! existing opt-in banned-potion login and brewing guards remain separate and
+//! unchanged.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -37,8 +38,9 @@ pub const MAX_DENY_RULES: usize = 4096;
 bitflags! {
     /// Declarative action labels attached to a deny rule.
     ///
-    /// [`Self::LOGIN_CLEANUP`] is enforced for Java players in the Overworld at
-    /// login; the other labels remain registry data.
+    /// [`Self::BREW`] is enforced for Overworld brewing stand outputs, and
+    /// [`Self::LOGIN_CLEANUP`] is enforced for Java player carried-item cleanup
+    /// in the Overworld at login; the other labels remain registry data.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct DenyActions: u8 {
         /// Item-use action label.
@@ -181,8 +183,9 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared item deny rules.
 ///
-/// The registry is in memory only. Only Java Overworld login carried-item
-/// cleanup consults it; other action labels are not enforced.
+/// The registry is in memory only. Only the Overworld brewing stand output guard
+/// and Java Overworld login carried-item cleanup consult it; other action labels
+/// are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -282,13 +285,24 @@ impl DenyRuleRegistry {
         true
     }
 
+    /// Returns a stable read guard over the currently registered rules.
+    #[must_use]
+    pub fn read(&self) -> DenyRuleReadGuard<'_> {
+        DenyRuleReadGuard {
+            inner: self.lock_read(),
+        }
+    }
+
+    /// Returns whether no deny rule is currently registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.read().is_empty()
+    }
+
     /// Returns whether any registered rule declares `action`.
     #[must_use]
     pub fn has_action(&self, action: DenyActions) -> bool {
-        self.lock_read()
-            .rules
-            .values()
-            .any(|entry| entry.actions.contains(action))
+        self.read().has_action(action)
     }
 
     /// Returns the union of declared action labels for every rule indexed by
@@ -327,29 +341,7 @@ impl DenyRuleRegistry {
     /// named vanilla potion id.
     #[must_use]
     pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
-        // Mirror the single optional namespace prefix stripped by
-        // `Item::from_registry_key` during registration, without allocating.
-        let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
-        let inner = self.lock_read();
-        let Some(index) = inner.by_item.get(item_key) else {
-            return DenyActions::empty();
-        };
-        let mut actions = DenyActions::empty();
-        for id in &index.any_potion {
-            if let Some(entry) = inner.rules.get(id) {
-                actions |= entry.actions;
-            }
-        }
-        if let Some(potion_id) = base_potion_id
-            && let Some(ids) = index.by_potion.get(&potion_id)
-        {
-            for id in ids {
-                if let Some(entry) = inner.rules.get(id) {
-                    actions |= entry.actions;
-                }
-            }
-        }
-        actions
+        self.read().actions_for(item_key, base_potion_id)
     }
 
     fn lock_write(&self) -> RwLockWriteGuard<'_, Inner> {
@@ -358,6 +350,63 @@ impl DenyRuleRegistry {
 
     fn lock_read(&self) -> RwLockReadGuard<'_, Inner> {
         self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A stable read lock over the currently registered deny rules.
+///
+/// Hold this guard across a rule scan and the state transition it authorizes so
+/// registration cannot change the rules between the scan and the action.
+pub struct DenyRuleReadGuard<'a> {
+    inner: RwLockReadGuard<'a, Inner>,
+}
+
+impl DenyRuleReadGuard<'_> {
+    /// Returns whether no deny rule is currently registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.rules.is_empty()
+    }
+
+    /// Returns whether any registered rule declares `action`.
+    #[must_use]
+    pub fn has_action(&self, action: DenyActions) -> bool {
+        self.inner
+            .rules
+            .values()
+            .any(|entry| entry.actions.contains(action))
+    }
+
+    /// Returns the union of declared action labels matching the item and base potion.
+    ///
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing. A rule without
+    /// a base potion matches any base potion; a rule naming one matches only that
+    /// named vanilla potion id.
+    #[must_use]
+    pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
+        // Mirror the single optional namespace prefix stripped by
+        // `Item::from_registry_key` during registration, without allocating.
+        let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
+        let Some(index) = self.inner.by_item.get(item_key) else {
+            return DenyActions::empty();
+        };
+        let mut actions = DenyActions::empty();
+        for id in &index.any_potion {
+            if let Some(entry) = self.inner.rules.get(id) {
+                actions |= entry.actions;
+            }
+        }
+        if let Some(potion_id) = base_potion_id
+            && let Some(ids) = index.by_potion.get(&potion_id)
+        {
+            for id in ids {
+                if let Some(entry) = self.inner.rules.get(id) {
+                    actions |= entry.actions;
+                }
+            }
+        }
+        actions
     }
 }
 

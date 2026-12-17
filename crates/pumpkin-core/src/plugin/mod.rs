@@ -35,12 +35,12 @@ pub mod permissions;
 mod reloading;
 mod unload;
 
-pub(crate) use deny_rules::DenyRuleRegistry;
 pub use deny_rules::{
     DenyActions, DenyRule, DenyRuleError, DenyRuleLease, DenyRuleOwnerId,
     DenyRuleRegistrationError, DenyRuleRegistrationId, MAX_DENY_RULE_ACTIONS,
     MAX_DENY_RULE_ITEM_KEY_LEN, MAX_DENY_RULES, MAX_DENY_RULES_PER_STORE, login_cleanup_match,
 };
+pub(crate) use deny_rules::{DenyRuleReadGuard, DenyRuleRegistry};
 use unload::{UnloadGuard, release_library};
 
 use crate::{

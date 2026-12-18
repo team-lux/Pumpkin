@@ -199,6 +199,11 @@ impl EntityEquipmentGuard<'_> {
         self.identity
     }
 
+    #[must_use]
+    pub(crate) fn generation(&self, slot: &EquipmentSlot) -> u64 {
+        self.state.generation(slot)
+    }
+
     pub(crate) fn replace_if_generation(
         &mut self,
         slot: &EquipmentSlot,

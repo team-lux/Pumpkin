@@ -27,17 +27,22 @@
 //!
 //! In this increment the Java Overworld writable-book edit/sign packet route
 //! consults the registry. It validates the packet's exact source slot (hotbar or
-//! off-hand), snapshots that slot, and atomically removes a rule-matched
-//! writable-book stack from the exact packet slot before firing the edit event.
-//! On removal it synchronizes only that exact slot after the registry and
-//! inventory locks are released and cancels the edit; it never scans the
-//! inventory and no host-side item list is involved. When no rule matches, the
-//! edit/sign event and replacement proceed as before, and the replacement is
-//! committed only while the pre-event slot snapshot's storage identity and
-//! mutation generation are unchanged, so a plugin callback's inventory change
-//! is never overwritten. Other interaction routes (item/block use, entity
-//! interact and attack, digging, swings, inventory UI actions, dropping, pickup,
-//! crafting, and signs) are not covered by this increment.
+//! off-hand), snapshots that slot, and atomically removes only that validated
+//! snapshot's writable-book stack when a rule matches. The snapshot's storage
+//! identity, equipment mapping, mutation generation, and stack contents are
+//! verified under the same slot lock as the rule match and removal, so a slot
+//! that changed after the snapshot is a conflict: nothing is removed and the
+//! exact slot is resynchronized instead of deleting a replacement stack. Removal
+//! runs before firing the edit event, synchronizes only that exact slot after the
+//! registry and inventory locks are released, and cancels the edit; it never
+//! scans the inventory and no host-side item list is involved. When no rule
+//! matches, the edit/sign event and replacement proceed as before, and the
+//! replacement is committed only while the pre-event slot snapshot's storage
+//! identity, mutation generation, and stack remain unchanged under the slot
+//! lock, so a plugin callback's inventory change is never overwritten and an ABA
+//! change cannot be committed over. Other interaction routes (item/block use,
+//! entity interact and attack, digging, swings, inventory UI actions, dropping,
+//! pickup, crafting, and signs) are not covered by this increment.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128
@@ -49,6 +54,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Wea
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
+use pumpkin_inventory::player::player_inventory::{SlotSnapshot, SnapshotSlotRemoval};
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
@@ -455,26 +461,6 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
     player: &Player,
     slot_index: usize,
 ) -> bool {
-    java_overworld_remove_on_interaction_stack_in_slot_if(server, player, slot_index, |_| true)
-}
-
-/// Atomically inspects and removes the stack in the exact supplied inventory
-/// slot when both `predicate` and a registered rule accept the current stack.
-///
-/// Scope, lock order, and replacement semantics are the same as
-/// [`java_overworld_remove_on_interaction_stack_in_slot`]. `predicate` runs
-/// synchronously under the registry read guard and inventory slot lock, before
-/// the rule match, and must not run plugin callbacks or client synchronization.
-/// The predicate and removal apply to the same locked slot state, so a stack
-/// that replaced the intended one cannot be removed unless it also satisfies the
-/// predicate.
-#[must_use]
-pub fn java_overworld_remove_on_interaction_stack_in_slot_if(
-    server: &Server,
-    player: &Player,
-    slot_index: usize,
-    predicate: impl FnOnce(&ItemStack) -> bool,
-) -> bool {
     if !java_overworld_in_scope(player) {
         return false;
     }
@@ -482,9 +468,38 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot_if(
     player
         .inventory
         .take_slot_if(slot_index, |stack| {
-            predicate(stack)
-                && remove_on_interaction_match_in(&rules, player, stack)
-                    == RemoveOnInteractionMatch::Match
+            remove_on_interaction_match_in(&rules, player, stack) == RemoveOnInteractionMatch::Match
         })
         .is_some()
+}
+
+/// Atomically inspects and removes the exact slot of `snapshot` when the slot
+/// still matches that snapshot and a registered rule matches its stack.
+///
+/// Scope and replacement semantics are the same as
+/// [`java_overworld_remove_on_interaction_stack_in_slot`]. The snapshot's
+/// storage identity, equipment mapping, mutation generation, and stack contents
+/// are verified under the same slot lock as the predicate and removal, so a
+/// stack that replaced the validated snapshot is reported as
+/// [`SnapshotSlotRemoval::Conflict`] and left untouched instead of being
+/// deleted. `NotMatched` means the slot still matched the snapshot but the
+/// predicate or registry rejected it; `Removed` carries the discarded stack.
+/// No guest callback and no client synchronization runs under the registry or
+/// inventory lock; the caller must synchronize the exact slot afterwards.
+#[must_use]
+pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
+    server: &Server,
+    player: &Player,
+    snapshot: &SlotSnapshot,
+    predicate: impl FnOnce(&ItemStack) -> bool,
+) -> SnapshotSlotRemoval {
+    if !java_overworld_in_scope(player) {
+        return SnapshotSlotRemoval::NotMatched;
+    }
+    let rules = server.remove_on_interaction_rules_read();
+    player.inventory.take_slot_if_snapshot(snapshot, |stack| {
+        predicate(stack)
+            && remove_on_interaction_match_in(&rules, player, stack)
+                == RemoveOnInteractionMatch::Match
+    })
 }

@@ -240,6 +240,11 @@ impl IndexMut<usize> for MainInventoryWriteGuard<'_> {
 }
 
 impl MainInventoryWriteGuard<'_> {
+    #[must_use]
+    pub(crate) fn generation(&self, slot: usize) -> Option<u64> {
+        self.guard.generations.get(slot).copied()
+    }
+
     pub(crate) fn replace_if_generation(
         &mut self,
         slot: usize,
@@ -288,6 +293,19 @@ pub struct SlotSnapshot {
     storage_identity: StorageIdentity,
     stack: ItemStack,
     generation: u64,
+}
+
+/// Result of conditionally removing a slot through a [`SlotSnapshot`].
+pub enum SnapshotSlotRemoval {
+    /// The slot still matched the snapshot and the predicate accepted its stack,
+    /// so that stack was removed and returned.
+    Removed(ItemStack),
+    /// The snapshot no longer matches the slot's storage instance, equipment
+    /// mapping, mutation generation, or stack contents, so nothing was removed.
+    Conflict,
+    /// The slot still matched the snapshot, but it was empty or the predicate
+    /// rejected its stack, so nothing was removed.
+    NotMatched,
 }
 
 impl SlotSnapshot {
@@ -404,12 +422,16 @@ impl PlayerInventory {
     }
 
     /// Replaces a snapshot's exact slot only while it still belongs to the same
-    /// storage instance and its mutation generation is unchanged, returning
-    /// whether the replacement was committed.
+    /// storage instance, its mutation generation is unchanged, and its stack
+    /// still equals the snapshot stack, returning whether the replacement was
+    /// committed.
     ///
-    /// A failed comparison writes nothing and leaves the generation unchanged.
-    /// A successful commit bumps that slot's generation once. This takes only
-    /// the target slot's existing lock and runs no callbacks.
+    /// The storage identity, generation, and stack equality are all compared
+    /// under the target slot's existing lock as part of the replacement, so a
+    /// slot that changed and changed back cannot be overwritten by a stale
+    /// snapshot. A failed comparison writes nothing and leaves the generation
+    /// unchanged. A successful commit bumps that slot's generation once. This
+    /// takes only the target slot's existing lock and runs no callbacks.
     #[must_use]
     pub fn commit_slot_if_unchanged(
         &self,
@@ -418,15 +440,19 @@ impl PlayerInventory {
     ) -> bool {
         match &snapshot.target {
             SlotSnapshotTarget::Main => {
-                if snapshot.slot >= Self::MAIN_SIZE
-                    || self.main_inventory.identity() != snapshot.storage_identity
-                {
+                if snapshot.slot >= Self::MAIN_SIZE {
                     return false;
                 }
                 let mut inventory = self
                     .main_inventory
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
+                if self.main_inventory.identity() != snapshot.storage_identity
+                    || inventory.generation(snapshot.slot) != Some(snapshot.generation)
+                    || !inventory[snapshot.slot].are_equal(snapshot.stack())
+                {
+                    return false;
+                }
                 inventory.replace_if_generation(snapshot.slot, snapshot.generation, replacement)
             }
             SlotSnapshotTarget::Equipment(equipment_slot) => {
@@ -437,7 +463,13 @@ impl PlayerInventory {
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if equipment.storage_identity() != snapshot.storage_identity {
+                if equipment.storage_identity() != snapshot.storage_identity
+                    || equipment.generation(equipment_slot) != snapshot.generation
+                {
+                    return false;
+                }
+                let current = equipment.get(equipment_slot);
+                if !current.are_equal(snapshot.stack()) {
                     return false;
                 }
                 equipment.replace_if_generation(equipment_slot, snapshot.generation, replacement)
@@ -873,6 +905,74 @@ impl PlayerInventory {
             Some(equipment.put(slot_type, ItemStack::EMPTY.clone()))
         } else {
             None
+        }
+    }
+
+    /// Removes and returns the exact slot of `snapshot` only while the slot
+    /// still matches that snapshot and `predicate` accepts its stack.
+    ///
+    /// The storage identity, equipment slot mapping, mutation generation, and
+    /// stack equality are checked under the same slot lock as the predicate and
+    /// replacement, so only the validated snapshot's stack can be removed and a
+    /// slot that changed and changed back is reported as a conflict instead of
+    /// being deleted. On [`SnapshotSlotRemoval::Removed`] the slot is replaced
+    /// with an empty stack, discarding all stack data; no other slot is touched.
+    /// [`SnapshotSlotRemoval::Conflict`] and [`SnapshotSlotRemoval::NotMatched`]
+    /// write nothing. `predicate` runs synchronously under the slot lock and
+    /// must not run plugin callbacks or client synchronization. This takes only
+    /// the target slot's existing lock, never reads `selected_slot`, and runs no
+    /// callbacks; the caller synchronizes the exact slot afterwards.
+    #[must_use]
+    pub fn take_slot_if_snapshot(
+        &self,
+        snapshot: &SlotSnapshot,
+        predicate: impl FnOnce(&ItemStack) -> bool,
+    ) -> SnapshotSlotRemoval {
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                let mut inventory = self
+                    .main_inventory
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.main_inventory.identity() != snapshot.storage_identity
+                    || inventory.generation(snapshot.slot) != Some(snapshot.generation)
+                    || !inventory[snapshot.slot].are_equal(snapshot.stack())
+                {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                if inventory[snapshot.slot].is_empty() || !predicate(&inventory[snapshot.slot]) {
+                    return SnapshotSlotRemoval::NotMatched;
+                }
+                let removed =
+                    std::mem::replace(&mut inventory[snapshot.slot], ItemStack::EMPTY.clone());
+                SnapshotSlotRemoval::Removed(removed)
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                let mut equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if equipment.storage_identity() != snapshot.storage_identity
+                    || equipment.generation(equipment_slot) != snapshot.generation
+                {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                let current = equipment.get(equipment_slot);
+                if !current.are_equal(snapshot.stack()) {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                if current.is_empty() || !predicate(&current) {
+                    return SnapshotSlotRemoval::NotMatched;
+                }
+                let removed = equipment.put(equipment_slot, ItemStack::EMPTY.clone());
+                SnapshotSlotRemoval::Removed(removed)
+            }
         }
     }
 

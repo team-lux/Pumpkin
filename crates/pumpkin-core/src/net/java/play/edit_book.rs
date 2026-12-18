@@ -1,8 +1,9 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::net::java::play::use_item::force_inventory_slot;
-use crate::plugin::java_overworld_remove_on_interaction_stack_in_slot_if;
+use crate::plugin::java_overworld_remove_on_interaction_stack_in_slot_from_snapshot;
 use pumpkin_config::BookSizeConfig;
+use pumpkin_inventory::player::player_inventory::SnapshotSlotRemoval;
 
 impl JavaClient {
     pub fn handle_edit_book(&self, player: &Player, packet: &SEditBook<'_>) {
@@ -35,19 +36,24 @@ impl JavaClient {
         }
 
         // Remove a rule-matched writable book from the exact packet source slot
-        // atomically before the edit event runs. The match and removal finish
-        // before the callbacks and before any client synchronization.
+        // atomically before the edit event runs. The snapshot's identity,
+        // generation, and stack are verified under the same slot lock as the
+        // rule match and removal; a changed slot is a conflict, not a deletion.
         if let Some(server) = &server
             && server.has_remove_on_interaction_rules()
-            && java_overworld_remove_on_interaction_stack_in_slot_if(
+        {
+            match java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
                 server,
                 player,
-                slot,
+                &snapshot,
                 is_writable_book_stack,
-            )
-        {
-            sync_exact_slot(player, slot);
-            return;
+            ) {
+                SnapshotSlotRemoval::Removed(_) | SnapshotSlotRemoval::Conflict => {
+                    sync_exact_slot(player, slot);
+                    return;
+                }
+                SnapshotSlotRemoval::NotMatched => {}
+            }
         }
 
         let mut pages: Vec<String> = packet.pages.iter().map(|p| (*p).to_string()).collect();

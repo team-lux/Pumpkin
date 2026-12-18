@@ -585,7 +585,6 @@ async fn enchanted_count_uses_the_attackers_allowed_equipment_and_float_rounding
         .entity_equipment
         .lock()
         .unwrap()
-        .equipment
         .get_mut(&EquipmentSlot::MAIN_HAND)
         .unwrap()
         .item_count = 0;

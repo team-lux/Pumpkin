@@ -54,7 +54,7 @@ impl EnchantmentHelper {
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .equipment
+                    .items()
                     .iter()
                     .map(|(slot, stack)| level(slot, stack))
                     .max()
@@ -190,7 +190,7 @@ impl EnchantmentHelper {
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .equipment
+                    .items()
                     .iter()
                     .map(|(slot, stack)| (slot.clone(), stack.clone()))
                     .collect()

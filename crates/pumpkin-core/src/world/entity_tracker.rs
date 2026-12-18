@@ -956,7 +956,7 @@ impl TrackedEntity {
                     };
                     if let Ok(gear) = living.entity_equipment.try_lock() {
                         let equipment: Vec<_> = gear
-                            .equipment
+                            .items()
                             .iter()
                             .filter(|(_, stack)| !stack.is_empty())
                             .map(|(slot, stack)| {
@@ -1237,8 +1237,8 @@ impl TrackedEntity {
                     slots
                         .iter()
                         .any(|slot| {
-                            let old = gear.equipment.get(slot).unwrap_or(ItemStack::EMPTY);
-                            let new = current.equipment.get(slot).unwrap_or(ItemStack::EMPTY);
+                            let old = gear.items().get(slot).unwrap_or(ItemStack::EMPTY);
+                            let new = current.items().get(slot).unwrap_or(ItemStack::EMPTY);
                             old.uid != new.uid || !old.are_equal(new)
                         })
                         .then_some(update)
@@ -1249,7 +1249,7 @@ impl TrackedEntity {
             (EquipmentSlot::MAIN_HAND, 0),
             (EquipmentSlot::OFF_HAND, 119),
         ] {
-            let stack = gear.equipment.get(&slot).unwrap_or(ItemStack::EMPTY);
+            let stack = gear.items().get(&slot).unwrap_or(ItemStack::EMPTY);
             if !stack.is_empty()
                 && let Ok(data) =
                     client.serialize_packet(&living.bedrock_hand_packet(stack, container_id))
@@ -1265,7 +1265,7 @@ impl TrackedEntity {
             EquipmentSlot::BODY,
         ];
         if armor.iter().any(|slot| {
-            gear.equipment
+            gear.items()
                 .get(slot)
                 .is_some_and(|stack| !stack.is_empty())
         }) && let Ok(data) =
@@ -2473,8 +2473,7 @@ mod tests {
             .entity_equipment
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .equipment
-            .insert(slot, ItemStack::new(1, &Item::IRON_SWORD));
+            .put(&slot, ItemStack::new(1, &Item::IRON_SWORD));
         let entity = mob.get_entity();
         assert!(world.add_entity_silent(mob.clone()));
         let tracked = world

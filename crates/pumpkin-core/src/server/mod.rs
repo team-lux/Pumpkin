@@ -272,7 +272,7 @@ fn clean_carried_items(
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for stack in equipment.equipment.values_mut() {
+        for stack in equipment.values_mut() {
             let outcome = clean(stack);
             merge_carried_item_removal(&mut total, outcome);
         }

@@ -18,10 +18,153 @@ use pumpkin_protocol::java::client::play::CSetPlayerInventory;
 use pumpkin_util::Hand;
 use rustc_hash::FxHashMap;
 use std::any::Any;
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tracing::warn;
+
+/// The player's main inventory stacks with per-slot mutation generations.
+///
+/// Indexed writes and [`Self::swap`] bump only the affected slots. Mutable
+/// access through [`DerefMut`] (such as `iter_mut` or `fill`) cannot identify
+/// the touched slots and bumps every slot conservatively, so existing direct
+/// writes through the lock still invalidate snapshots.
+pub struct MainInventory {
+    stacks: [ItemStack; PlayerInventory::MAIN_SIZE],
+    generations: [u64; PlayerInventory::MAIN_SIZE],
+}
+
+impl MainInventory {
+    fn new() -> Self {
+        Self {
+            stacks: std::array::from_fn(|_| ItemStack::EMPTY.clone()),
+            generations: [0; PlayerInventory::MAIN_SIZE],
+        }
+    }
+
+    pub(crate) fn snapshot(&self, slot: usize) -> Option<(ItemStack, u64)> {
+        Some((self.stacks.get(slot)?.clone(), *self.generations.get(slot)?))
+    }
+
+    pub(crate) fn replace_if_generation(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        replacement: ItemStack,
+    ) -> bool {
+        if slot >= self.stacks.len() || self.generations[slot] != generation {
+            return false;
+        }
+        self.stacks[slot] = replacement;
+        self.bump(slot);
+        true
+    }
+
+    /// Swaps two slots and bumps both slots' mutation generations.
+    pub const fn swap(&mut self, first: usize, second: usize) {
+        self.stacks.swap(first, second);
+        self.bump(first);
+        self.bump(second);
+    }
+
+    /// Replaces every stack with an empty stack and bumps every generation.
+    pub fn clear_all(&mut self) {
+        self.bump_all();
+        self.stacks.fill_with(|| ItemStack::EMPTY.clone());
+    }
+
+    /// Takes every stack, replacing the inventory with empty stacks and bumping
+    /// every generation.
+    #[must_use]
+    pub fn take_all(&mut self) -> [ItemStack; PlayerInventory::MAIN_SIZE] {
+        self.bump_all();
+        std::mem::replace(
+            &mut self.stacks,
+            std::array::from_fn(|_| ItemStack::EMPTY.clone()),
+        )
+    }
+
+    const fn bump(&mut self, slot: usize) {
+        self.generations[slot] = self.generations[slot].wrapping_add(1);
+    }
+
+    fn bump_all(&mut self) {
+        for generation in &mut self.generations {
+            *generation = generation.wrapping_add(1);
+        }
+    }
+}
+
+impl Deref for MainInventory {
+    type Target = [ItemStack];
+
+    fn deref(&self) -> &Self::Target {
+        &self.stacks
+    }
+}
+
+impl DerefMut for MainInventory {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.bump_all();
+        &mut self.stacks
+    }
+}
+
+impl Index<usize> for MainInventory {
+    type Output = ItemStack;
+
+    fn index(&self, slot: usize) -> &Self::Output {
+        &self.stacks[slot]
+    }
+}
+
+impl IndexMut<usize> for MainInventory {
+    fn index_mut(&mut self, slot: usize) -> &mut Self::Output {
+        self.bump(slot);
+        &mut self.stacks[slot]
+    }
+}
+
+#[derive(Clone)]
+enum SlotSnapshotTarget {
+    Main,
+    Equipment(EquipmentSlot),
+}
+
+/// Snapshot of one exact player inventory slot and its mutation generation.
+///
+/// The snapshot is taken under the slot's existing lock. Committing replaces
+/// the slot only while its generation is unchanged, so a slot that changed and
+/// changed back cannot be overwritten by a stale snapshot. A snapshot is
+/// meaningful only for the player inventory it was taken from.
+#[derive(Clone)]
+pub struct SlotSnapshot {
+    slot: usize,
+    target: SlotSnapshotTarget,
+    stack: ItemStack,
+    generation: u64,
+}
+
+impl SlotSnapshot {
+    /// Returns the exact player inventory slot index this snapshot was taken from.
+    #[must_use]
+    pub const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Returns the stack in the slot when the snapshot was taken.
+    #[must_use]
+    pub const fn stack(&self) -> &ItemStack {
+        &self.stack
+    }
+
+    /// Returns the slot's mutation generation when the snapshot was taken.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
 
 /// The player's inventory.
 ///
@@ -31,7 +174,7 @@ pub struct PlayerInventory {
     /// The 36 main inventory slots (slots 0-35).
     ///
     /// The first 9 slots (0-8) are the hotbar, the remaining 27 (9-35) are the main storage.
-    pub main_inventory: RwLock<[ItemStack; Self::MAIN_SIZE]>,
+    pub main_inventory: RwLock<MainInventory>,
     /// Mapping of slot indices to equipment slot types.
     ///
     /// Used to identify which slots correspond to armor and off-hand equipment.
@@ -63,10 +206,82 @@ impl PlayerInventory {
         equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     ) -> Self {
         Self {
-            main_inventory: RwLock::new(std::array::from_fn(|_| ItemStack::EMPTY.clone())),
+            main_inventory: RwLock::new(MainInventory::new()),
             equipment_slots,
             selected_slot: AtomicU8::new(0),
             entity_equipment,
+        }
+    }
+
+    /// Captures one exact slot's stack and mutation generation.
+    ///
+    /// Slot indices map to the main inventory first and then to the equipment
+    /// slot mapping. This never reads `selected_slot`, takes only the
+    /// target slot's existing lock, and runs no callbacks. Returns `None` for an
+    /// unknown slot index.
+    #[must_use]
+    pub fn snapshot_slot(&self, slot: usize) -> Option<SlotSnapshot> {
+        if slot < Self::MAIN_SIZE {
+            let inventory = self
+                .main_inventory
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (stack, generation) = inventory.snapshot(slot)?;
+            Some(SlotSnapshot {
+                slot,
+                target: SlotSnapshotTarget::Main,
+                stack,
+                generation,
+            })
+        } else if let Some(equipment_slot) = self.equipment_slots.get(&slot) {
+            let equipment = self
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(SlotSnapshot {
+                slot,
+                target: SlotSnapshotTarget::Equipment(equipment_slot.clone()),
+                stack: equipment.get(equipment_slot),
+                generation: equipment.generation(equipment_slot),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Replaces a snapshot's exact slot only while its mutation generation is
+    /// unchanged, returning whether the replacement was committed.
+    ///
+    /// A failed comparison writes nothing and leaves the generation unchanged.
+    /// A successful commit bumps that slot's generation once. This takes only
+    /// the target slot's existing lock and runs no callbacks.
+    #[must_use]
+    pub fn commit_slot_if_unchanged(
+        &self,
+        snapshot: &SlotSnapshot,
+        replacement: ItemStack,
+    ) -> bool {
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return false;
+                }
+                let mut inventory = self
+                    .main_inventory
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inventory.replace_if_generation(snapshot.slot, snapshot.generation, replacement)
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return false;
+                }
+                let mut equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                equipment.replace_if_generation(equipment_slot, snapshot.generation, replacement)
+            }
         }
     }
 
@@ -543,7 +758,7 @@ impl Clearable for PlayerInventory {
             .main_inventory
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inv.fill_with(|| ItemStack::EMPTY.clone());
+        inv.clear_all();
         self.entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

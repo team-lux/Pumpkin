@@ -933,7 +933,7 @@ impl LivingEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
-            .equipment
+            .items()
             .iter()
             .map(|(slot, stack)| (slot.clone(), stack.clone()))
             .collect()
@@ -1376,7 +1376,7 @@ impl LivingEntity {
     #[must_use]
     pub fn is_wearing_freeze_immune_wearables(&self) -> bool {
         self.entity_equipment.try_lock().is_ok_and(|equipment| {
-            equipment.equipment.iter().any(|(slot, stack)| {
+            equipment.items().iter().any(|(slot, stack)| {
                 slot.is_armor_slot()
                     && stack
                         .get_item()
@@ -3311,9 +3311,7 @@ impl LivingEntity {
                 .entity_equipment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .equipment
-                .remove(slot)
-                .unwrap_or_else(|| ItemStack::EMPTY.clone());
+                .remove(slot);
             if item.is_empty() {
                 continue;
             }
@@ -3695,8 +3693,7 @@ impl LivingEntity {
                 self.entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .equipment
-                    .insert(slot.clone(), updated_stack.clone());
+                    .put(&slot, updated_stack.clone());
                 self.send_equipment_changes(&[(slot, updated_stack)]);
                 self.set_health(1.0);
             }
@@ -3845,7 +3842,7 @@ impl LivingEntity {
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(stack) = equipment_guard.equipment.get_mut(&slot) {
+                if let Some(stack) = equipment_guard.get_mut(&slot) {
                     let break_sound = stack
                         .get_data_component::<pumpkin_data::data_component_impl::BreakSoundImpl>()
                         .map(|bs| bs.sound.clone());
@@ -4045,11 +4042,7 @@ impl LivingEntity {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        equipment
-            .equipment
-            .get(&EquipmentSlot::MAIN_HAND)
-            .cloned()
-            .unwrap_or_else(|| ItemStack::EMPTY.clone())
+        equipment.get(&EquipmentSlot::MAIN_HAND)
     }
 
     pub fn get_stack_in_hand(&self, caller: &dyn EntityBase, hand: Hand) -> ItemStack {
@@ -4071,11 +4064,7 @@ impl LivingEntity {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        equipment
-            .equipment
-            .get(slot)
-            .cloned()
-            .unwrap_or_else(|| ItemStack::EMPTY.clone())
+        equipment.get(slot)
     }
 
     /// Forgotten after 40 ticks.
@@ -4318,7 +4307,7 @@ impl LivingEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut compound = NbtCompound::new();
-            for (slot, stack) in &guard.equipment {
+            for (slot, stack) in guard.items() {
                 if let Some(item_nbt) = stack.to_nbt() {
                     compound.put(slot.to_name(), NbtTag::Compound(item_nbt));
                 }
@@ -4548,7 +4537,7 @@ impl LivingEntity {
                 EquipmentSlot::LEGS,
                 EquipmentSlot::FEET,
             ] {
-                if let Some(stack) = equipment_lock.equipment.get(&slot)
+                if let Some(stack) = equipment_lock.items().get(&slot)
                     && !stack.is_empty()
                     && let Some(enchantments) = stack.get_data_component::<EnchantmentsImpl>()
                 {

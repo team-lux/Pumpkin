@@ -6557,13 +6557,7 @@ impl Player {
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (
-                    std::mem::replace(
-                        &mut *main_inv,
-                        std::array::from_fn(|_| ItemStack::EMPTY.clone()),
-                    ),
-                    std::mem::take(&mut equipment.equipment),
-                )
+                (main_inv.take_all(), equipment.take_all())
             };
             for stack in main_inv.into_iter().chain(equipment.into_values()) {
                 if stack.is_empty() || prevents_equipment_drop(&stack) {
@@ -8563,7 +8557,7 @@ impl Player {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for stack in equipment.equipment.values() {
+        for stack in equipment.items().values() {
             if !stack.is_empty() && stack.item.id == item.id {
                 return true;
             }
@@ -8635,7 +8629,7 @@ impl NBTStorage for PlayerInventory {
                 .entity_equipment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (slot, stack) in &equipment_guard.equipment {
+            for (slot, stack) in equipment_guard.items() {
                 if let Some(item_compound) = stack.to_nbt() {
                     let vanilla_slot = match slot {
                         EquipmentSlot::Feet(_) => {

@@ -127,9 +127,9 @@ impl BowAttackGoal {
             return false;
         };
         let current = Self::equipment(mob);
-        seen.equipment
+        seen.items()
             .keys()
-            .chain(current.equipment.keys())
+            .chain(current.items().keys())
             .any(|slot| {
                 let mut now = current.get(slot);
                 let mut before = seen.get(slot);

@@ -387,34 +387,32 @@ impl BedrockClient {
                                 }
                             }
                             if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
+                                let equip_slot = equippable.slot;
                                 let should_change = {
                                     let inventory = player.inventory();
                                     let equipment_guard = inventory
                                         .entity_equipment
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let current_equipped = equipment_guard.get(equippable.slot);
+                                    let current_equipped = equipment_guard.get(equip_slot);
                                     !current_equipped.are_items_and_components_equal(&held)
                                 };
                                 if should_change {
-                                    player.enqueue_equipment_change(equippable.slot, &held);
+                                    player.enqueue_equipment_change(equip_slot, &held);
 
                                     let inventory = player.inventory();
                                     let mut equipment_guard = inventory
                                         .entity_equipment
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let equip_item = equipment_guard
-                                        .equipment
-                                        .entry(equippable.slot.clone())
-                                        .or_insert_with(|| ItemStack::EMPTY.clone());
+                                    let equip_item = equipment_guard.get(equip_slot);
                                     if equip_item.is_empty() {
-                                        *equip_item = held.clone();
+                                        equipment_guard.put(equip_slot, held.clone());
                                         held.decrement_unless_creative(player.gamemode.load(), 1);
                                     } else {
                                         let old_held = held.clone();
-                                        held = equip_item.clone();
-                                        *equip_item = old_held;
+                                        held = equip_item;
+                                        equipment_guard.put(equip_slot, old_held);
                                     }
                                     drop(equipment_guard);
                                     player.inventory().set_stack_in_hand(hand, held.clone());

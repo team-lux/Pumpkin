@@ -725,7 +725,7 @@ impl MobEntity {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .equipment
+            .items()
             .get(slot)
             .is_none_or(ItemStack::is_empty)
     }
@@ -2123,7 +2123,7 @@ pub trait Mob: EntityBase + Send + Sync {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if equipment
-                .equipment
+                .items()
                 .get(&EquipmentSlot::BODY)
                 .is_some_and(|item| {
                     !item.is_empty() && self.is_equippable_in_slot(item, &EquipmentSlot::BODY)
@@ -2155,7 +2155,7 @@ pub trait Mob: EntityBase + Send + Sync {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .equipment
+            .items()
             .get(&EquipmentSlot::SADDLE)
             .is_some_and(|saddle| {
                 !saddle.is_empty() && self.is_equippable_in_slot(saddle, &EquipmentSlot::SADDLE)
@@ -2197,7 +2197,7 @@ pub trait Mob: EntityBase + Send + Sync {
             ]
             .into_iter()
             .find_map(|slot| {
-                let stack = equipment.equipment.get(&slot)?;
+                let stack = equipment.items().get(&slot)?;
                 let shearing_sound = stack
                     .get_data_component::<EquippableImpl>()
                     .filter(|equippable| equippable.can_be_sheared && *equippable.slot == slot)?
@@ -3066,7 +3066,7 @@ pub trait Mob: EntityBase + Send + Sync {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stack) = equipment.equipment.get_mut(slot)
+        if let Some(stack) = equipment.get_mut(slot)
             && !stack.is_empty()
             && rand::random::<f32>() < chance * difficulty.special_multiplier
         {

@@ -156,7 +156,7 @@ impl BlockBehaviour for CampfireBlock {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 equipment
-                    .equipment
+                    .items()
                     .get(&EquipmentSlot::FEET)
                     .is_some_and(|boots| {
                         boots.get_enchantment_level(&Enchantment::FROST_WALKER) != 0

@@ -33,6 +33,7 @@ use crate::entity::passive::villager::{ReputationEventType, VillagerEntity};
 use crate::entity::player::Player;
 use crate::entity::player::advancement::trigger::AdvancementTrigger;
 use crate::entity::{Entity, EntityBase};
+use crate::plugin::EntitySpawnSources;
 use crate::world::World;
 
 /// Every equipment slot, in drop order.
@@ -161,6 +162,27 @@ impl ZombieVillagerEntity {
         );
     }
 
+    /// Stops an active conversion while leaving the zombie and its equipment intact.
+    fn stop_converting(&self) {
+        self.conversion_time
+            .store(Self::NOT_CONVERTING, Ordering::Relaxed);
+        self.conversion_starter.store(None);
+        self.set_converting(false);
+    }
+
+    /// Returns whether a registered `CURING` rule denies the villager this
+    /// conversion would create in the entity's current dimension.
+    fn curing_denied(&self) -> bool {
+        let entity = self.get_entity();
+        let world = entity.world.load();
+        let Some(server) = world.server.upgrade() else {
+            return false;
+        };
+        server
+            .entity_spawn_deny_sources(EntityType::VILLAGER.resource_name, Some(&world.dimension))
+            .contains(EntitySpawnSources::CURING)
+    }
+
     #[must_use]
     pub fn is_baby(&self) -> bool {
         self.mob_entity.is_baby()
@@ -285,6 +307,10 @@ impl ZombieVillagerEntity {
 
     /// Replaces the zombie villager with the villager it remembers being.
     fn finish_conversion(&self) {
+        if self.curing_denied() {
+            self.stop_converting();
+            return;
+        }
         let entity = self.get_entity();
         let world = entity.world.load_full();
         let kept = self.drop_preserved_equipment();
@@ -479,6 +505,9 @@ impl Mob for ZombieVillagerEntity {
                 .living_entity
                 .has_effect(&StatusEffect::WEAKNESS)
             {
+                if self.curing_denied() {
+                    return true;
+                }
                 item_stack.decrement_unless_creative(player.gamemode.load(), 1);
                 self.start_converting(
                     Some(player.get_entity().entity_uuid),
@@ -494,6 +523,10 @@ impl Mob for ZombieVillagerEntity {
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
         if !self.get_entity().is_alive() || !self.is_converting() {
+            return;
+        }
+        if self.curing_denied() {
+            self.stop_converting();
             return;
         }
         let progress = self.conversion_progress();
@@ -551,12 +584,14 @@ impl Mob for ZombieVillagerEntity {
             .unwrap_or(Self::NOT_CONVERTING)
         {
             Self::NOT_CONVERTING => {
-                self.conversion_time
-                    .store(Self::NOT_CONVERTING, Ordering::Relaxed);
-                self.set_converting(false);
+                self.stop_converting();
             }
             conversion_time => {
-                self.start_converting(nbt.get_uuid("ConversionPlayer"), conversion_time);
+                if self.curing_denied() {
+                    self.stop_converting();
+                } else {
+                    self.start_converting(nbt.get_uuid("ConversionPlayer"), conversion_time);
+                }
             }
         }
     }

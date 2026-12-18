@@ -18,15 +18,19 @@
 //! key and world dimension before they are created, finalized, or added to the
 //! world. Manual `/place`, structure blocks, commands, plugins, and saved
 //! entity loading do not consult this registry, and nested passengers or riders
-//! queued by `finalize_spawn` are not separately checked. The player spawn-egg
+//! queued by `finalize_spawn` are not separately checked.
+//! [`EntitySpawnSources::CURING`] is enforced by the zombie villager curing
+//! guard: a new cure is denied before golden apple consumption, and an underway
+//! or saved conversion is stopped without deleting the zombie or its equipment;
+//! curing checks are point-in-time queries that drop the registry lock before
+//! effects, equipment changes, or plugin callbacks. The player spawn-egg
 //! creation routes (`EntitySpawnSources::SPAWN_EGG`) and dispenser spawn-egg
 //! dispensing (`EntitySpawnSources::DISPENSER`) consult this registry before
 //! finalizing a mob, spawning, or decrementing an item stack; spawn-egg
-//! configuration of a mob spawner or trial spawner is not covered. Other
-//! source labels remain declarative data, and other spawn routes (including
-//! curing and downstream egg laying or hatching) do not consult the registry.
-//! Registration is synchronous and callback-free, and existing guards are
-//! unchanged; a registry read lock is not held across plugin callbacks or
+//! configuration of a mob spawner or trial spawner is not covered. Other spawn
+//! routes (including downstream egg laying or hatching) do not consult the
+//! registry. Registration is synchronous and callback-free, and existing guards
+//! are unchanged; a registry read lock is not held across plugin callbacks or
 //! after a decision is returned.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -56,17 +60,18 @@ bitflags! {
     ///
     /// [`Self::BREEDING`] is enforced at paired-breeding entry points,
     /// [`Self::STRUCTURE_GENERATION`] at natural structure worldgen entity
-    /// spawning, [`Self::SPAWN_EGG`] for all three player spawn-egg creation
-    /// routes, and [`Self::DISPENSER`] for dispenser spawn-egg dispensing;
-    /// spawn-egg configuration of a mob spawner or trial spawner is not
-    /// covered. The other labels are declarative data only.
+    /// spawning, [`Self::CURING`] by the zombie villager curing guard,
+    /// [`Self::SPAWN_EGG`] for all three player spawn-egg creation routes, and
+    /// [`Self::DISPENSER`] for dispenser spawn-egg dispensing; spawn-egg
+    /// configuration of a mob spawner or trial spawner is not covered.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct EntitySpawnSources: u8 {
         /// Natural structure worldgen entity spawning.
         const STRUCTURE_GENERATION = 1 << 0;
         /// Offspring from breeding.
         const BREEDING = 1 << 1;
-        /// Curing a zombie villager into a villager.
+        /// Curing a zombie villager into a villager. Enforced by the zombie
+        /// villager curing guard.
         const CURING = 1 << 2;
         /// A spawn egg used by a player. Enforced by all three player spawn-egg
         /// creation routes; spawner and trial spawner configuration is not
@@ -220,11 +225,8 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared entity spawn deny rules.
 ///
-/// The registry is in memory only. Only [`EntitySpawnSources::BREEDING`],
-/// [`EntitySpawnSources::STRUCTURE_GENERATION`],
-/// [`EntitySpawnSources::SPAWN_EGG`], and [`EntitySpawnSources::DISPENSER`]
-/// are enforced, at the entry points noted in the module docs; other spawn
-/// paths and source labels remain declarative data.
+/// The registry is in memory only. All five [`EntitySpawnSources`] labels are
+/// enforced at the entry points noted in the module docs.
 #[derive(Default)]
 pub struct EntitySpawnDenyRuleRegistry {
     inner: RwLock<Inner>,

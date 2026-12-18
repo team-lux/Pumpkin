@@ -4,7 +4,7 @@
 //! registry key, an optional vanilla dimension key, and one or more spawn-source
 //! labels ([`SpawnSource`]). Rules are additive, in memory only, and indexed by
 //! entity key and optional dimension. The host consults registered rules
-//! locally, with no guest callback, for four spawn sources:
+//! locally, with no guest callback, for all five spawn sources:
 //! `structure-generation` only at natural structure worldgen entity spawning,
 //! for root structure and template entities queued by chunk generation, using
 //! the spawned entity's vanilla key and the world dimension (manual `/place`,
@@ -12,25 +12,27 @@
 //! the registry, and nested passengers or riders queued during finalization are
 //! not separately checked); `breeding` at generic paired animal breeding and the
 //! villager birth path, matching the resolved offspring or villager entity key
-//! and world dimension before side effects; `spawn-egg` for all three player
-//! spawn-egg creation routes (water/lava use, direct mob creation by block use,
-//! and entity use for offspring), matching the exact entity resolved from the
-//! egg stack and the world's actual dimension before finalizing the mob,
-//! spawning, or decrementing the item stack; and `dispenser` for dispenser
-//! spawn-egg dispensing, matching the exact entity resolved from the egg stack
-//! and the world's actual dimension before finalizing the mob, spawning, or
-//! decrementing the dispenser stack. A matching spawn-egg or dispenser rule
-//! prevents the operation and leaves the item stack unchanged; no matching rule
-//! leaves existing behavior unchanged. Spawner and trial spawner entity-type
-//! configuration is not covered. Other spawn sources and routes, such as
-//! curing, naturally spawning mob or trial spawners, commands, and
-//! plugin-created entities, remain data only. Registering a rule does not itself
-//! deny, remove, scan, mutate, or cancel anything, and it runs no guest
-//! callback. Each decision is evaluated at one point in time; a rule registered
-//! after that decision may apply to the next action or spawn, and a registry
-//! read guard is not held across plugin callbacks, finalization, spawning, or
-//! decrement. Existing spawn, event, banned-potion, and item deny-rule guards
-//! are unchanged.
+//! and world dimension before side effects; `curing` by zombie-villager curing:
+//! a new cure is denied before golden apple consumption, and an underway or
+//! saved conversion is stopped without deleting the zombie or its equipment;
+//! `spawn-egg` for all three player spawn-egg creation routes (water/lava use,
+//! direct mob creation by block use, and entity use for offspring), matching the
+//! exact entity resolved from the egg stack and the world's actual dimension
+//! before finalizing the mob, spawning, or decrementing the item stack; and
+//! `dispenser` for dispenser spawn-egg dispensing, matching the exact entity
+//! resolved from the egg stack and the world's actual dimension before
+//! finalizing the mob, spawning, or decrementing the dispenser stack. A
+//! matching spawn-egg or dispenser rule prevents the operation and leaves the
+//! item stack unchanged; no matching rule leaves existing behavior unchanged.
+//! Spawner and trial spawner entity-type configuration is not covered. Other
+//! spawn routes, such as naturally spawning mob or trial spawners, commands, and
+//! plugin-created entities, remain outside the registry. Registering a rule
+//! does not itself deny, remove, scan, mutate, or cancel anything, and it runs
+//! no guest callback. Each decision is evaluated at one point in time; a rule
+//! registered after that decision may apply to the next action or spawn, and a
+//! registry read guard is not held across plugin callbacks, finalization,
+//! spawning, effects, equipment changes, or decrement. Existing spawn, event,
+//! banned-potion, and item deny-rule guards are unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the entity key must be a known vanilla entity key of at most

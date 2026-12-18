@@ -5,7 +5,8 @@ package pumpkin:plugin@0.2.0;
 /// A rule names a vanilla entity registry key, an optional vanilla dimension
 /// key, and one or more spawn-source labels. Rules are additive: registrations
 /// from one plugin store do not replace another plugin store's rules. The host
-/// indexes them by entity key and optional dimension. Four sources are enforced:
+/// indexes them by entity key and optional dimension. All five sources are
+/// enforced:
 /// - `structure-generation` only at natural structure worldgen entity spawning,
 ///   for root structure and template entities queued by chunk generation, using
 ///   the spawned entity's vanilla key and the world's dimension. Manual `/place`,
@@ -20,6 +21,9 @@ package pumpkin:plugin@0.2.0;
 ///   the `villager` entity key in the current world dimension before either
 ///   parent's food is consumed, a bed is reserved, ages change, or the child is
 ///   created or spawned;
+/// - `curing` by zombie-villager curing: a new cure is denied before golden
+///   apple consumption, and an underway or saved conversion is stopped without
+///   deleting the zombie or its equipment;
 /// - `spawn-egg` for all three player spawn-egg creation routes: use in water
 ///   or lava, direct mob creation by use on a block, and use on an entity to
 ///   spawn offspring. The host matches the exact entity resolved from the egg
@@ -34,12 +38,12 @@ package pumpkin:plugin@0.2.0;
 /// or plugin callbacks; a denied attempt does not run the covered later steps.
 /// A matching `spawn-egg` or `dispenser` rule prevents the operation and leaves
 /// the item stack unchanged; when no rule matches, existing behavior is
-/// unchanged. Other spawn sources and routes, such as curing, naturally
-/// spawning mob or trial spawners, spawn-egg configuration of a spawner or
-/// trial spawner, commands, and plugin-created entities, remain data only.
-/// Registration does not deny, remove, scan, mutate, or cancel anything when
-/// called, and it runs no callback. Existing spawn, event, banned-potion, and
-/// item deny-rule guards are unchanged.
+/// unchanged. Other spawn routes, such as naturally spawning mob or trial
+/// spawners, spawn-egg configuration of a spawner or trial spawner, commands,
+/// and plugin-created entities, remain data only. Registration does not deny,
+/// remove, scan, mutate, or cancel anything when called, and it runs no
+/// callback. Existing spawn, event, banned-potion, and item deny-rule guards
+/// are unchanged.
 ///
 /// Registration itself is synchronous and validates the whole rule before
 /// changing the registry, so a malformed rule registers nothing. The entity key
@@ -58,9 +62,8 @@ package pumpkin:plugin@0.2.0;
 /// after a trap.
 interface entity-spawn-deny-rules {
     /// The spawn-source label an entity spawn deny rule declares. Only
-    /// `structure-generation`, `breeding`, `spawn-egg`, and `dispenser` are
-    /// enforced, at the entry points described on this interface; the other
-    /// labels are declarative data.
+    /// The spawn-source label an entity spawn deny rule declares. All five
+    /// sources are enforced, at the entry points described on this interface.
     enum spawn-source {
         /// Natural structure worldgen entity spawning. Enforced at the entry
         /// points described on this interface.
@@ -68,7 +71,8 @@ interface entity-spawn-deny-rules {
         /// Offspring from paired breeding. Enforced at the generic animal
         /// breeding and villager birth entry points described on this interface.
         breeding,
-        /// Curing a zombie villager into a villager. Not enforced.
+        /// Curing a zombie villager into a villager. Enforced by the
+        /// zombie-villager curing guard.
         curing,
         /// A spawn egg used by a player. Enforced for the three player
         /// spawn-egg creation routes: water/lava use, direct mob creation by
@@ -103,8 +107,7 @@ interface entity-spawn-deny-rules {
     /// remains until the handle is dropped or the plugin store or server is
     /// torn down. Dropping a handle cannot remove another store's registration.
     /// The call is synchronous and runs no guest callback. The registered rule
-    /// is enforced only for `structure-generation`, `breeding`, `spawn-egg`, and
-    /// `dispenser` at the entry points described on this interface; other spawn
-    /// sources and routes remain data only.
+    /// is enforced for all five sources at the entry points described on this
+    /// interface.
     register-rule: func(rule: entity-spawn-deny-rule) -> result<entity-spawn-deny-rule-registration, string>;
 }

@@ -1,0 +1,454 @@
+//! Runtime-only plugin registrations of declarative remove-on-interaction rules.
+//!
+//! Rules are additive data entries indexed by a canonical vanilla item key and
+//! an optional named vanilla base potion. Each registration is owned by the
+//! plugin store that created it through a [`RemoveOnInteractionRuleOwnerId`]. A
+//! [`RemoveOnInteractionRuleLease`] removes only its own registration on drop;
+//! because plugin store teardown drops retained host resources, it also removes
+//! every rule that store left behind. Nothing here is persisted.
+//!
+//! A rule without a base potion matches any stack with the exact item key; a rule
+//! naming a vanilla base potion matches only a stack whose effective named
+//! vanilla base potion is that potion. Custom-effect contents without a named
+//! potion id do not match a named rule. If a named-potion rule could apply to a
+//! stack whose `PotionContents` stored type is uninspectable, the lookup is
+//! [`RemoveOnInteractionMatch::Uninspectable`] and the removal helper fails
+//! closed by preserving the stack instead of guessing. Empty stacks never match.
+//!
+//! The removal helper is scoped to Java players in the Overworld and takes the
+//! exact supplied inventory slot index; it never resolves `selected_slot`, so a
+//! concurrent selected-slot change cannot redirect the removal to another slot.
+//! It inspects and removes the slot atomically under the appropriate inventory
+//! lock. A matched slot is replaced with an empty stack, discarding all stack
+//! data including bundle contents; no other slot is touched. The helper runs no
+//! guest callback and performs no client synchronization; neither runs under its
+//! registry or inventory lock. Registration itself does not remove, scan,
+//! mutate, or cancel anything. No interaction handler consults this registry in
+//! this increment, so registered rules have no gameplay effect.
+//!
+//! Registration is synchronous and validates the complete rule before changing
+//! the registry: the item key must be a known vanilla item key of at most 128
+//! UTF-8 bytes (plain or `minecraft:`-prefixed). Each plugin store may hold at
+//! most 256 live registrations, and the server registry holds at most 4096.
+
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::potion::Potion;
+use rustc_hash::{FxHashMap, FxHashSet};
+use thiserror::Error;
+
+use crate::entity::player::Player;
+use crate::item::potion::PotionContents;
+use crate::plugin::java_overworld_in_scope;
+use crate::server::Server;
+
+/// Maximum UTF-8 byte length of a remove-on-interaction rule's item key.
+pub const MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN: usize = 128;
+/// Maximum number of live remove-on-interaction rules one plugin store may own.
+pub const MAX_REMOVE_ON_INTERACTION_RULES_PER_STORE: usize = 256;
+/// Maximum number of live remove-on-interaction rules across the server registry.
+pub const MAX_REMOVE_ON_INTERACTION_RULES: usize = 4096;
+
+/// Identifies the plugin store that owns a remove-on-interaction rule registration.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct RemoveOnInteractionRuleOwnerId(u64);
+
+impl RemoveOnInteractionRuleOwnerId {
+    /// Creates an owner identifier from a store-unique value.
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// Returns the store-unique value this owner was created with.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Identifies one remove-on-interaction rule registration across the server registry.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct RemoveOnInteractionRuleRegistrationId(u64);
+
+/// A failure to construct a declarative remove-on-interaction rule.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RemoveOnInteractionRuleError {
+    /// The canonical item key is empty or too long.
+    #[error(
+        "a remove-on-interaction rule item key must be 1 to {MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN} UTF-8 bytes"
+    )]
+    InvalidItemKeyLength,
+}
+
+/// A validated declarative remove-on-interaction rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoveOnInteractionRule {
+    item_key: &'static str,
+    base_potion_id: Option<u8>,
+}
+
+impl RemoveOnInteractionRule {
+    /// Builds a rule for a vanilla item and optional named vanilla base potion.
+    ///
+    /// The stored item key is the item registry's canonical key; the item and
+    /// potion values come from the generated vanilla registries, so an unknown
+    /// item or potion cannot reach this constructor.
+    pub fn new(
+        item: &'static Item,
+        base_potion: Option<&'static Potion>,
+    ) -> Result<Self, RemoveOnInteractionRuleError> {
+        let item_key = item.registry_key;
+        if item_key.is_empty() || item_key.len() > MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN {
+            return Err(RemoveOnInteractionRuleError::InvalidItemKeyLength);
+        }
+        Ok(Self {
+            item_key,
+            base_potion_id: base_potion.map(|potion| potion.id),
+        })
+    }
+
+    /// Returns the canonical vanilla item registry key this rule is indexed by.
+    #[must_use]
+    pub const fn item_key(&self) -> &'static str {
+        self.item_key
+    }
+
+    /// Returns the named vanilla base potion id this rule requires, if any.
+    #[must_use]
+    pub const fn base_potion_id(&self) -> Option<u8> {
+        self.base_potion_id
+    }
+}
+
+/// A failure to register a remove-on-interaction rule in the server registry.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RemoveOnInteractionRuleRegistrationError {
+    /// The plugin store already owns its maximum number of live rules.
+    #[error("remove-on-interaction rule limit for this plugin store reached (limit {limit})")]
+    StoreLimitReached {
+        /// The per-store limit that was reached.
+        limit: usize,
+    },
+    /// The server registry already holds its maximum number of live rules.
+    #[error("server remove-on-interaction rule registry is full (limit {limit})")]
+    RegistryFull {
+        /// The registry-wide limit that was reached.
+        limit: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct RuleEntry {
+    item_key: &'static str,
+    base_potion_id: Option<u8>,
+    owner: RemoveOnInteractionRuleOwnerId,
+}
+
+#[derive(Default)]
+struct RuleIndex {
+    any_potion: FxHashSet<RemoveOnInteractionRuleRegistrationId>,
+    by_potion: FxHashMap<u8, FxHashSet<RemoveOnInteractionRuleRegistrationId>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_id: u64,
+    rules: FxHashMap<RemoveOnInteractionRuleRegistrationId, RuleEntry>,
+    by_item: FxHashMap<&'static str, RuleIndex>,
+    owner_counts: FxHashMap<RemoveOnInteractionRuleOwnerId, usize>,
+}
+
+/// Result of matching one stack against registered remove-on-interaction rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoveOnInteractionMatch {
+    /// No registered rule definitely matches the stack.
+    NoMatch,
+    /// A registered rule matches the stack.
+    Match,
+    /// A named-potion rule could match, but the stack's potion contents cannot
+    /// be inspected, so removal fails closed and preserves the stack.
+    Uninspectable,
+}
+
+/// Server-owned registry of plugin-declared remove-on-interaction rules.
+///
+/// The registry is in memory only. No interaction handler consults it in this
+/// increment.
+#[derive(Default)]
+pub struct RemoveOnInteractionRuleRegistry {
+    inner: RwLock<Inner>,
+}
+
+impl RemoveOnInteractionRuleRegistry {
+    /// Adds one validated rule under its owner, enforcing per-store and server bounds.
+    ///
+    /// All checks happen before any mutation, under one write lock.
+    pub fn register(
+        &self,
+        owner: RemoveOnInteractionRuleOwnerId,
+        rule: RemoveOnInteractionRule,
+    ) -> Result<RemoveOnInteractionRuleRegistrationId, RemoveOnInteractionRuleRegistrationError>
+    {
+        let mut inner = self.lock_write();
+        if inner.rules.len() >= MAX_REMOVE_ON_INTERACTION_RULES {
+            return Err(RemoveOnInteractionRuleRegistrationError::RegistryFull {
+                limit: MAX_REMOVE_ON_INTERACTION_RULES,
+            });
+        }
+        let owner_count = inner.owner_counts.get(&owner).copied().unwrap_or(0);
+        if owner_count >= MAX_REMOVE_ON_INTERACTION_RULES_PER_STORE {
+            return Err(
+                RemoveOnInteractionRuleRegistrationError::StoreLimitReached {
+                    limit: MAX_REMOVE_ON_INTERACTION_RULES_PER_STORE,
+                },
+            );
+        }
+
+        let id = RemoveOnInteractionRuleRegistrationId(inner.next_id);
+        inner.next_id += 1;
+        inner.rules.insert(
+            id,
+            RuleEntry {
+                item_key: rule.item_key,
+                base_potion_id: rule.base_potion_id,
+                owner,
+            },
+        );
+        let index = inner.by_item.entry(rule.item_key).or_default();
+        match rule.base_potion_id {
+            Some(potion_id) => {
+                index.by_potion.entry(potion_id).or_default().insert(id);
+            }
+            None => {
+                index.any_potion.insert(id);
+            }
+        }
+        *inner.owner_counts.entry(owner).or_insert(0) += 1;
+        Ok(id)
+    }
+
+    /// Removes a registration by id. Returns whether it existed.
+    #[must_use]
+    pub fn unregister(&self, id: RemoveOnInteractionRuleRegistrationId) -> bool {
+        let mut inner = self.lock_write();
+        let Some(entry) = inner.rules.remove(&id) else {
+            return false;
+        };
+
+        let remove_item = if let Some(index) = inner.by_item.get_mut(entry.item_key) {
+            let mut remove_potion = None;
+            match entry.base_potion_id {
+                Some(potion_id) => {
+                    let empty = index.by_potion.get_mut(&potion_id).is_some_and(|ids| {
+                        ids.remove(&id);
+                        ids.is_empty()
+                    });
+                    if empty {
+                        remove_potion = Some(potion_id);
+                    }
+                }
+                None => {
+                    index.any_potion.remove(&id);
+                }
+            }
+            if let Some(potion_id) = remove_potion {
+                index.by_potion.remove(&potion_id);
+            }
+            index.any_potion.is_empty() && index.by_potion.is_empty()
+        } else {
+            false
+        };
+        if remove_item {
+            inner.by_item.remove(entry.item_key);
+        }
+
+        let remove_owner = inner
+            .owner_counts
+            .get_mut(&entry.owner)
+            .is_some_and(|count| {
+                *count -= 1;
+                *count == 0
+            });
+        if remove_owner {
+            inner.owner_counts.remove(&entry.owner);
+        }
+        true
+    }
+
+    /// Returns whether no remove-on-interaction rule is currently registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lock_read().rules.is_empty()
+    }
+
+    /// Returns a stable read guard over the currently registered rules.
+    ///
+    /// Hold this guard across a synchronous, callback-free rule scan and state
+    /// transition so registration is serialized with it; drop it before any
+    /// plugin callback or client synchronization.
+    #[must_use]
+    pub(crate) fn read(&self) -> RemoveOnInteractionRuleReadGuard<'_> {
+        RemoveOnInteractionRuleReadGuard {
+            inner: self.lock_read(),
+        }
+    }
+
+    fn lock_write(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_read(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A stable read lock over the currently registered remove-on-interaction rules.
+pub struct RemoveOnInteractionRuleReadGuard<'a> {
+    inner: RwLockReadGuard<'a, Inner>,
+}
+
+impl RemoveOnInteractionRuleReadGuard<'_> {
+    /// Returns whether no remove-on-interaction rule is currently registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.rules.is_empty()
+    }
+
+    fn match_stack(&self, stack: &ItemStack) -> RemoveOnInteractionMatch {
+        if stack.is_empty() {
+            return RemoveOnInteractionMatch::NoMatch;
+        }
+        let Some(index) = self.inner.by_item.get(stack.item.registry_key) else {
+            return RemoveOnInteractionMatch::NoMatch;
+        };
+        if !index.any_potion.is_empty() {
+            return RemoveOnInteractionMatch::Match;
+        }
+        if let Some(base_potion_id) = PotionContents::base_potion_id(stack) {
+            return if index
+                .by_potion
+                .get(&base_potion_id)
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                RemoveOnInteractionMatch::Match
+            } else {
+                RemoveOnInteractionMatch::NoMatch
+            };
+        }
+        if !index.by_potion.is_empty() && PotionContents::has_uninspectable_potion_contents(stack) {
+            return RemoveOnInteractionMatch::Uninspectable;
+        }
+        RemoveOnInteractionMatch::NoMatch
+    }
+}
+
+/// Keeps one declarative remove-on-interaction rule registered until dropped.
+///
+/// Dropping the lease removes only its own registration. A lease whose server or
+/// registration is already gone is a no-op, so plugin store teardown does not
+/// depend on ordering.
+#[must_use = "dropping the lease unregisters the remove-on-interaction rule"]
+pub struct RemoveOnInteractionRuleLease {
+    server: Weak<Server>,
+    id: RemoveOnInteractionRuleRegistrationId,
+}
+
+impl RemoveOnInteractionRuleLease {
+    pub fn new(server: &Arc<Server>, id: RemoveOnInteractionRuleRegistrationId) -> Self {
+        Self {
+            server: Arc::downgrade(server),
+            id,
+        }
+    }
+
+    /// Returns the registration this lease keeps alive.
+    #[must_use]
+    pub const fn id(&self) -> RemoveOnInteractionRuleRegistrationId {
+        self.id
+    }
+}
+
+impl Drop for RemoveOnInteractionRuleLease {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.upgrade() {
+            let _ = server.unregister_remove_on_interaction_rule(self.id);
+        }
+    }
+}
+
+/// Matches one stack against registered remove-on-interaction rules while the
+/// caller holds the registry read guard.
+///
+/// Only Java Overworld players are in scope; other players never match. Empty
+/// stacks never match. A rule without a base potion matches any stack with the
+/// exact item key; a rule naming a base potion matches only that effective named
+/// vanilla potion id. When named-potion rules exist for the item but the stack's
+/// potion contents cannot be inspected, the result is
+/// [`RemoveOnInteractionMatch::Uninspectable`], so destructive callers preserve
+/// the stack instead of guessing. The guard must not be held across plugin
+/// callbacks or client synchronization.
+#[must_use]
+pub fn remove_on_interaction_match_in(
+    rules: &RemoveOnInteractionRuleReadGuard<'_>,
+    player: &Player,
+    stack: &ItemStack,
+) -> RemoveOnInteractionMatch {
+    if !java_overworld_in_scope(player) {
+        return RemoveOnInteractionMatch::NoMatch;
+    }
+    rules.match_stack(stack)
+}
+
+/// Returns the point-in-time remove-on-interaction match for this Java Overworld
+/// player and stack.
+///
+/// The registry read lock is released before returning. This does not remove or
+/// mutate anything; use [`java_overworld_remove_on_interaction_stack_in_slot`]
+/// for the exact-slot atomic removal.
+#[must_use]
+pub fn java_overworld_remove_on_interaction_match(
+    server: &Server,
+    player: &Player,
+    stack: &ItemStack,
+) -> RemoveOnInteractionMatch {
+    if !java_overworld_in_scope(player) {
+        return RemoveOnInteractionMatch::NoMatch;
+    }
+    let rules = server.remove_on_interaction_rules_read();
+    rules.match_stack(stack)
+}
+
+/// Atomically inspects and removes the stack in the exact supplied inventory
+/// slot when a registered rule matches it.
+///
+/// Scope is Java players in the Overworld; other players are left unchanged.
+/// `slot_index` is an exact player inventory slot (main inventory or equipment),
+/// never a selected-slot lookup, so a concurrent selected-slot change cannot
+/// redirect the removal. The registry read guard is taken first and then the
+/// inventory slot lock is held across the match and replacement; no other path
+/// holds an inventory lock while acquiring this registry. On a definite match
+/// the slot is replaced with an empty stack, discarding the entire stack data
+/// including any bundle contents; unrelated slots are untouched. An empty slot,
+/// unknown slot, no match, or an uninspectable named-potion candidate is left
+/// unchanged. No guest callback and no client synchronization runs under these
+/// locks; the caller must synchronize the exact slot afterwards if needed.
+#[must_use]
+pub fn java_overworld_remove_on_interaction_stack_in_slot(
+    server: &Server,
+    player: &Player,
+    slot_index: usize,
+) -> bool {
+    if !java_overworld_in_scope(player) {
+        return false;
+    }
+    let rules = server.remove_on_interaction_rules_read();
+    player
+        .inventory
+        .take_slot_if(slot_index, |stack| {
+            remove_on_interaction_match_in(&rules, player, stack) == RemoveOnInteractionMatch::Match
+        })
+        .is_some()
+}

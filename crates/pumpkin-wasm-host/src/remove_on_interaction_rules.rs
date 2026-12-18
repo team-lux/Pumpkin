@@ -1,0 +1,97 @@
+//! Runtime-only registration of declarative remove-on-interaction rules.
+//!
+//! The guest submits one declarative rule per synchronous host call. The whole
+//! rule is validated before the server registry changes, so a rejected call
+//! installs nothing. Registered rules are additive, in memory only, and indexed
+//! by exact item key and optional named vanilla base potion. Matching mirrors
+//! item deny rules: a rule without a base potion matches any stack with that
+//! exact item key; a named-potion rule matches only that effective named vanilla
+//! base potion id; custom-effect contents without a named potion id do not
+//! match; and a named-potion rule that could apply to a stack with uninspectable
+//! stored potion contents fails closed, preserving the stack instead of
+//! guessing. Empty stacks never match.
+//!
+//! No interaction handler consults this registry in this increment; registered
+//! rules have no gameplay effect. A later handler is expected to scope removal
+//! to Java players in the Overworld, pass an exact inventory slot without
+//! resolving the selected hotbar slot, inspect and remove atomically under the
+//! appropriate inventory lock with no guest callback or client synchronization
+//! inside that lock, replace a matched slot with an empty stack (discarding all
+//! stack data, including bundle contents), and leave unrelated slots untouched.
+//! The returned host resource owns one registration; dropping the guest handle
+//! deletes the resource and drops its lease, and plugin store teardown drops
+//! retained handles too. Existing item deny-rule and entity spawn deny-rule
+//! registries are separate and unchanged.
+
+use pumpkin_core::plugin::{
+    MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN, RemoveOnInteractionRule,
+    RemoveOnInteractionRuleLease,
+};
+use pumpkin_data::item::Item;
+use wasmtime::component::Resource;
+
+use crate::{
+    RequireServer,
+    deny_rules::potion_from_wit,
+    pumpkin::plugin::remove_on_interaction_rules::{
+        Host, HostRemoveOnInteractionRuleRegistration,
+        RemoveOnInteractionRule as WitRemoveOnInteractionRule,
+        RemoveOnInteractionRuleRegistration as WitRemoveOnInteractionRuleRegistration,
+    },
+    state::PluginHostState,
+};
+
+struct RemoveOnInteractionRuleHandle {
+    _lease: RemoveOnInteractionRuleLease,
+}
+
+impl Host for PluginHostState {
+    fn register_rule(
+        &mut self,
+        rule: WitRemoveOnInteractionRule,
+    ) -> wasmtime::Result<Result<Resource<WitRemoveOnInteractionRuleRegistration>, String>> {
+        let rule = match parse_rule(&rule) {
+            Ok(rule) => rule,
+            Err(error) => return Ok(Err(error)),
+        };
+        let server = self.require_server()?.clone();
+        let lease = match server
+            .register_remove_on_interaction_rule(self.remove_on_interaction_rule_owner, rule)
+        {
+            Ok(lease) => lease,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let resource = self
+            .resource_table
+            .push(RemoveOnInteractionRuleHandle { _lease: lease })?;
+        Ok(Ok(Resource::new_own(resource.rep())))
+    }
+}
+
+impl HostRemoveOnInteractionRuleRegistration for PluginHostState {
+    fn drop(
+        &mut self,
+        resource: Resource<WitRemoveOnInteractionRuleRegistration>,
+    ) -> wasmtime::Result<()> {
+        self.resource_table
+            .delete::<RemoveOnInteractionRuleHandle>(Resource::new_own(resource.rep()))?;
+        Ok(())
+    }
+}
+
+fn parse_rule(rule: &WitRemoveOnInteractionRule) -> Result<RemoveOnInteractionRule, String> {
+    if rule.item_key.is_empty() || rule.item_key.len() > MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN
+    {
+        return Err(format!(
+            "a remove-on-interaction rule item key must be 1 to {MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN} UTF-8 bytes"
+        ));
+    }
+    let Some(item) = Item::from_registry_key(&rule.item_key) else {
+        return Err("unknown vanilla item key".to_string());
+    };
+    let base_potion = rule
+        .base_potion
+        .as_ref()
+        .map(|potion| potion_from_wit(*potion));
+    RemoveOnInteractionRule::new(item, base_potion).map_err(|error| error.to_string())
+}

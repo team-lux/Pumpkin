@@ -34,6 +34,7 @@ pub mod mailbox;
 /// host features.
 pub mod permissions;
 mod reloading;
+mod remove_on_interaction_rules;
 mod unload;
 
 pub use deny_rules::{
@@ -55,6 +56,15 @@ pub use entity_spawn_deny_rules::{
 };
 pub(crate) use entity_spawn_deny_rules::{
     EntitySpawnDenyRuleRegistry, breeding_denied_in, entity_spawn_denied,
+};
+pub use remove_on_interaction_rules::{
+    MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN, MAX_REMOVE_ON_INTERACTION_RULES,
+    MAX_REMOVE_ON_INTERACTION_RULES_PER_STORE, RemoveOnInteractionMatch, RemoveOnInteractionRule,
+    RemoveOnInteractionRuleError, RemoveOnInteractionRuleLease, RemoveOnInteractionRuleOwnerId,
+    RemoveOnInteractionRuleReadGuard, RemoveOnInteractionRuleRegistrationError,
+    RemoveOnInteractionRuleRegistrationId, RemoveOnInteractionRuleRegistry,
+    java_overworld_remove_on_interaction_match, java_overworld_remove_on_interaction_stack_in_slot,
+    remove_on_interaction_match_in,
 };
 use unload::{UnloadGuard, release_library};
 

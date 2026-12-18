@@ -70,6 +70,7 @@ pub mod player_waypoint;
 pub mod plugin;
 pub mod protected_regions;
 pub mod recipe;
+pub mod remove_on_interaction_rules;
 mod runtime;
 pub mod scheduler;
 pub mod scoreboard;

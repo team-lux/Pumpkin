@@ -462,6 +462,45 @@ impl PlayerInventory {
         }
     }
 
+    /// Removes and returns the stack in `slot` when `predicate` accepts it.
+    ///
+    /// The check and removal happen under the same slot lock, so the inspected
+    /// stack is exactly the stack removed. `predicate` runs synchronously while
+    /// that lock is held; it must not run plugin callbacks or client sync. This
+    /// takes an exact inventory slot index and never reads `selected_slot`, so
+    /// a concurrent selected-slot change cannot redirect the removal. A removed
+    /// slot is replaced with an empty stack, discarding all of its data. Returns
+    /// `None` for an empty slot, a rejected stack, or an unknown slot index.
+    #[must_use]
+    pub fn take_slot_if(
+        &self,
+        slot: usize,
+        predicate: impl FnOnce(&ItemStack) -> bool,
+    ) -> Option<ItemStack> {
+        if slot < Self::MAIN_SIZE {
+            let mut inv = self
+                .main_inventory
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inv[slot].is_empty() || !predicate(&inv[slot]) {
+                return None;
+            }
+            Some(std::mem::replace(&mut inv[slot], ItemStack::EMPTY.clone()))
+        } else if let Some(slot_type) = self.equipment_slots.get(&slot) {
+            let mut equipment = self
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = equipment.get(slot_type);
+            if current.is_empty() || !predicate(&current) {
+                return None;
+            }
+            Some(equipment.put(slot_type, ItemStack::EMPTY.clone()))
+        } else {
+            None
+        }
+    }
+
     /// Gives a stack to the player or drops it if inventory is full.
     pub fn offer_or_drop_stack(&self, stack: ItemStack, player: &dyn InventoryPlayer) {
         self.offer(stack, true, player);

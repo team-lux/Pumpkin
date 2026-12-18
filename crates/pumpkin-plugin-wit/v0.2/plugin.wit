@@ -38,6 +38,9 @@ world plugin {
     import protected-regions;
     /// Provides runtime-only declarative item deny-rule registration.
     import deny-rules;
+    /// Provides runtime-only declarative remove-on-interaction rule
+    /// registration.
+    import remove-on-interaction-rules;
     /// Provides runtime-only declarative entity spawn deny-rule registration
     /// and enforcement.
     import entity-spawn-deny-rules;

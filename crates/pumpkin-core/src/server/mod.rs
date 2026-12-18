@@ -24,7 +24,10 @@ use crate::plugin::{
     DenyRuleRegistrationError, DenyRuleRegistrationId, DenyRuleRegistry, EntitySpawnDenyRule,
     EntitySpawnDenyRuleLease, EntitySpawnDenyRuleOwnerId, EntitySpawnDenyRuleRegistrationError,
     EntitySpawnDenyRuleRegistrationId, EntitySpawnDenyRuleRegistry, EntitySpawnSources,
-    PluginManager, login_cleanup_match,
+    PluginManager, RemoveOnInteractionRule, RemoveOnInteractionRuleLease,
+    RemoveOnInteractionRuleOwnerId, RemoveOnInteractionRuleReadGuard,
+    RemoveOnInteractionRuleRegistrationError, RemoveOnInteractionRuleRegistrationId,
+    RemoveOnInteractionRuleRegistry, login_cleanup_match,
 };
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
@@ -121,6 +124,10 @@ pub struct Server {
     /// worldgen, zombie villager curing, player spawn-egg, and dispenser
     /// spawn-egg entry points.
     entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry,
+
+    /// Declarative remove-on-interaction rules registered by plugins. No
+    /// interaction handler consults it yet.
+    remove_on_interaction_rules: RemoveOnInteractionRuleRegistry,
 
     /// Permission manager for the server.
     pub permission_manager: Arc<PermissionManager>,
@@ -468,6 +475,7 @@ impl Server {
             plugin_manager: Arc::new(PluginManager::new(plugin_loaders)),
             deny_rules: DenyRuleRegistry::default(),
             entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry::default(),
+            remove_on_interaction_rules: RemoveOnInteractionRuleRegistry::default(),
             permission_manager,
             container_id: 0.into(),
             recipe_manager: Arc::new(recipe::RecipeManager::new()),
@@ -1846,6 +1854,42 @@ impl Server {
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)
+    }
+
+    /// Registers one declarative remove-on-interaction rule for `owner`.
+    ///
+    /// The rule is in memory only and is removed when the returned lease drops
+    /// or when the server is dropped. No interaction handler consults the
+    /// registry in this increment.
+    pub fn register_remove_on_interaction_rule(
+        self: &Arc<Self>,
+        owner: RemoveOnInteractionRuleOwnerId,
+        rule: RemoveOnInteractionRule,
+    ) -> Result<RemoveOnInteractionRuleLease, RemoveOnInteractionRuleRegistrationError> {
+        let id = self.remove_on_interaction_rules.register(owner, rule)?;
+        Ok(RemoveOnInteractionRuleLease::new(self, id))
+    }
+
+    /// Removes one remove-on-interaction rule registration. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_remove_on_interaction_rule(
+        &self,
+        id: RemoveOnInteractionRuleRegistrationId,
+    ) -> bool {
+        self.remove_on_interaction_rules.unregister(id)
+    }
+
+    /// Returns whether any declarative remove-on-interaction rule is registered.
+    #[must_use]
+    pub fn has_remove_on_interaction_rules(&self) -> bool {
+        !self.remove_on_interaction_rules.is_empty()
+    }
+
+    /// Returns a stable read guard over the currently registered
+    /// remove-on-interaction rules.
+    #[must_use]
+    pub(crate) fn remove_on_interaction_rules_read(&self) -> RemoveOnInteractionRuleReadGuard<'_> {
+        self.remove_on_interaction_rules.read()
     }
 
     /// Registers one declarative entity spawn deny rule for `owner`.

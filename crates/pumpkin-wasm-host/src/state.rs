@@ -15,7 +15,9 @@ use wasmtime_wasi_http::{
 use crate::plugin::WasmPlugin;
 use pumpkin_core::{
     entity::player::Player,
-    plugin::{Context, DenyRuleOwnerId, EntitySpawnDenyRuleOwnerId},
+    plugin::{
+        Context, DenyRuleOwnerId, EntitySpawnDenyRuleOwnerId, RemoveOnInteractionRuleOwnerId,
+    },
     server::Server,
     world::World,
 };
@@ -191,6 +193,7 @@ impl Drop for ResourceCapacityReservation {
 static NEXT_WAYPOINT_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_DENY_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_ENTITY_SPAWN_DENY_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
+static NEXT_REMOVE_ON_INTERACTION_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 
 pub struct PluginHostState {
     pub wasi_ctx: WasiCtx,
@@ -210,6 +213,9 @@ pub struct PluginHostState {
     /// Unique owner identity for this plugin store, scoping declarative entity
     /// spawn deny rules.
     pub entity_spawn_deny_rule_owner: EntitySpawnDenyRuleOwnerId,
+    /// Unique owner identity for this plugin store, scoping declarative
+    /// remove-on-interaction rules.
+    pub remove_on_interaction_rule_owner: RemoveOnInteractionRuleOwnerId,
     /// Lazily initialized admission slots for v0.2 waypoint lease resources. The host sets the
     /// limit; this state only owns the per-store counter.
     pub waypoint_lease_capacity: OnceLock<Arc<ResourceCapacity>>,
@@ -251,6 +257,9 @@ impl PluginHostState {
             ),
             entity_spawn_deny_rule_owner: EntitySpawnDenyRuleOwnerId::new(
                 NEXT_ENTITY_SPAWN_DENY_RULE_OWNER.fetch_add(1, Ordering::Relaxed),
+            ),
+            remove_on_interaction_rule_owner: RemoveOnInteractionRuleOwnerId::new(
+                NEXT_REMOVE_ON_INTERACTION_RULE_OWNER.fetch_add(1, Ordering::Relaxed),
             ),
             waypoint_lease_capacity: OnceLock::new(),
             glow_lease_capacity: OnceLock::new(),

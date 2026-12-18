@@ -53,6 +53,7 @@ pub mod permissions;
 pub mod persistent_data;
 pub mod player_waypoint;
 pub mod recipe;
+pub mod remove_on_interaction_rules;
 pub mod team;
 
 pub mod ai;

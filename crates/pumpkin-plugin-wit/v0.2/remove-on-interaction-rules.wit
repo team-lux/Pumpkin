@@ -1,0 +1,69 @@
+package pumpkin:plugin@0.2.0;
+
+/// Runtime-only registration of declarative remove-on-interaction rules.
+///
+/// A rule names a vanilla item registry key and an optional named vanilla base
+/// potion. Rules are additive: registrations from one plugin store do not
+/// replace another plugin store's rules. The host indexes them by exact item
+/// key and optional base potion. Registration itself is synchronous and runs no
+/// guest callback; it does not remove, scan, mutate, or cancel anything. No
+/// gameplay path consults this registry in this increment, so a registered rule
+/// has no gameplay effect yet. Existing item deny-rule, entity spawn deny-rule,
+/// event, and banned-potion guards remain separate and unchanged.
+///
+/// Matching semantics mirror item deny-rule item/potion matching. A rule without
+/// a base potion (`none`) matches any stack with that exact item key. A rule
+/// naming a vanilla base potion matches only a stack whose effective named
+/// vanilla base potion is that potion; custom-effect contents without a named
+/// potion id do not match a named rule. If a named-potion rule could apply to a
+/// stack whose stored `PotionContents` type cannot be inspected, matching fails
+/// closed and the stack is preserved rather than guessed. Empty stacks never
+/// match.
+///
+/// A later interaction handler, when present, will scope removal to Java players
+/// in the Overworld, take the exact supplied inventory slot without resolving the
+/// selected hotbar slot, inspect and remove it atomically under the appropriate
+/// inventory lock with no guest callback or client synchronization inside that
+/// lock, replace a matched slot with an empty stack (discarding the whole stack
+/// data, including bundle contents), and leave unrelated slots untouched. None
+/// of those handlers exists with this interface registration in this increment.
+///
+/// Registration validates the whole rule before changing the registry, so a
+/// malformed rule registers nothing. The item key must be a non-empty vanilla
+/// item registry key of at most 128 UTF-8 bytes, with an optional `minecraft:`
+/// prefix; unknown items are rejected. Only named `potion-type` variants are
+/// representable as the optional base potion; custom potion effects are not
+/// matched by a named rule. Each plugin store may hold at most 256 live
+/// registrations, and the server registry holds at most 4096 live registrations.
+///
+/// Registrations are in memory only and are not persisted. Dropping the returned
+/// handle removes only that registration; tearing down the plugin store removes
+/// every registration still retained by that store, including after a trap.
+interface remove-on-interaction-rules {
+    use potions.{potion-type};
+
+    /// A declarative remove-on-interaction rule for one vanilla item key.
+    record remove-on-interaction-rule {
+        /// Vanilla item registry key, plain or prefixed with `minecraft:`. The
+        /// host canonicalizes it to the item registry's key.
+        item-key: string,
+        /// Named vanilla base potion to match, or `none` to leave the base
+        /// potion unconstrained for this item key. Only named `potion-type`
+        /// variants are representable; custom potion effects are not matched.
+        base-potion: option<potion-type>,
+    }
+
+    /// A live rule registration owned by the plugin store that created it.
+    resource remove-on-interaction-rule-registration;
+
+    /// Registers one declarative remove-on-interaction rule and returns its
+    /// lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule remains
+    /// until the handle is dropped or the plugin store or server is torn down.
+    /// Dropping a handle cannot remove another store's registration. The call is
+    /// synchronous and runs no guest callback. In this increment a registered
+    /// rule is a declaration only and has no gameplay effect.
+    register-rule: func(rule: remove-on-interaction-rule) -> result<remove-on-interaction-rule-registration, string>;
+}

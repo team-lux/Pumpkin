@@ -123,7 +123,7 @@ const fn action_flag(action: WitDenyAction) -> DenyActions {
     }
 }
 
-const fn potion_from_wit(potion: WitPotionType) -> &'static Potion {
+pub(crate) const fn potion_from_wit(potion: WitPotionType) -> &'static Potion {
     match potion {
         WitPotionType::Water => &Potion::WATER,
         WitPotionType::Mundane => &Potion::MUNDANE,

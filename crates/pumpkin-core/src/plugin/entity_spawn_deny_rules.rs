@@ -18,11 +18,16 @@
 //! key and world dimension before they are created, finalized, or added to the
 //! world. Manual `/place`, structure blocks, commands, plugins, and saved
 //! entity loading do not consult this registry, and nested passengers or riders
-//! queued by `finalize_spawn` are not separately checked. Other source labels
-//! remain declarative data, and other spawn routes (including spawn eggs,
-//! dispensers, curing, and downstream egg laying or hatching) do not consult
-//! the registry. Registration is synchronous and callback-free, and existing
-//! guards are unchanged.
+//! queued by `finalize_spawn` are not separately checked. The player spawn-egg
+//! creation routes (`EntitySpawnSources::SPAWN_EGG`) and dispenser spawn-egg
+//! dispensing (`EntitySpawnSources::DISPENSER`) consult this registry before
+//! finalizing a mob, spawning, or decrementing an item stack; spawn-egg
+//! configuration of a mob spawner or trial spawner is not covered. Other
+//! source labels remain declarative data, and other spawn routes (including
+//! curing and downstream egg laying or hatching) do not consult the registry.
+//! Registration is synchronous and callback-free, and existing guards are
+//! unchanged; a registry read lock is not held across plugin callbacks or
+//! after a decision is returned.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -33,6 +38,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
 use crate::server::Server;
+use crate::world::World;
 
 /// Maximum UTF-8 byte length of an entity spawn deny rule's entity key.
 pub const MAX_ENTITY_SPAWN_DENY_RULE_ENTITY_KEY_LEN: usize = 128;
@@ -48,9 +54,12 @@ pub const MAX_ENTITY_SPAWN_DENY_RULES: usize = 4096;
 bitflags! {
     /// Spawn-source labels attached to an entity spawn deny rule.
     ///
-    /// [`Self::BREEDING`] is enforced at paired-breeding entry points and
+    /// [`Self::BREEDING`] is enforced at paired-breeding entry points,
     /// [`Self::STRUCTURE_GENERATION`] at natural structure worldgen entity
-    /// spawning; the other labels are declarative data only.
+    /// spawning, [`Self::SPAWN_EGG`] for all three player spawn-egg creation
+    /// routes, and [`Self::DISPENSER`] for dispenser spawn-egg dispensing;
+    /// spawn-egg configuration of a mob spawner or trial spawner is not
+    /// covered. The other labels are declarative data only.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct EntitySpawnSources: u8 {
         /// Natural structure worldgen entity spawning.
@@ -59,9 +68,12 @@ bitflags! {
         const BREEDING = 1 << 1;
         /// Curing a zombie villager into a villager.
         const CURING = 1 << 2;
-        /// A spawn egg used by a player.
+        /// A spawn egg used by a player. Enforced by all three player spawn-egg
+        /// creation routes; spawner and trial spawner configuration is not
+        /// covered.
         const SPAWN_EGG = 1 << 3;
-        /// A dispenser dispensing a spawn egg or spawning a creature.
+        /// A dispenser dispensing a spawn egg or spawning a creature. Enforced
+        /// for dispenser spawn-egg dispensing.
         const DISPENSER = 1 << 4;
     }
 }
@@ -208,10 +220,11 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared entity spawn deny rules.
 ///
-/// The registry is in memory only. Only [`EntitySpawnSources::BREEDING`] and
-/// [`EntitySpawnSources::STRUCTURE_GENERATION`] are enforced, at the entry
-/// points noted in the module docs; other spawn paths and source labels remain
-/// declarative data.
+/// The registry is in memory only. Only [`EntitySpawnSources::BREEDING`],
+/// [`EntitySpawnSources::STRUCTURE_GENERATION`],
+/// [`EntitySpawnSources::SPAWN_EGG`], and [`EntitySpawnSources::DISPENSER`]
+/// are enforced, at the entry points noted in the module docs; other spawn
+/// paths and source labels remain declarative data.
 #[derive(Default)]
 pub struct EntitySpawnDenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -352,6 +365,8 @@ impl EntitySpawnDenyRuleRegistry {
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a dimension matches any dimension; a rule naming one matches only that
     /// dimension. A missing lookup dimension matches only unconstrained rules.
+    /// The read lock is released before returning, so callers do not hold it
+    /// across finalization, spawning, item decrement, or plugin callbacks.
     #[must_use]
     pub fn sources_for(
         &self,
@@ -412,6 +427,29 @@ pub(crate) fn breeding_denied_in(
     server
         .entity_spawn_deny_sources(entity.resource_name, Some(dimension))
         .contains(EntitySpawnSources::BREEDING)
+}
+
+/// Returns whether a registered rule denies spawning `entity_type` in `world`
+/// for `source` at this point in time.
+///
+/// The lookup uses the world's actual dimension, so dimension-constrained rules
+/// match only that dimension. The registry read lock is released before
+/// returning, so no lock is held across finalization, spawning, item decrement,
+/// or plugin callbacks. A rule registered after this decision may apply to the
+/// next spawn.
+#[must_use]
+pub fn entity_spawn_denied(
+    world: &World,
+    entity_type: &EntityType,
+    source: EntitySpawnSources,
+) -> bool {
+    let Some(server) = world.server.upgrade() else {
+        return false;
+    };
+    server
+        .entity_spawn_deny_sources(entity_type.resource_name, Some(&world.dimension))
+        .contains(source)
+}
 }
 
 /// Keeps one declarative entity spawn deny rule registered until dropped.

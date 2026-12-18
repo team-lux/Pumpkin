@@ -38,7 +38,8 @@ world plugin {
     import protected-regions;
     /// Provides runtime-only declarative item deny-rule registration.
     import deny-rules;
-    /// Provides runtime-only declarative entity spawn deny-rule registration.
+    /// Provides runtime-only declarative entity spawn deny-rule registration
+    /// and enforcement.
     import entity-spawn-deny-rules;
     /// Provides read-only names for loaded blocks.
     import loaded-blocks;

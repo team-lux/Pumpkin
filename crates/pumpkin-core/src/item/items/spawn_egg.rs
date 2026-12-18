@@ -8,6 +8,7 @@ use crate::entity::player::Player;
 use crate::entity::r#type::from_type;
 use crate::item::{ItemBehaviour, ItemMetadata};
 use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
+use crate::plugin::{EntitySpawnSources, entity_spawn_denied};
 use crate::server::Server;
 use crate::world::World;
 use pumpkin_data::data_component::DataComponent;
@@ -243,6 +244,9 @@ impl ItemBehaviour for SpawnEggItem {
         }
         if let Some(entity_type) = entity_type_from_spawn_egg_stack(&stack) {
             let world = player.world();
+            if entity_spawn_denied(&world, entity_type, EntitySpawnSources::SPAWN_EGG) {
+                return;
+            }
             let (start_pos, end_pos) = self.get_start_and_end_pos_with_rotation(player, yaw, pitch);
             let hit = world.clip(&pumpkin_world::clip::ClipContext::new(
                 start_pos,
@@ -340,6 +344,10 @@ impl ItemBehaviour for SpawnEggItem {
                 return BlockActionResult::Fail;
             }
 
+            if entity_spawn_denied(&world, entity_type, EntitySpawnSources::SPAWN_EGG) {
+                return BlockActionResult::Fail;
+            }
+
             let target_state = world.get_block_state(&location);
             let spawn_block_pos = if target_state.collision_shapes.is_empty() {
                 location
@@ -389,6 +397,9 @@ impl ItemBehaviour for SpawnEggItem {
             && entity.get_entity().entity_type.id == entity_type.id
         {
             let world = player.world();
+            if entity_spawn_denied(&world, entity_type, EntitySpawnSources::SPAWN_EGG) {
+                return false;
+            }
             if is_disallowed_in_peaceful(entity_type, &world) {
                 return false;
             }

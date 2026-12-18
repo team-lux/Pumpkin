@@ -117,8 +117,9 @@ pub struct Server {
     deny_rules: DenyRuleRegistry,
 
     /// Declarative entity spawn deny rules registered by plugins. Only the
-    /// `BREEDING` and `STRUCTURE_GENERATION` sources are enforced, at
-    /// paired-breeding and natural structure worldgen entry points.
+    /// `BREEDING`, `STRUCTURE_GENERATION`, `SPAWN_EGG`, and `DISPENSER`
+    /// sources are enforced, at paired-breeding, natural structure worldgen,
+    /// player spawn-egg, and dispenser spawn-egg entry points.
     entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry,
 
     /// Permission manager for the server.
@@ -1850,10 +1851,13 @@ impl Server {
     /// Registers one declarative entity spawn deny rule for `owner`.
     ///
     /// The rule is in memory only and is removed when the returned lease drops
-    /// or when the server is dropped. Only the `BREEDING` and
-    /// `STRUCTURE_GENERATION` sources are enforced, at paired-breeding entry
-    /// points and natural structure worldgen entity spawning; other spawn paths
-    /// and source labels remain declarative data.
+    /// or when the server is dropped. Only the `BREEDING`,
+    /// `STRUCTURE_GENERATION`, `SPAWN_EGG`, and `DISPENSER` sources are
+    /// enforced, at paired-breeding and natural structure worldgen entry points,
+    /// all three player spawn-egg creation routes (water/lava use, direct mob
+    /// creation by block use, and entity use for offspring), and dispenser
+    /// spawn-egg dispensing; other spawn paths, source labels, and spawner or
+    /// trial spawner configuration remain declarative data.
     pub fn register_entity_spawn_deny_rule(
         self: &Arc<Self>,
         owner: EntitySpawnDenyRuleOwnerId,
@@ -1882,10 +1886,12 @@ impl Server {
     /// unknown or empty keys match nothing. A rule without a dimension matches
     /// any dimension; a rule naming one matches only that dimension. A missing
     /// lookup dimension matches only unconstrained rules. Paired-breeding entry
-    /// points use it for `BREEDING` and natural structure worldgen entity
-    /// spawning queries it for `STRUCTURE_GENERATION` before creating the
-    /// entity; other spawn paths do not consult it, and no registry guard is
-    /// held across that work.
+    /// points use it for `BREEDING`, natural structure worldgen entity spawning
+    /// queries it for `STRUCTURE_GENERATION` before creating the entity, and the
+    /// player spawn-egg and dispenser spawn-egg guards pass the world's actual
+    /// dimension; other spawn paths do not consult it. The registry read lock is
+    /// released before returning, so no lock is held across finalization,
+    /// spawning, item decrement, or plugin callbacks.
     #[must_use]
     pub fn entity_spawn_deny_sources(
         &self,
@@ -1900,9 +1906,9 @@ impl Server {
     /// dimension constraints.
     ///
     /// `entity_key` accepts a plain or `minecraft:`-prefixed vanilla entity key;
-    /// unknown or empty keys match nothing. This ignores dimension constraints;
-    /// the natural structure worldgen guard uses the dimension-aware query to
-    /// match the actual world dimension instead, and no spawn path calls this.
+    /// unknown or empty keys match nothing. This query ignores dimension
+    /// constraints; spawn guards match the actual world dimension and use
+    /// [`Self::entity_spawn_deny_sources`].
     #[must_use]
     pub fn entity_spawn_deny_entity_sources(&self, entity_key: &str) -> EntitySpawnSources {
         self.entity_spawn_deny_rules.entity_sources(entity_key)

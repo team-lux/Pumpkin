@@ -2,15 +2,24 @@
 //!
 //! The guest submits one declarative rule per synchronous host call. The whole
 //! rule is validated before the server registry changes, so a rejected call
-//! installs nothing. Registered rules are additive, in memory only, and only
-//! the `breeding` source (at generic paired animal breeding and the villager
-//! birth path) and the `structure-generation` source (at natural structure
-//! worldgen entity spawning, for root structure and template entities queued by
-//! chunk generation) are consulted; manual placement, saved entity loading,
-//! other spawn routes, and other source labels remain declarative data or
-//! unaffected. The returned host resource owns one registration; dropping the
-//! guest handle deletes the resource and drops its lease, and plugin store
-//! teardown drops retained handles too.
+//! installs nothing. Registered rules are additive, in memory only, and the
+//! host consults them for four spawn sources: `breeding` at generic paired
+//! animal breeding and the villager birth path; `structure-generation` at
+//! natural structure worldgen entity spawning, for root structure and template
+//! entities queued by chunk generation (manual placement, saved entity loading,
+//! other spawn routes, and nested passengers or riders queued during
+//! finalization are unaffected); `spawn-egg` for all three player spawn-egg
+//! creation routes (water/lava use, direct mob creation by block use, and entity
+//! use for offspring); and `dispenser` for dispenser spawn-egg dispensing.
+//! Spawn-egg and dispenser checks match the exact entity from the egg stack and
+//! the world's actual dimension before finalization, spawning, or item
+//! decrement. Spawner and trial spawner configuration and other spawn sources
+//! and routes remain data only or unchanged. Each decision is evaluated at one
+//! point in time; a rule registered after that decision may apply to the next
+//! spawn, and a registry read guard is not held across plugin callbacks,
+//! finalization, spawning, or decrement. The returned host resource owns one
+//! registration; dropping the guest handle deletes the resource and drops its
+//! lease, and plugin store teardown drops retained handles too.
 
 use pumpkin_core::plugin::{
     EntitySpawnDenyRule, EntitySpawnDenyRuleLease, EntitySpawnSources,

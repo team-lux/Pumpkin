@@ -53,7 +53,9 @@ pub use entity_spawn_deny_rules::{
     MAX_ENTITY_SPAWN_DENY_RULE_SOURCES, MAX_ENTITY_SPAWN_DENY_RULES,
     MAX_ENTITY_SPAWN_DENY_RULES_PER_STORE,
 };
-pub(crate) use entity_spawn_deny_rules::{EntitySpawnDenyRuleRegistry, breeding_denied_in};
+pub(crate) use entity_spawn_deny_rules::{
+    EntitySpawnDenyRuleRegistry, breeding_denied_in, entity_spawn_denied,
+};
 use unload::{UnloadGuard, release_library};
 
 use crate::{

@@ -49,6 +49,7 @@ pub mod display;
 pub mod enchantment;
 pub mod entity;
 pub mod entity_glow;
+pub mod entity_spawn_deny_rules;
 pub mod events;
 pub mod forms;
 pub mod gametest;

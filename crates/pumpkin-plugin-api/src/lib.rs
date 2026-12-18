@@ -40,6 +40,7 @@ pub mod datapack;
 pub mod deny_rules;
 pub mod enchantment;
 pub mod entity_glow;
+pub mod entity_spawn_deny_rules;
 mod ext;
 pub mod forms;
 pub mod inventory;

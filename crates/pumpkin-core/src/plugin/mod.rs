@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 pub mod api;
 pub mod cache;
 mod deny_rules;
+mod entity_spawn_deny_rules;
 pub mod loader;
 pub mod mailbox;
 /// Constants for plugin permissions.
@@ -43,6 +44,15 @@ pub use deny_rules::{
 pub(crate) use deny_rules::{
     DenyRuleReadGuard, DenyRuleRegistry, java_overworld_action_denied, java_overworld_in_scope,
     potion_use_denied_in,
+};
+pub(crate) use entity_spawn_deny_rules::EntitySpawnDenyRuleRegistry;
+pub use entity_spawn_deny_rules::{
+    EntitySpawnDenyRule, EntitySpawnDenyRuleError, EntitySpawnDenyRuleLease,
+    EntitySpawnDenyRuleOwnerId, EntitySpawnDenyRuleRegistrationError,
+    EntitySpawnDenyRuleRegistrationId, EntitySpawnSources,
+    MAX_ENTITY_SPAWN_DENY_RULE_DIMENSION_KEY_LEN, MAX_ENTITY_SPAWN_DENY_RULE_ENTITY_KEY_LEN,
+    MAX_ENTITY_SPAWN_DENY_RULE_SOURCES, MAX_ENTITY_SPAWN_DENY_RULES,
+    MAX_ENTITY_SPAWN_DENY_RULES_PER_STORE,
 };
 use unload::{UnloadGuard, release_library};
 

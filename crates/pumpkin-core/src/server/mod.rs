@@ -21,8 +21,10 @@ use crate::plugin::player::player_login::PlayerLoginEvent;
 use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
 use crate::plugin::{
     DenyActions, DenyRule, DenyRuleLease, DenyRuleOwnerId, DenyRuleReadGuard,
-    DenyRuleRegistrationError, DenyRuleRegistrationId, DenyRuleRegistry, PluginManager,
-    login_cleanup_match,
+    DenyRuleRegistrationError, DenyRuleRegistrationId, DenyRuleRegistry, EntitySpawnDenyRule,
+    EntitySpawnDenyRuleLease, EntitySpawnDenyRuleOwnerId, EntitySpawnDenyRuleRegistrationError,
+    EntitySpawnDenyRuleRegistrationId, EntitySpawnDenyRuleRegistry, EntitySpawnSources,
+    PluginManager, login_cleanup_match,
 };
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
@@ -112,6 +114,10 @@ pub struct Server {
     /// the three vanilla potion item types' player use, and for Overworld
     /// brewing stand outputs.
     deny_rules: DenyRuleRegistry,
+
+    /// Declarative entity spawn deny rules registered by plugins. No spawn path
+    /// consults it yet.
+    entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry,
 
     /// Permission manager for the server.
     pub permission_manager: Arc<PermissionManager>,
@@ -458,6 +464,7 @@ impl Server {
             data: vanilla_data,
             plugin_manager: Arc::new(PluginManager::new(plugin_loaders)),
             deny_rules: DenyRuleRegistry::default(),
+            entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry::default(),
             permission_manager,
             container_id: 0.into(),
             recipe_manager: Arc::new(recipe::RecipeManager::new()),
@@ -1834,6 +1841,61 @@ impl Server {
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)
+    }
+
+    /// Registers one declarative entity spawn deny rule for `owner`.
+    ///
+    /// The rule is in memory only and is removed when the returned lease drops
+    /// or when the server is dropped. No spawn path or other gameplay route
+    /// consults the registry in this increment.
+    pub fn register_entity_spawn_deny_rule(
+        self: &Arc<Self>,
+        owner: EntitySpawnDenyRuleOwnerId,
+        rule: EntitySpawnDenyRule,
+    ) -> Result<EntitySpawnDenyRuleLease, EntitySpawnDenyRuleRegistrationError> {
+        let id = self.entity_spawn_deny_rules.register(owner, rule)?;
+        Ok(EntitySpawnDenyRuleLease::new(self, id))
+    }
+
+    /// Removes one entity spawn deny rule registration. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_entity_spawn_deny_rule(&self, id: EntitySpawnDenyRuleRegistrationId) -> bool {
+        self.entity_spawn_deny_rules.unregister(id)
+    }
+
+    /// Returns whether any declarative entity spawn deny rule is currently registered.
+    #[must_use]
+    pub fn has_entity_spawn_deny_rules(&self) -> bool {
+        !self.entity_spawn_deny_rules.is_empty()
+    }
+
+    /// Returns the union of declared spawn sources for an entity key and optional
+    /// vanilla dimension.
+    ///
+    /// `entity_key` accepts a plain or `minecraft:`-prefixed vanilla entity key;
+    /// unknown or empty keys match nothing. A rule without a dimension matches
+    /// any dimension; a rule naming one matches only that dimension. A missing
+    /// lookup dimension matches only unconstrained rules. This is a registry
+    /// query only: no spawn path calls it in this increment.
+    #[must_use]
+    pub fn entity_spawn_deny_sources(
+        &self,
+        entity_key: &str,
+        dimension: Option<&Dimension>,
+    ) -> EntitySpawnSources {
+        self.entity_spawn_deny_rules
+            .sources_for(entity_key, dimension)
+    }
+
+    /// Returns the union of declared spawn sources for an entity key across all
+    /// dimension constraints.
+    ///
+    /// `entity_key` accepts a plain or `minecraft:`-prefixed vanilla entity key;
+    /// unknown or empty keys match nothing. This is a registry query only: no
+    /// spawn path calls it in this increment.
+    #[must_use]
+    pub fn entity_spawn_deny_entity_sources(&self, entity_key: &str) -> EntitySpawnSources {
+        self.entity_spawn_deny_rules.entity_sources(entity_key)
     }
 
     /// Generates a new container id.

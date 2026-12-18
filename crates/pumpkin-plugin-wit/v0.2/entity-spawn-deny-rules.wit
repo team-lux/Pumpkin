@@ -1,0 +1,69 @@
+package pumpkin:plugin@0.2.0;
+
+/// Runtime-only registration of declarative entity spawn deny rules.
+///
+/// A rule names a vanilla entity registry key, an optional vanilla dimension
+/// key, and one or more spawn-source labels. Rules are additive: registrations
+/// from one plugin store do not replace another plugin store's rules. The host
+/// indexes them by entity key and optional dimension, but no gameplay path
+/// consults the registry in this increment. Registration does not deny, remove,
+/// scan, mutate, or cancel anything, and it runs no callback. Existing spawn,
+/// event, banned-potion, and item deny-rule guards are unchanged.
+///
+/// Registration itself is synchronous and validates the whole rule before
+/// changing the registry, so a malformed rule registers nothing. The entity key
+/// must be a non-empty vanilla entity registry key of at most 128 UTF-8 bytes,
+/// with an optional `minecraft:` prefix; unknown entities are rejected. The
+/// optional dimension is a vanilla dimension registry key, plain or prefixed
+/// with `minecraft:`; unknown dimensions are rejected, and `none` leaves the
+/// dimension unconstrained. The source list must be non-empty, contain no
+/// duplicates, and have at most five entries. Each plugin store may hold at
+/// most 256 live registrations, and the server registry holds at most 4096 live
+/// registrations.
+///
+/// Registrations are in memory only and are not persisted. Dropping the
+/// returned handle removes only that registration; tearing down the plugin
+/// store removes every registration still retained by that store, including
+/// after a trap.
+interface entity-spawn-deny-rules {
+    /// The spawn-source label an entity spawn deny rule declares. These are
+    /// data labels only in this increment; no spawn route enforces them.
+    enum spawn-source {
+        /// Structure-like world generation spawning.
+        structure-generation,
+        /// Offspring from breeding.
+        breeding,
+        /// Curing a zombie villager into a villager.
+        curing,
+        /// A spawn egg used by a player.
+        spawn-egg,
+        /// A dispenser dispensing a spawn egg or spawning a creature.
+        dispenser,
+    }
+
+    /// A declarative deny rule for one vanilla entity key.
+    record entity-spawn-deny-rule {
+        /// Vanilla entity registry key, plain or prefixed with `minecraft:`. The
+        /// host canonicalizes it to the entity registry's key.
+        entity-key: string,
+        /// Vanilla dimension registry key to constrain the rule, or `none` to
+        /// match any dimension. Accepts a plain or `minecraft:`-prefixed key.
+        dimension: option<string>,
+        /// Non-empty list of spawn-source labels without duplicates.
+        sources: list<spawn-source>,
+    }
+
+    /// A live rule registration owned by the plugin store that created it.
+    resource entity-spawn-deny-rule-registration;
+
+    /// Registers one declarative entity spawn deny rule and returns its
+    /// lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule
+    /// remains until the handle is dropped or the plugin store or server is
+    /// torn down. Dropping a handle cannot remove another store's registration.
+    /// The call is synchronous and runs no guest callback. A registered rule is
+    /// a declaration only and has no gameplay effect in this increment.
+    register-rule: func(rule: entity-spawn-deny-rule) -> result<entity-spawn-deny-rule-registration, string>;
+}

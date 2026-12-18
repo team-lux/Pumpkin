@@ -23,7 +23,9 @@ package pumpkin:plugin@0.2.0;
 ///   created or spawned;
 /// - `curing` by zombie-villager curing: a new cure is denied before golden
 ///   apple consumption, and an underway or saved conversion is stopped without
-///   deleting the zombie or its equipment;
+///   deleting the zombie or its equipment. Stopping leaves active effects
+///   untouched, including the Strength effect the cure applies, because effect
+///   provenance is not tracked;
 /// - `spawn-egg` for all three player spawn-egg creation routes: use in water
 ///   or lava, direct mob creation by use on a block, and use on an entity to
 ///   spawn offspring. The host matches the exact entity resolved from the egg

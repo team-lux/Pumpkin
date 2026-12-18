@@ -10,17 +10,19 @@
 //! other spawn routes, and nested passengers or riders queued during
 //! finalization are unaffected); `curing` by zombie-villager curing, denying a
 //! new cure before golden apple consumption and stopping an underway or saved
-//! conversion without deleting the zombie or its equipment; `spawn-egg` for all
-//! three player spawn-egg creation routes (water/lava use, direct mob creation
-//! by block use, and entity use for offspring); and `dispenser` for dispenser
-//! spawn-egg dispensing. Spawn-egg and dispenser checks match the exact entity
-//! from the egg stack and the world's actual dimension before finalization,
-//! spawning, or item decrement. Spawner and trial spawner configuration and
-//! other spawn routes remain outside the registry or unchanged. Each decision
-//! is evaluated at one point in time; a rule registered after that decision may
-//! apply to the next spawn, and a registry read guard is not held across plugin
-//! callbacks, finalization, spawning, effects, equipment changes, or decrement.
-//! The returned host resource owns one registration; dropping the guest handle
+//! conversion without deleting the zombie or its equipment (stopping leaves
+//! active effects untouched, including the Strength effect the cure applies,
+//! because effect provenance is not tracked); `spawn-egg` for all three player
+//! spawn-egg creation routes (water/lava use, direct mob creation by block use,
+//! and entity use for offspring); and `dispenser` for dispenser spawn-egg
+//! dispensing. Spawn-egg and dispenser checks match the exact entity from the
+//! egg stack and the world's actual dimension before finalization, spawning, or
+//! item decrement. Spawner and trial spawner configuration and other spawn
+//! routes remain outside the registry or unchanged. Each decision is evaluated
+//! at one point in time; a rule registered after that decision may apply to the
+//! next spawn, and a registry read guard is not held across plugin callbacks,
+//! finalization, spawning, effects, equipment changes, or decrement. The
+//! returned host resource owns one registration; dropping the guest handle
 //! deletes the resource and drops its lease, and plugin store teardown drops
 //! retained handles too.
 

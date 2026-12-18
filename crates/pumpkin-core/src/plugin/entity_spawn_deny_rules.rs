@@ -21,9 +21,11 @@
 //! queued by `finalize_spawn` are not separately checked.
 //! [`EntitySpawnSources::CURING`] is enforced by the zombie villager curing
 //! guard: a new cure is denied before golden apple consumption, and an underway
-//! or saved conversion is stopped without deleting the zombie or its equipment;
-//! curing checks are point-in-time queries that drop the registry lock before
-//! effects, equipment changes, or plugin callbacks. The player spawn-egg
+//! or saved conversion is stopped without deleting the zombie or its equipment.
+//! Stopping leaves active effects untouched, including the Strength effect the
+//! cure applies, because effect provenance is not tracked. Curing checks are
+//! point-in-time queries that drop the registry lock before effects, equipment
+//! changes, or plugin callbacks. The player spawn-egg
 //! creation routes (`EntitySpawnSources::SPAWN_EGG`) and dispenser spawn-egg
 //! dispensing (`EntitySpawnSources::DISPENSER`) consult this registry before
 //! finalizing a mob, spawning, or decrementing an item stack; spawn-egg
@@ -451,7 +453,6 @@ pub fn entity_spawn_denied(
     server
         .entity_spawn_deny_sources(entity_type.resource_name, Some(&world.dimension))
         .contains(source)
-}
 }
 
 /// Keeps one declarative entity spawn deny rule registered until dropped.

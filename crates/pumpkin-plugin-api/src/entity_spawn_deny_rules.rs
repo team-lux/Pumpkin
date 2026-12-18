@@ -15,24 +15,26 @@
 //! and world dimension before side effects; `curing` by zombie-villager curing:
 //! a new cure is denied before golden apple consumption, and an underway or
 //! saved conversion is stopped without deleting the zombie or its equipment;
-//! `spawn-egg` for all three player spawn-egg creation routes (water/lava use,
-//! direct mob creation by block use, and entity use for offspring), matching the
-//! exact entity resolved from the egg stack and the world's actual dimension
-//! before finalizing the mob, spawning, or decrementing the item stack; and
-//! `dispenser` for dispenser spawn-egg dispensing, matching the exact entity
-//! resolved from the egg stack and the world's actual dimension before
-//! finalizing the mob, spawning, or decrementing the dispenser stack. A
-//! matching spawn-egg or dispenser rule prevents the operation and leaves the
-//! item stack unchanged; no matching rule leaves existing behavior unchanged.
-//! Spawner and trial spawner entity-type configuration is not covered. Other
-//! spawn routes, such as naturally spawning mob or trial spawners, commands, and
-//! plugin-created entities, remain outside the registry. Registering a rule
-//! does not itself deny, remove, scan, mutate, or cancel anything, and it runs
-//! no guest callback. Each decision is evaluated at one point in time; a rule
-//! registered after that decision may apply to the next action or spawn, and a
-//! registry read guard is not held across plugin callbacks, finalization,
-//! spawning, effects, equipment changes, or decrement. Existing spawn, event,
-//! banned-potion, and item deny-rule guards are unchanged.
+//! stopping leaves active effects untouched, including the cure's Strength
+//! effect, because effect provenance is not tracked; `spawn-egg` for all three
+//! player spawn-egg creation routes (water/lava use, direct mob creation by
+//! block use, and entity use for offspring), matching the exact entity resolved
+//! from the egg stack and the world's actual dimension before finalizing the
+//! mob, spawning, or decrementing the item stack; and `dispenser` for dispenser
+//! spawn-egg dispensing, matching the exact entity resolved from the egg stack
+//! and the world's actual dimension before finalizing the mob, spawning, or
+//! decrementing the dispenser stack. A matching spawn-egg or dispenser rule
+//! prevents the operation and leaves the item stack unchanged; no matching rule
+//! leaves existing behavior unchanged. Spawner and trial spawner entity-type
+//! configuration is not covered. Other spawn routes, such as naturally spawning
+//! mob or trial spawners, commands, and plugin-created entities, remain outside
+//! the registry. Registering a rule does not itself deny, remove, scan, mutate,
+//! or cancel anything, and it runs no guest callback. Each decision is
+//! evaluated at one point in time; a rule registered after that decision may
+//! apply to the next action or spawn, and a registry read guard is not held
+//! across plugin callbacks, finalization, spawning, effects, equipment changes,
+//! or decrement. Existing spawn, event, banned-potion, and item deny-rule guards
+//! are unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the entity key must be a known vanilla entity key of at most

@@ -162,7 +162,12 @@ impl ZombieVillagerEntity {
         );
     }
 
-    /// Stops an active conversion while leaving the zombie and its equipment intact.
+    /// Stops an active conversion while leaving the zombie, its equipment, and
+    /// its active effects intact.
+    ///
+    /// Effect entries carry no origin, so the Strength added by `start_converting`
+    /// is not removed: it may have merged with an independently applied Strength
+    /// effect. The Weakness removed when conversion started is not restored.
     fn stop_converting(&self) {
         self.conversion_time
             .store(Self::NOT_CONVERTING, Ordering::Relaxed);

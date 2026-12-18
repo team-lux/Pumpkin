@@ -64,11 +64,15 @@ use crate::{
     entity::{
         Entity, EntityBase, RemovalReason,
         player::Player,
-        r#type::{load_entity_from_nbt, load_static_entity_from_nbt, self_and_passengers},
+        r#type::{
+            entity_type_from_nbt_id, load_entity_from_nbt, load_static_entity_from_nbt,
+            self_and_passengers,
+        },
     },
     error::PumpkinError,
     net::{ClientPlatform, bedrock::BedrockClient, java::JavaClient},
     plugin::{
+        EntitySpawnSources,
         block::block_break::BlockBreakEvent,
         player::{
             player_change_world::PlayerChangeWorldEvent, player_join::PlayerJoinEvent,
@@ -8730,6 +8734,26 @@ impl World {
         }
     }
 
+    /// Returns whether a `STRUCTURE_GENERATION` deny rule blocks this natural
+    /// structure worldgen entity spawn.
+    ///
+    /// Evaluated once before the entity is created, finalized, or added. No rule
+    /// guard is held across those state changes or spawn callbacks.
+    fn structure_generation_spawn_denied(&self, nbt: &NbtCompound) -> bool {
+        let Some(server) = self.server.upgrade() else {
+            return false;
+        };
+        if !server.has_entity_spawn_deny_rules() {
+            return false;
+        }
+        let Some(entity_type) = nbt.get_string("id").and_then(entity_type_from_nbt_id) else {
+            return false;
+        };
+        server
+            .entity_spawn_deny_sources(entity_type.resource_name, Some(&self.dimension))
+            .contains(EntitySpawnSources::STRUCTURE_GENERATION)
+    }
+
     pub fn spawn_structure_entity(
         self: &Arc<Self>,
         mut nbt: NbtCompound,
@@ -9909,7 +9933,10 @@ impl WorldPortalExt for WorldPortal {
 
     fn spawn_structure_entities(&self, entities: Vec<(NbtCompound, &'static Biome, bool)>) {
         for (nbt, biome, finalize) in entities {
-            self.0.spawn_structure_entity(nbt, Some(biome), finalize);
+            // Natural worldgen only; manual placement calls `spawn_structure_entity` directly.
+            if !self.0.structure_generation_spawn_denied(&nbt) {
+                self.0.spawn_structure_entity(nbt, Some(biome), finalize);
+            }
         }
     }
 }

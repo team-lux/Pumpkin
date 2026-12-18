@@ -3,11 +3,16 @@
 //! [`register_rule`] takes an [`EntitySpawnDenyRule`] naming a vanilla entity
 //! registry key, an optional vanilla dimension key, and one or more spawn-source
 //! labels ([`SpawnSource`]). Rules are additive, in memory only, and indexed by
-//! entity key and optional dimension. Only the `breeding` source is enforced,
-//! at generic paired animal breeding and the villager birth path; other spawn
-//! routes and source labels remain declarative data. Registering a rule does
-//! not itself deny, remove, scan, mutate, or cancel anything, and existing
-//! guards are unchanged.
+//! entity key and optional dimension. `structure-generation` is enforced only at
+//! natural structure worldgen entity spawning, for root structure and template
+//! entities queued by chunk generation, using the spawned entity's vanilla key
+//! and the world dimension. Manual `/place`, structure blocks, commands, plugins,
+//! and saved entity loading do not consult the registry, and nested passengers
+//! or riders queued during finalization are not separately checked.
+//! `breeding` is enforced at generic paired animal breeding and the villager
+//! birth path; other spawn routes and source labels remain declarative data.
+//! Registering a rule does not itself deny, remove, scan, mutate, or cancel
+//! anything, and existing guards are unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the entity key must be a known vanilla entity key of at most

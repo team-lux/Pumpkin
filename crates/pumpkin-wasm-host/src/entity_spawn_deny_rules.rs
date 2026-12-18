@@ -3,10 +3,13 @@
 //! The guest submits one declarative rule per synchronous host call. The whole
 //! rule is validated before the server registry changes, so a rejected call
 //! installs nothing. Registered rules are additive, in memory only, and only
-//! the `breeding` source is consulted, at generic paired animal breeding and
-//! the villager birth path; other spawn routes and source labels remain
-//! declarative data. The returned host resource owns one registration; dropping
-//! the guest handle deletes the resource and drops its lease, and plugin store
+//! the `breeding` source (at generic paired animal breeding and the villager
+//! birth path) and the `structure-generation` source (at natural structure
+//! worldgen entity spawning, for root structure and template entities queued by
+//! chunk generation) are consulted; manual placement, saved entity loading,
+//! other spawn routes, and other source labels remain declarative data or
+//! unaffected. The returned host resource owns one registration; dropping the
+//! guest handle deletes the resource and drops its lease, and plugin store
 //! teardown drops retained handles too.
 
 use pumpkin_core::plugin::{

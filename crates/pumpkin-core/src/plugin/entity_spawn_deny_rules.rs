@@ -12,11 +12,17 @@
 //! birth path before either parent's food is consumed, a bed is reserved, ages
 //! change, or a child is created or spawned. Both perform a point-in-time
 //! lookup that releases the registry read lock before breeding side effects or
-//! plugin callbacks. Other source labels remain declarative data, and other
-//! spawn routes (including spawn eggs, dispensers, structure generation,
-//! curing, and downstream egg laying or hatching) do not consult the registry.
-//! Registration is synchronous and callback-free, and existing guards are
-//! unchanged.
+//! plugin callbacks. [`EntitySpawnSources::STRUCTURE_GENERATION`] is enforced
+//! only at natural structure worldgen entity spawning: root structure and
+//! template entities queued by chunk generation are checked by canonical entity
+//! key and world dimension before they are created, finalized, or added to the
+//! world. Manual `/place`, structure blocks, commands, plugins, and saved
+//! entity loading do not consult this registry, and nested passengers or riders
+//! queued by `finalize_spawn` are not separately checked. Other source labels
+//! remain declarative data, and other spawn routes (including spawn eggs,
+//! dispensers, curing, and downstream egg laying or hatching) do not consult
+//! the registry. Registration is synchronous and callback-free, and existing
+//! guards are unchanged.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -42,11 +48,12 @@ pub const MAX_ENTITY_SPAWN_DENY_RULES: usize = 4096;
 bitflags! {
     /// Spawn-source labels attached to an entity spawn deny rule.
     ///
-    /// [`Self::BREEDING`] is enforced at paired-breeding entry points; the
-    /// other labels are declarative data only.
+    /// [`Self::BREEDING`] is enforced at paired-breeding entry points and
+    /// [`Self::STRUCTURE_GENERATION`] at natural structure worldgen entity
+    /// spawning; the other labels are declarative data only.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct EntitySpawnSources: u8 {
-        /// Structure-like world generation spawning.
+        /// Natural structure worldgen entity spawning.
         const STRUCTURE_GENERATION = 1 << 0;
         /// Offspring from breeding.
         const BREEDING = 1 << 1;
@@ -201,9 +208,10 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared entity spawn deny rules.
 ///
-/// The registry is in memory only. Only [`EntitySpawnSources::BREEDING`] is
-/// enforced, at the paired-breeding entry points noted in the module docs;
-/// other spawn paths and source labels remain declarative data.
+/// The registry is in memory only. Only [`EntitySpawnSources::BREEDING`] and
+/// [`EntitySpawnSources::STRUCTURE_GENERATION`] are enforced, at the entry
+/// points noted in the module docs; other spawn paths and source labels remain
+/// declarative data.
 #[derive(Default)]
 pub struct EntitySpawnDenyRuleRegistry {
     inner: RwLock<Inner>,

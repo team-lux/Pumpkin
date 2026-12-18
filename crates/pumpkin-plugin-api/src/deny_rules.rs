@@ -5,23 +5,37 @@
 //! ([`DenyAction`]). Rules are additive, in memory only, and indexed by item key
 //! and optional base potion. Registering a rule itself does not deny, remove,
 //! scan, or change anything. The host consults registered rules locally, with no
-//! guest callback, for five actions only: `Use` only for Java Overworld players
-//! using the three vanilla potion item types (`potion`, `splash_potion`,
-//! `lingering_potion`) at item-use entry, authoritative active-drink completion,
-//! splash/lingering throw, and potion-specific use-on-block behavior after
-//! ordinary block interaction; `Craft` on Java Overworld player crafting
-//! outputs; `PlayerPickup` on direct Java Overworld item pickup; `Brew` on
-//! Overworld brewing stand outputs; and `LoginCleanup` on Java player login
-//! carried-item cleanup in the Overworld. Other item types and item-use routes,
-//! and other routes such as dispensers, creative slots, and continuous
-//! inventory scanning are not covered. Pickup matches only the item entity's
-//! top-level stack and does not scan nested containers. Player-facing guards
-//! never cover Bedrock or simulated players or other dimensions; the brew guard
-//! does not cover other dimensions. Each action decision is evaluated at one
-//! point in time; a rule registered after that decision may apply to the next
-//! action, and a read guard is not held across a plugin callback. The existing
-//! opt-in banned-potion login and brewing guards and the legacy hardcoded
-//! banned-potion use guard remain separate and unchanged.
+//! guest callback, for five actions only: `Use` for Java Overworld players at
+//! right-click item-use entry and after `PlayerItemConsumeEvent` before item
+//! preparation, for any item type: entry checks the held stack, and the
+//! post-consume boundary checks captured and current hand stacks and resyncs the
+//! hand when denied. For the three vanilla potion item types (`potion`,
+//! `splash_potion`, `lingering_potion`), `Use` is also enforced at the
+//! post-`PlayerInteractEvent` boundary before item use (clearing the active hand
+//! and resyncing the hand), at active-use ticks and authoritative active-drink
+//! completion (cancelling and resyncing a denied active drink after a rule
+//! change), on splash and lingering throws before spawning or decrementing, and
+//! for potion-specific water-to-mud use-on-block behavior after ordinary block
+//! interaction. `Craft` is enforced on Java Overworld player crafting outputs;
+//! `PlayerPickup` on direct Java Overworld item pickup; `Brew` on Overworld
+//! brewing stand outputs; and `LoginCleanup` on Java player login carried-item
+//! cleanup in the Overworld. Generic `Use` is partial: for non-potion items,
+//! rule changes or hand mutations during `PlayerFishEvent` or
+//! `PlayerInteractEvent` are not rechecked before item use. Other item-use routes
+//! are not covered, including use-on-block for other items, use-on-entity,
+//! active-use ticks and completion for non-potion items, attacks, book editing,
+//! and bundle active-use or selection interactions. Other routes such as
+//! dispensers, creative slots, and continuous inventory scanning are not covered.
+//! Right-click entry denial stops server-side item use handling; client-local
+//! effects such as a writable book UI and edit-book packets are not covered.
+//! Pickup matches only the item entity's top-level stack and does not scan
+//! nested containers. Player-facing guards never cover Bedrock or simulated
+//! players or other dimensions; the brew guard does not cover other dimensions.
+//! Each action decision is evaluated at one point in time; a rule registered
+//! after that decision may apply to a later check or the next action, and a read
+//! guard is not held across a plugin callback. The existing opt-in banned-potion
+//! login and brewing guards and the legacy hardcoded banned-potion use guard
+//! remain separate and unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128

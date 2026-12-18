@@ -4,19 +4,30 @@
 //! rule is validated before the server registry changes, so a rejected call
 //! installs nothing. Registered rules are additive, in memory only, and the
 //! host consults them locally, with no guest callback, for five actions only:
-//! `use` only for Java Overworld players using the three vanilla potion item
-//! types (`potion`, `splash_potion`, `lingering_potion`) at item-use entry,
-//! authoritative active-drink completion, splash/lingering throw, and
-//! potion-specific use-on-block behavior after ordinary block interaction;
-//! `craft` on Java Overworld player crafting outputs, `player-pickup` on direct
-//! Java Overworld item pickup, `brew` on Overworld brewing stand outputs, and
-//! `login-cleanup` during Java Overworld login carried-item cleanup. Each action
-//! decision is evaluated at one point in time; a rule registered after that
-//! decision may apply to the next action, and a read guard is not held across a
-//! plugin callback. Other actions and other item-use routes remain data only.
-//! The returned host resource owns one registration; dropping the guest handle
-//! deletes the resource and drops its lease, and plugin store teardown drops
-//! retained handles too.
+//! `use` for Java Overworld players at right-click item-use entry and after
+//! `PlayerItemConsumeEvent` before item preparation, for any item type: entry
+//! checks the held stack, and the post-consume boundary checks captured and
+//! current hand stacks and resyncs the hand when denied. For the three vanilla
+//! potion item types (`potion`, `splash_potion`, `lingering_potion`), `use` is
+//! also enforced at the post-`PlayerInteractEvent` boundary before item use
+//! (clearing the active hand and resyncing the hand), at active-use ticks and
+//! authoritative active-drink completion, on splash and lingering throws before
+//! spawning or decrementing, and for potion-specific water-to-mud use-on-block
+//! behavior after ordinary block interaction; `craft` on Java Overworld player
+//! crafting outputs, `player-pickup` on direct Java Overworld item pickup, `brew`
+//! on Overworld brewing stand outputs, and `login-cleanup` during Java Overworld
+//! login carried-item cleanup. Generic `use` is partial: for non-potion items,
+//! rule changes or hand mutations during `PlayerFishEvent` or
+//! `PlayerInteractEvent` are not rechecked before item use. Each action decision
+//! is evaluated at one point in time; a rule registered after that decision may
+//! apply to a later check or the next action, and a read guard is not held across
+//! a plugin callback. Other actions and item-use routes remain data only,
+//! including use-on-block for other items, use-on-entity, active-use ticks and
+//! completion for non-potion items, attacks, book editing, and bundle active-use
+//! or selection interactions. Dispensers, creative slots, and continuous
+//! inventory scanning are not covered. The returned host resource owns one
+//! registration; dropping the guest handle deletes the resource and drops its
+//! lease, and plugin store teardown drops retained handles too.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,

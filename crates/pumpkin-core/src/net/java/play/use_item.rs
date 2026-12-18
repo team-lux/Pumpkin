@@ -1,7 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::item::potion::PotionContents;
-use crate::plugin::potion_use_denied_in;
+use crate::plugin::{potion_use_denied_in, use_denied_in};
 use pumpkin_inventory::Inventory;
 use pumpkin_util::version::JavaMinecraftVersion;
 
@@ -28,19 +28,17 @@ impl JavaClient {
         let mut item_in_hand = inventory.get_stack_in_hand(hand);
 
         // Deny before the active hand, statistics, events, and effects run, so a
-        // prohibited variant is never consumed by a Java player.
+        // prohibited item is never used by a Java player.
         if Self::deny_banned_potion_use(player, hand, &item_in_hand, server) {
             return;
         }
-        if PotionContents::is_potion_item(&item_in_hand) {
-            let denied = {
-                let rules = server.deny_rules_read();
-                potion_use_denied_in(&rules, player, &item_in_hand)
-            };
-            if denied {
-                Self::resync_denied_potion_use(player, hand, &item_in_hand);
-                return;
-            }
+        let denied = {
+            let rules = server.deny_rules_read();
+            use_denied_in(&rules, player, &item_in_hand)
+        };
+        if denied {
+            force_hand_slot(player, hand);
+            return;
         }
 
         let mut consume_event =
@@ -54,32 +52,25 @@ impl JavaClient {
         }
 
         // The consume event can change the held stack. Recheck the actual stack
-        // before counting the use so a prohibited variant that replaced the
-        // captured one is denied instead of recorded.
+        // before counting the use so a prohibited stack or one that replaced the
+        // captured stack is denied instead of recorded.
         if server.advanced_config.restrictions.deny_banned_potion_use {
             let current_in_hand = inventory.get_stack_in_hand(hand);
             if Self::deny_banned_potion_use(player, hand, &current_in_hand, server) {
                 return;
             }
         }
-        if PotionContents::is_potion_item(&item_in_hand) {
-            let current_in_hand = inventory.get_stack_in_hand(hand);
-            let (item_denied, current_denied) = {
-                let rules = server.deny_rules_read();
-                (
-                    potion_use_denied_in(&rules, player, &item_in_hand),
-                    potion_use_denied_in(&rules, player, &current_in_hand),
-                )
-            };
-            if item_denied || current_denied {
-                let denied_stack = if item_denied {
-                    &item_in_hand
-                } else {
-                    &current_in_hand
-                };
-                Self::resync_denied_potion_use(player, hand, denied_stack);
-                return;
-            }
+        let current_in_hand = inventory.get_stack_in_hand(hand);
+        let (item_denied, current_denied) = {
+            let rules = server.deny_rules_read();
+            (
+                use_denied_in(&rules, player, &item_in_hand),
+                use_denied_in(&rules, player, &current_in_hand),
+            )
+        };
+        if item_denied || current_denied {
+            force_hand_slot(player, hand);
+            return;
         }
 
         let (item_id, _item) = (item_in_hand.item.id, item_in_hand.item);
@@ -151,16 +142,6 @@ impl JavaClient {
                     .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
             }
         }}
-    }
-
-    /// Resyncs a denied potion stack at Java use entry.
-    ///
-    /// Splash and lingering throws predict an immediate item decrement, so a
-    /// denied throw sends the authoritative hand slot back.
-    fn resync_denied_potion_use(player: &Player, hand: Hand, stack: &ItemStack) {
-        if stack.item.id == Item::SPLASH_POTION.id || stack.item.id == Item::LINGERING_POTION.id {
-            force_hand_slot(player, hand);
-        }
     }
 
     /// Whether the held stack is a prohibited potion variant that must be denied.

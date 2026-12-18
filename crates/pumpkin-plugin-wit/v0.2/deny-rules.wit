@@ -11,16 +11,27 @@ package pumpkin:plugin@0.2.0;
 /// The host consults the registry locally, with no guest callback, for five
 /// action labels only:
 ///
-/// - `use` only for Java players in the Overworld using the three vanilla
-///   potion item types (`potion`, `splash_potion`, `lingering_potion`): at
-///   item-use entry, at authoritative active-drink completion before effects or
-///   consumption, on splash and lingering projectile throws before spawning or
-///   decrementing the hand (with hand resync), and for the potion-specific
-///   water-to-mud use-on-block behavior after ordinary block interaction (so
-///   ordinary block use such as opening chests is not blocked); a denied
-///   conversion resyncs the target block and using hand. A rule change that
-///   denies an active drink cancels it and resyncs the hand. Other item types
-///   and item-use routes are not covered by `use`.
+/// - `use` for Java players in the Overworld at right-click item-use entry and
+///   after `PlayerItemConsumeEvent` before item preparation, for any item type:
+///   entry checks the held stack, and the post-consume boundary checks captured
+///   and current hand stacks and resyncs the hand when denied. For the three
+///   vanilla potion item types (`potion`, `splash_potion`, `lingering_potion`) it
+///   is also enforced at the post-`PlayerInteractEvent` boundary before item use
+///   (clearing the active hand and resyncing the hand), at active-use ticks and
+///   authoritative active-drink completion before effects or consumption (a rule
+///   change that denies an active drink cancels it and resyncs the hand), on
+///   splash and lingering projectile throws before spawning or decrementing the
+///   hand (with hand resync), and for the potion-specific water-to-mud use-on-block
+///   behavior after ordinary block interaction (so ordinary block use such as
+///   opening chests is not blocked); a denied conversion resyncs the target block
+///   and using hand. Generic `use` is partial: for non-potion items, rule changes
+///   or hand mutations during `PlayerFishEvent` or `PlayerInteractEvent` are not
+///   rechecked before item use. Other item-use routes are not covered by `use`:
+///   use-on-block for other items, use-on-entity, active-use ticks and completion
+///   for non-potion items, attacks, book editing, and bundle active-use or
+///   selection interactions. Right-click entry denial stops server-side item use
+///   handling; client-local effects such as a writable book UI and edit-book
+///   packets are not covered.
 /// - `login-cleanup` during Java player login carried-item cleanup in the
 ///   Overworld. That cleanup covers the main inventory, armor, off-hand, and
 ///   containers nested inside those stacks, excludes ender chests, preserves
@@ -36,14 +47,13 @@ package pumpkin:plugin@0.2.0;
 ///   containers. It never runs for Bedrock or simulated players or in other
 ///   dimensions, and it does not continuously scan inventories.
 ///
-/// Other action labels and routes are data only. Item use outside the three
-/// potion item types, use-on-block behavior other than the potion water-to-mud
-/// behavior after ordinary block interaction, dispensers, and creative slots
-/// are not covered, and the existing opt-in banned-potion login and brewing
-/// guards and the legacy hardcoded banned-potion use guard remain separate and
-/// unchanged. Each action decision is evaluated at one point in time; a rule
-/// registered after that decision may apply to the next action, and a registry
-/// read guard is not held across plugin callbacks.
+/// Other action labels are data only. Dispensers, creative slots, and routes
+/// such as continuous inventory scanning are not covered. The existing opt-in
+/// banned-potion login and brewing guards and the legacy hardcoded banned-potion
+/// use guard remain separate and unchanged. Each action decision is evaluated at
+/// one point in time; a rule registered after that decision may apply to a later
+/// check or the next action, and a registry read guard is not held across plugin
+/// callbacks.
 ///
 /// Registration itself is synchronous and validates the whole rule before
 /// changing the registry, so a malformed rule registers nothing. The item key
@@ -61,12 +71,18 @@ interface deny-rules {
 
     /// The action label a deny rule declares.
     enum deny-action {
-        /// Item-use action. Enforced only for Java Overworld players using the
-        /// three vanilla potion item types (`potion`, `splash_potion`,
-        /// `lingering_potion`) at item-use entry, active-drink completion,
-        /// splash/lingering throw, and potion-specific use-on-block behavior
-        /// after ordinary block interaction. Other item types and use routes
-        /// are not covered.
+        /// Item-use action. Enforced for Java Overworld players at right-click
+        /// item-use entry and after `PlayerItemConsumeEvent` before preparation
+        /// for any item type, with hand resync on denial. For the three vanilla
+        /// potion item types (`potion`, `splash_potion`, `lingering_potion`),
+        /// also enforced at the post-interact boundary, active-use ticks and
+        /// active-drink completion, splash/lingering throws, and water-to-mud
+        /// use-on-block behavior after ordinary block interaction. Generic
+        /// non-potion coverage is partial; rule or hand changes during fish or
+        /// interact events are not rechecked. Other item-use routes, including
+        /// use-on-block for other items, use-on-entity, active-use ticks and
+        /// completion for non-potion items, attacks, book editing, and bundle
+        /// active-use or selection interactions, are not covered.
         %use,
         /// Player item-pickup action. Enforced for direct Java player item pickup
         /// in the Overworld; only the item entity's top-level stack is matched.
@@ -104,11 +120,12 @@ interface deny-rules {
     /// until the handle is dropped or the plugin store or server is torn down.
     /// Dropping a handle cannot remove another store's registration. The call is
     /// synchronous and runs no guest callback. The registered rule is consulted
-    /// only by the Java Overworld potion item use guard for `use` (three vanilla
-    /// potion item types only), the Java Overworld player crafting output guard
-    /// for `craft`, the Java Overworld direct player pickup guard for
-    /// `player-pickup`, the Java Overworld login carried-item cleanup for
-    /// `login-cleanup`, and the Overworld brewing stand output guard for `brew`;
-    /// other action labels and uncovered routes remain data only.
+    /// by the Java Overworld item-use guard for `use` (any item type at entry and
+    /// after `PlayerItemConsumeEvent`, plus the potion-only post-interact,
+    /// active-drink, throw, and water-to-mud routes), the Java Overworld player
+    /// crafting output guard for `craft`, the Java Overworld direct player pickup
+    /// guard for `player-pickup`, the Java Overworld login carried-item cleanup
+    /// for `login-cleanup`, and the Overworld brewing stand output guard for
+    /// `brew`; other action labels and uncovered routes remain data only.
     register-rule: func(rule: deny-rule) -> result<deny-rule-registration, string>;
 }

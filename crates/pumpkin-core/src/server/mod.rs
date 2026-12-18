@@ -110,9 +110,10 @@ pub struct Server {
     pub plugin_manager: Arc<PluginManager>,
 
     /// Declarative item deny rules registered by plugins. Consulted for Java
-    /// Overworld crafting outputs, direct pickup, login carried-item cleanup, and
-    /// the three vanilla potion item types' player use, and for Overworld
-    /// brewing stand outputs.
+    /// Overworld item use at entry and after `PlayerItemConsumeEvent`, crafting
+    /// outputs, direct pickup, and login carried-item cleanup, for the
+    /// potion-only post-interact, active-drink, throw, and water-to-mud routes,
+    /// and for Overworld brewing stand outputs.
     deny_rules: DenyRuleRegistry,
 
     /// Declarative entity spawn deny rules registered by plugins. No spawn path
@@ -1784,9 +1785,10 @@ impl Server {
     /// Registers one declarative item deny rule for `owner`.
     ///
     /// The rule is in memory only and is removed when the returned lease drops
-    /// or when the server is dropped. Only the Java Overworld crafting output,
-    /// direct pickup, and login carried-item cleanup guards, the Java Overworld
-    /// vanilla potion item use guard, and the Overworld brewing stand output
+    /// or when the server is dropped. Only the Java Overworld entry and
+    /// post-consume item use, crafting output, direct pickup, and login
+    /// carried-item cleanup guards, the potion-only post-interact, active-drink,
+    /// throw, and water-to-mud guards, and the Overworld brewing stand output
     /// guard consult the registry.
     pub fn register_deny_rule(
         self: &Arc<Self>,
@@ -1834,10 +1836,11 @@ impl Server {
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id. Java Overworld crafting output, direct pickup,
-    /// and login carried-item cleanup guards, the Java Overworld vanilla potion
-    /// item use guard, and the Overworld brewing stand output guard consult this
-    /// for their own actions; other actions are not enforced.
+    /// named vanilla potion id. Java Overworld entry and post-consume item use,
+    /// crafting output, direct pickup, and login carried-item cleanup guards,
+    /// the potion-only post-interact, active-drink, throw, and water-to-mud
+    /// guards, and the Overworld brewing stand output guard consult this for
+    /// their own actions; other actions and item-use routes are not enforced.
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)

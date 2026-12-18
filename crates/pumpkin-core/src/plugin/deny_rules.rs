@@ -11,20 +11,30 @@
 //! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard,
 //! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
 //! cleanup, [`DenyActions::PLAYER_PICKUP`] by the Java Overworld direct player
-//! pickup guard, and [`DenyActions::USE`] only for Java Overworld players using
-//! the three vanilla potion item types (`potion`, `splash_potion`, and
-//! `lingering_potion`): at item-use entry, at authoritative active-drink
+//! pickup guard, and [`DenyActions::USE`] for Java Overworld players at
+//! right-click item-use entry and after `PlayerItemConsumeEvent` before item
+//! preparation, for any vanilla item type: entry checks the held stack, and the
+//! post-consume boundary checks captured and current hand stacks and resyncs the
+//! hand when denied. For the three vanilla potion item types (`potion`,
+//! `splash_potion`, and `lingering_potion`), `USE` is also enforced at the
+//! post-`PlayerInteractEvent` boundary before item use (clearing the active hand
+//! and resyncing the hand), at active-use ticks and authoritative active-drink
 //! completion (including cancelling and resyncing an active drink after a rule
 //! change), on splash and lingering throws before spawning or decrementing, and
 //! for the potion-specific water-to-mud use-on-block behavior after ordinary
-//! block interaction. Other item types and item-use routes are not covered by
-//! `USE`. Other action labels remain declarative data. The existing opt-in
-//! banned-potion login and brewing guards and the legacy hardcoded banned-potion
-//! use guard remain separate and unchanged. Callback-free state transitions
-//! such as brewing slot writes may hold the read guard across that mutation to
-//! serialize registration with it. Each potion `USE` decision is evaluated at
-//! one point in time and drops the guard before side effects; a rule registered
-//! afterward may apply to the next action. No deny-rule read guard is held
+//! block interaction. For non-potion items, rule changes or hand mutations during
+//! `PlayerFishEvent` or `PlayerInteractEvent` are not rechecked before item use;
+//! generic `USE` is partial, not full item-use protection. Other item-use routes
+//! are not covered by `USE`, including use-on-block for other items, use-on-entity,
+//! active-use ticks and completion for non-potion items, attacks, book editing,
+//! and bundle active-use or selection interactions. Other action labels remain
+//! declarative data. The existing opt-in banned-potion login and brewing guards
+//! and the legacy hardcoded banned-potion use guard remain separate and
+//! unchanged. Callback-free state transitions such as brewing slot writes may
+//! hold the read guard across that mutation to serialize registration with it.
+//! Each `USE` decision is evaluated at one point in time and drops the guard
+//! before side effects or plugin callbacks; a rule registered afterward may
+//! apply to a later check or the next action. No deny-rule read guard is held
 //! across plugin callbacks.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -59,13 +69,17 @@ bitflags! {
     /// [`Self::CRAFT`] for Java Overworld player crafting outputs,
     /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
     /// Overworld at login, [`Self::PLAYER_PICKUP`] for direct Java Overworld
-    /// player pickup, and [`Self::USE`] only for Java Overworld players using
-    /// the three vanilla potion item types; other item types are not covered by
-    /// [`Self::USE`].
+    /// player pickup, and [`Self::USE`] for Java Overworld players at
+    /// right-click item-use entry and after `PlayerItemConsumeEvent` before
+    /// preparation, plus the existing potion-only post-interact, active-drink,
+    /// throw, and water-to-mud routes.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct DenyActions: u8 {
-        /// Item-use action label. Enforced only for Java Overworld players using
-        /// the three vanilla potion item types.
+        /// Item-use action label. Enforced for Java Overworld players at
+        /// right-click item-use entry and after `PlayerItemConsumeEvent` before
+        /// preparation; for the three vanilla potion item types also enforced at
+        /// the post-interact boundary, active-drink completion, throws, and
+        /// water-to-mud use-on-block behavior. Other routes are not covered.
         const USE = 1 << 0;
         /// Player item-pickup action label.
         const PLAYER_PICKUP = 1 << 1;
@@ -207,9 +221,10 @@ struct Inner {
 ///
 /// The registry is in memory only. Only the Overworld brewing stand output guard,
 /// the Java Overworld player crafting output guard, direct Java Overworld player
-/// pickup, Java Overworld login carried-item cleanup, and the Java Overworld
-/// vanilla potion item use guard consult it; other action labels are not
-/// enforced.
+/// pickup, Java Overworld login carried-item cleanup, the Java Overworld
+/// entry/post-consume item-use guard, and the potion-only post-interact,
+/// active-drink, throw, and water-to-mud guards consult it; other action labels
+/// and item-use routes are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -313,10 +328,10 @@ impl DenyRuleRegistry {
     ///
     /// Hold this guard across synchronous, callback-free rule scans and guarded
     /// state transitions (such as brewing slot writes) so registration is
-    /// serialized with that work; drop it before any plugin callback. A potion
-    /// `USE` decision is evaluated at one point in time and drops the guard
-    /// before its side effects, so a rule registered after that decision may
-    /// apply to the next action.
+    /// serialized with that work; drop it before any plugin callback. A `USE`
+    /// decision is evaluated at one point in time and drops the guard before its
+    /// side effects or plugin callbacks, so a rule registered after that
+    /// decision may apply to a later check or the next action.
     #[must_use]
     pub fn read(&self) -> DenyRuleReadGuard<'_> {
         DenyRuleReadGuard {
@@ -389,9 +404,10 @@ impl DenyRuleRegistry {
 /// Hold this guard across a synchronous, callback-free rule scan and state
 /// transition so registration cannot change the rules between them; for
 /// example, brewing holds it across callback-free slot writes. Drop it before
-/// any plugin callback. Potion `USE` checks instead evaluate a point-in-time
-/// decision and drop the guard before side effects, so a rule registered after
-/// that decision may apply to the next action.
+/// any plugin callback. `USE` checks instead evaluate a point-in-time decision
+/// and drop the guard before side effects or plugin callbacks, so a rule
+/// registered after that decision may apply to a later check or the next
+/// action.
 pub struct DenyRuleReadGuard<'a> {
     inner: RwLockReadGuard<'a, Inner>,
 }
@@ -415,9 +431,10 @@ impl DenyRuleReadGuard<'_> {
     /// Returns whether the held rules deny `action` for this Java Overworld
     /// player and stack.
     ///
-    /// Keep this guard alive across the actual item transfer so a concurrent
-    /// registration cannot change the rules between the decision and the
-    /// transfer.
+    /// Keep this guard alive across a callback-free transfer when the decision
+    /// and mutation must not be split; drop it before any plugin callback or
+    /// side effect. A `USE` decision is evaluated at one point in time and drops
+    /// the guard before its side effects.
     #[must_use]
     pub fn java_overworld_action_denied(
         &self,
@@ -567,35 +584,33 @@ pub fn java_overworld_action_denied(
     rules.java_overworld_action_denied(player, stack, action)
 }
 
-fn potion_use_eligible(player: &Player, stack: &ItemStack) -> bool {
-    let item_id = stack.item.id;
-    !stack.is_empty()
-        && (item_id == Item::POTION.id
-            || item_id == Item::SPLASH_POTION.id
-            || item_id == Item::LINGERING_POTION.id)
-        && matches!(player.client.as_ref(), ClientPlatform::Java(_))
-        && player.world().dimension == Dimension::OVERWORLD
+/// Returns whether a registered [`DenyActions::USE`] rule denies this stack's
+/// Java Overworld right-click item use at the generic entry or post-consume
+/// decision point.
+///
+/// Applies to any vanilla item type, matching the canonical item key and the
+/// stack's effective named vanilla base potion, if any. Generic `USE` is checked
+/// at entry and after `PlayerItemConsumeEvent` before preparation; later
+/// item-use steps, including rule changes or hand mutations during fish or
+/// interact events for non-potion items, are not rechecked. Drop the read guard
+/// before side effects or plugin callbacks; a rule registered after this
+/// decision may apply to a later check or the next action.
+pub fn use_denied_in(rules: &DenyRuleReadGuard<'_>, player: &Player, stack: &ItemStack) -> bool {
+    rules.java_overworld_action_denied(player, stack, DenyActions::USE)
 }
 
 /// Returns whether a registered [`DenyActions::USE`] rule denies this stack's
 /// potion item use by a Java Overworld player at the guarded point in time.
 ///
-/// `USE` enforcement is limited to the three vanilla potion item types:
-/// `potion`, `splash_potion`, and `lingering_potion`. Other item types are never
-/// denied by `USE`. A rule registered after this decision may apply to the next
-/// action.
+/// Limited to the three vanilla potion item types (`potion`, `splash_potion`,
+/// and `lingering_potion`) for the potion-only post-interact, active-drink,
+/// throw, and water-to-mud routes. Drop the read guard before side effects or
+/// plugin callbacks; a rule registered after this decision may apply to a later
+/// check or the next action.
 pub fn potion_use_denied_in(
     rules: &DenyRuleReadGuard<'_>,
     player: &Player,
     stack: &ItemStack,
 ) -> bool {
-    if !potion_use_eligible(player, stack) {
-        return false;
-    }
-    rules
-        .actions_for(
-            stack.item.registry_key,
-            PotionContents::base_potion_id(stack),
-        )
-        .contains(DenyActions::USE)
+    PotionContents::is_potion_item(stack) && use_denied_in(rules, player, stack)
 }

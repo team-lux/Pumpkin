@@ -6550,7 +6550,7 @@ impl Player {
             let (main_inv, equipment) = {
                 let inventory = self.inventory();
                 let mut main_inv = inventory
-                    .main_inventory
+                    .main_inventory()
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut equipment = inventory
@@ -7087,7 +7087,7 @@ impl Player {
         {
             let main = self
                 .inventory
-                .main_inventory
+                .main_inventory()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (slot_idx, stack) in main.iter().enumerate() {
@@ -8544,7 +8544,7 @@ impl Player {
     pub fn has_item_in_inventory(&self, item: &pumpkin_data::item::Item) -> bool {
         let main_inv = self
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stack in main_inv.iter() {
@@ -8612,7 +8612,7 @@ impl NBTStorage for PlayerInventory {
         let mut items: Vec<NbtTag> = Vec::with_capacity(41);
         {
             let main_inv = self
-                .main_inventory
+                .main_inventory()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (i, stack) in main_inv.iter().enumerate() {
@@ -8673,7 +8673,7 @@ impl NBTStorage for PlayerInventory {
         let set_stack_sync = |slot: usize, stack: ItemStack| {
             if slot < Self::MAIN_SIZE {
                 let mut inv = self
-                    .main_inventory
+                    .main_inventory()
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 inv[slot] = stack;
@@ -9849,7 +9849,7 @@ impl InventoryPlayer for Player {
                     // (container 120), and offhand (container 119) as separate containers.
                     let slots = self
                         .inventory
-                        .main_inventory
+                        .main_inventory()
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .iter()

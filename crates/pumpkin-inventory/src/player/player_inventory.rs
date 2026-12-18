@@ -9,6 +9,7 @@
 
 use crate::entity_equipment::EntityEquipment;
 use crate::screen_handler::InventoryPlayer;
+use crate::storage_identity::{StorageIdentity, next_generation};
 
 use crate::inventory::{Clearable, Inventory};
 use pumpkin_data::data_component_impl::EquipmentSlot;
@@ -20,22 +21,20 @@ use rustc_hash::FxHashMap;
 use std::any::Any;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{
+    Arc, LockResult, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    TryLockResult,
+};
 
 use tracing::warn;
 
-/// The player's main inventory stacks with per-slot mutation generations.
-///
-/// Indexed writes and [`Self::swap`] bump only the affected slots. Mutable
-/// access through [`DerefMut`] (such as `iter_mut` or `fill`) cannot identify
-/// the touched slots and bumps every slot conservatively, so existing direct
-/// writes through the lock still invalidate snapshots.
-pub struct MainInventory {
+#[derive(Clone)]
+struct MainInventoryState {
     stacks: [ItemStack; PlayerInventory::MAIN_SIZE],
     generations: [u64; PlayerInventory::MAIN_SIZE],
 }
 
-impl MainInventory {
+impl MainInventoryState {
     fn new() -> Self {
         Self {
             stacks: std::array::from_fn(|_| ItemStack::EMPTY.clone()),
@@ -43,11 +42,11 @@ impl MainInventory {
         }
     }
 
-    pub(crate) fn snapshot(&self, slot: usize) -> Option<(ItemStack, u64)> {
+    fn snapshot(&self, slot: usize) -> Option<(ItemStack, u64)> {
         Some((self.stacks.get(slot)?.clone(), *self.generations.get(slot)?))
     }
 
-    pub(crate) fn replace_if_generation(
+    fn replace_if_generation(
         &mut self,
         slot: usize,
         generation: u64,
@@ -61,23 +60,18 @@ impl MainInventory {
         true
     }
 
-    /// Swaps two slots and bumps both slots' mutation generations.
-    pub const fn swap(&mut self, first: usize, second: usize) {
+    fn swap(&mut self, first: usize, second: usize) {
         self.stacks.swap(first, second);
         self.bump(first);
         self.bump(second);
     }
 
-    /// Replaces every stack with an empty stack and bumps every generation.
-    pub fn clear_all(&mut self) {
+    fn clear_all(&mut self) {
         self.bump_all();
         self.stacks.fill_with(|| ItemStack::EMPTY.clone());
     }
 
-    /// Takes every stack, replacing the inventory with empty stacks and bumping
-    /// every generation.
-    #[must_use]
-    pub fn take_all(&mut self) -> [ItemStack; PlayerInventory::MAIN_SIZE] {
+    fn take_all(&mut self) -> [ItemStack; PlayerInventory::MAIN_SIZE] {
         self.bump_all();
         std::mem::replace(
             &mut self.stacks,
@@ -85,44 +79,192 @@ impl MainInventory {
         )
     }
 
-    const fn bump(&mut self, slot: usize) {
-        self.generations[slot] = self.generations[slot].wrapping_add(1);
+    fn bump(&mut self, slot: usize) {
+        self.generations[slot] = next_generation(self.generations[slot]);
     }
 
     fn bump_all(&mut self) {
         for generation in &mut self.generations {
-            *generation = generation.wrapping_add(1);
+            *generation = next_generation(*generation);
         }
     }
 }
 
-impl Deref for MainInventory {
+/// Tracked player main inventory storage.
+///
+/// Each instance has a process-unique identity; clones and defaults create a
+/// new identity. Lock guards expose the stack slice and tracked writes but not
+/// mutable access to the whole state, so the storage cannot be replaced as a
+/// unit without replacing this value.
+pub struct MainInventory {
+    identity: StorageIdentity,
+    state: RwLock<MainInventoryState>,
+}
+
+impl MainInventory {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires read access to the main inventory stacks.
+    pub fn read(&self) -> LockResult<MainInventoryReadGuard<'_>> {
+        match self.state.read() {
+            Ok(guard) => Ok(MainInventoryReadGuard { guard }),
+            Err(error) => Err(PoisonError::new(MainInventoryReadGuard {
+                guard: error.into_inner(),
+            })),
+        }
+    }
+
+    /// Tries to acquire read access without blocking.
+    pub fn try_read(&self) -> TryLockResult<MainInventoryReadGuard<'_>> {
+        match self.state.try_read() {
+            Ok(guard) => Ok(MainInventoryReadGuard { guard }),
+            Err(TryLockError::Poisoned(error)) => Err(TryLockError::Poisoned(PoisonError::new(
+                MainInventoryReadGuard {
+                    guard: error.into_inner(),
+                },
+            ))),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    /// Acquires write access to the main inventory stacks.
+    pub fn write(&self) -> LockResult<MainInventoryWriteGuard<'_>> {
+        match self.state.write() {
+            Ok(guard) => Ok(MainInventoryWriteGuard { guard }),
+            Err(error) => Err(PoisonError::new(MainInventoryWriteGuard {
+                guard: error.into_inner(),
+            })),
+        }
+    }
+
+    /// Tries to acquire write access without blocking.
+    pub fn try_write(&self) -> TryLockResult<MainInventoryWriteGuard<'_>> {
+        match self.state.try_write() {
+            Ok(guard) => Ok(MainInventoryWriteGuard { guard }),
+            Err(TryLockError::Poisoned(error)) => Err(TryLockError::Poisoned(PoisonError::new(
+                MainInventoryWriteGuard {
+                    guard: error.into_inner(),
+                },
+            ))),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    pub(crate) const fn identity(&self) -> StorageIdentity {
+        self.identity
+    }
+}
+
+impl Default for MainInventory {
+    fn default() -> Self {
+        Self {
+            identity: StorageIdentity::next(),
+            state: RwLock::new(MainInventoryState::new()),
+        }
+    }
+}
+
+impl Clone for MainInventory {
+    fn clone(&self) -> Self {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Self {
+            identity: StorageIdentity::next(),
+            state: RwLock::new(state),
+        }
+    }
+}
+
+/// Read guard for [`MainInventory`].
+pub struct MainInventoryReadGuard<'a> {
+    guard: RwLockReadGuard<'a, MainInventoryState>,
+}
+
+impl Deref for MainInventoryReadGuard<'_> {
     type Target = [ItemStack];
 
     fn deref(&self) -> &Self::Target {
-        &self.stacks
+        &self.guard.stacks
     }
 }
 
-impl DerefMut for MainInventory {
+impl MainInventoryReadGuard<'_> {
+    pub(crate) fn snapshot(&self, slot: usize) -> Option<(ItemStack, u64)> {
+        self.guard.snapshot(slot)
+    }
+}
+
+/// Write guard for [`MainInventory`].
+///
+/// Indexed writes and [`Self::swap`] bump only the affected slots. Mutable
+/// access through [`DerefMut`] (such as `iter_mut` or `fill`) cannot identify
+/// the touched slots and bumps every slot conservatively, so existing direct
+/// writes through the lock still invalidate snapshots.
+pub struct MainInventoryWriteGuard<'a> {
+    guard: RwLockWriteGuard<'a, MainInventoryState>,
+}
+
+impl Deref for MainInventoryWriteGuard<'_> {
+    type Target = [ItemStack];
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard.stacks
+    }
+}
+
+impl DerefMut for MainInventoryWriteGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.bump_all();
-        &mut self.stacks
+        self.guard.bump_all();
+        &mut self.guard.stacks
     }
 }
 
-impl Index<usize> for MainInventory {
+impl Index<usize> for MainInventoryWriteGuard<'_> {
     type Output = ItemStack;
 
     fn index(&self, slot: usize) -> &Self::Output {
-        &self.stacks[slot]
+        &self.guard.stacks[slot]
     }
 }
 
-impl IndexMut<usize> for MainInventory {
+impl IndexMut<usize> for MainInventoryWriteGuard<'_> {
     fn index_mut(&mut self, slot: usize) -> &mut Self::Output {
-        self.bump(slot);
-        &mut self.stacks[slot]
+        self.guard.bump(slot);
+        &mut self.guard.stacks[slot]
+    }
+}
+
+impl MainInventoryWriteGuard<'_> {
+    pub(crate) fn replace_if_generation(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        replacement: ItemStack,
+    ) -> bool {
+        self.guard
+            .replace_if_generation(slot, generation, replacement)
+    }
+
+    /// Swaps two slots and bumps both slots' mutation generations.
+    pub fn swap(&mut self, first: usize, second: usize) {
+        self.guard.swap(first, second);
+    }
+
+    /// Replaces every stack with an empty stack and bumps every generation.
+    pub fn clear_all(&mut self) {
+        self.guard.clear_all();
+    }
+
+    /// Takes every stack, replacing the inventory with empty stacks and bumping
+    /// every generation.
+    #[must_use]
+    pub fn take_all(&mut self) -> [ItemStack; PlayerInventory::MAIN_SIZE] {
+        self.guard.take_all()
     }
 }
 
@@ -132,16 +274,18 @@ enum SlotSnapshotTarget {
     Equipment(EquipmentSlot),
 }
 
-/// Snapshot of one exact player inventory slot and its mutation generation.
+/// Snapshot of one exact player inventory slot, its storage identity, and its
+/// mutation generation.
 ///
 /// The snapshot is taken under the slot's existing lock. Committing replaces
-/// the slot only while its generation is unchanged, so a slot that changed and
-/// changed back cannot be overwritten by a stale snapshot. A snapshot is
-/// meaningful only for the player inventory it was taken from.
+/// the slot only in the same storage instance and while its generation is
+/// unchanged, so a different storage, a replaced storage, or a slot that
+/// changed and changed back cannot be overwritten by a stale snapshot.
 #[derive(Clone)]
 pub struct SlotSnapshot {
     slot: usize,
     target: SlotSnapshotTarget,
+    storage_identity: StorageIdentity,
     stack: ItemStack,
     generation: u64,
 }
@@ -174,7 +318,7 @@ pub struct PlayerInventory {
     /// The 36 main inventory slots (slots 0-35).
     ///
     /// The first 9 slots (0-8) are the hotbar, the remaining 27 (9-35) are the main storage.
-    pub main_inventory: RwLock<MainInventory>,
+    main_inventory: MainInventory,
     /// Mapping of slot indices to equipment slot types.
     ///
     /// Used to identify which slots correspond to armor and off-hand equipment.
@@ -184,7 +328,7 @@ pub struct PlayerInventory {
     /// The entity equipment storage for armor and off-hand items.
     ///
     /// This is separate from the main inventory and is rendered on the player model.
-    pub entity_equipment: Arc<Mutex<EntityEquipment>>,
+    pub entity_equipment: Arc<EntityEquipment>,
 }
 
 impl PlayerInventory {
@@ -202,18 +346,25 @@ impl PlayerInventory {
     /// - `equipment_slots` - Mapping of slot indices to equipment slots
     // TODO: Add inventory load from nbt
     pub fn new(
-        entity_equipment: Arc<Mutex<EntityEquipment>>,
+        entity_equipment: Arc<EntityEquipment>,
         equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     ) -> Self {
         Self {
-            main_inventory: RwLock::new(MainInventory::new()),
+            main_inventory: MainInventory::new(),
             equipment_slots,
             selected_slot: AtomicU8::new(0),
             entity_equipment,
         }
     }
 
-    /// Captures one exact slot's stack and mutation generation.
+    /// Returns the tracked main inventory storage.
+    #[must_use]
+    pub const fn main_inventory(&self) -> &MainInventory {
+        &self.main_inventory
+    }
+
+    /// Captures one exact slot's stack and mutation generation, bound to the
+    /// storage instance that owns the slot.
     ///
     /// Slot indices map to the main inventory first and then to the equipment
     /// slot mapping. This never reads `selected_slot`, takes only the
@@ -225,11 +376,12 @@ impl PlayerInventory {
             let inventory = self
                 .main_inventory
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
             let (stack, generation) = inventory.snapshot(slot)?;
             Some(SlotSnapshot {
                 slot,
                 target: SlotSnapshotTarget::Main,
+                storage_identity: self.main_inventory.identity(),
                 stack,
                 generation,
             })
@@ -237,20 +389,23 @@ impl PlayerInventory {
             let equipment = self
                 .entity_equipment
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
+            let equipment_snapshot = equipment.snapshot_slot(equipment_slot);
             Some(SlotSnapshot {
                 slot,
                 target: SlotSnapshotTarget::Equipment(equipment_slot.clone()),
-                stack: equipment.get(equipment_slot),
-                generation: equipment.generation(equipment_slot),
+                storage_identity: equipment_snapshot.storage_identity(),
+                stack: equipment_snapshot.stack().clone(),
+                generation: equipment_snapshot.generation(),
             })
         } else {
             None
         }
     }
 
-    /// Replaces a snapshot's exact slot only while its mutation generation is
-    /// unchanged, returning whether the replacement was committed.
+    /// Replaces a snapshot's exact slot only while it still belongs to the same
+    /// storage instance and its mutation generation is unchanged, returning
+    /// whether the replacement was committed.
     ///
     /// A failed comparison writes nothing and leaves the generation unchanged.
     /// A successful commit bumps that slot's generation once. This takes only
@@ -263,13 +418,15 @@ impl PlayerInventory {
     ) -> bool {
         match &snapshot.target {
             SlotSnapshotTarget::Main => {
-                if snapshot.slot >= Self::MAIN_SIZE {
+                if snapshot.slot >= Self::MAIN_SIZE
+                    || self.main_inventory.identity() != snapshot.storage_identity
+                {
                     return false;
                 }
                 let mut inventory = self
                     .main_inventory
                     .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 inventory.replace_if_generation(snapshot.slot, snapshot.generation, replacement)
             }
             SlotSnapshotTarget::Equipment(equipment_slot) => {
@@ -279,7 +436,10 @@ impl PlayerInventory {
                 let mut equipment = self
                     .entity_equipment
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
+                if equipment.storage_identity() != snapshot.storage_identity {
+                    return false;
+                }
                 equipment.replace_if_generation(equipment_slot, snapshot.generation, replacement)
             }
         }
@@ -917,7 +1077,7 @@ mod tests {
 
     fn create_test_inventory() -> PlayerInventory {
         let equipment_slots = Arc::new(build_equipment_slots());
-        let entity_equipment = Arc::new(Mutex::new(EntityEquipment::new()));
+        let entity_equipment = Arc::new(EntityEquipment::new());
         PlayerInventory::new(entity_equipment, equipment_slots)
     }
 

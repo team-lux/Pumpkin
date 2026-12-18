@@ -887,7 +887,7 @@ impl BedrockClient {
             player.update_bedrock_shield_sneaking();
             let slots = player
                 .inventory()
-                .main_inventory
+                .main_inventory()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
@@ -1677,12 +1677,11 @@ mod tests {
         crafting::crafting_screen_handler::CraftingTableScreenHandler,
         entity_equipment::EntityEquipment,
     };
-    use std::sync::Mutex;
 
     #[tokio::test]
     async fn crafting_table_maps_bedrock_player_inventory_after_its_ten_slots() {
         let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(build_equipment_slots()),
         ));
         let handler = CraftingTableScreenHandler::new(1, &inventory, None);
@@ -1726,7 +1725,7 @@ mod tests {
     #[tokio::test]
     async fn specialized_containers_map_output_slots_correctly() {
         let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(build_equipment_slots()),
         ));
 

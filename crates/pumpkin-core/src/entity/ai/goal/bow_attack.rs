@@ -3,7 +3,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_inventory::entity_equipment::EntityEquipment;
+use pumpkin_inventory::entity_equipment::EquipmentData;
 use pumpkin_util::{Difficulty, Hand};
 use rand::RngExt;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ pub struct BowAttackGoal {
     attack_interval: i32,
     min_attack_interval: i32,
     /// The equipment the last reassess saw, standing in for vanilla `onEquipItem`.
-    equipment: Option<EntityEquipment>,
+    equipment: Option<EquipmentData>,
     squared_range: f64,
     attack_time: i32,
     see_time: i32,
@@ -113,7 +113,7 @@ impl BowAttackGoal {
             )
     }
 
-    fn equipment(mob: &dyn Mob) -> EntityEquipment {
+    fn equipment(mob: &dyn Mob) -> EquipmentData {
         mob.get_mob_entity()
             .living_entity
             .entity_equipment

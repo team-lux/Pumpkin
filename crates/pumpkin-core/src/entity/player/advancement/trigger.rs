@@ -353,7 +353,7 @@ impl Player {
                 let mut slots_empty = 0;
                 let mut slots_occupied = 0;
 
-                if let Ok(main_inv) = self.inventory.main_inventory.try_read() {
+                if let Ok(main_inv) = self.inventory.main_inventory().try_read() {
                     for stack in main_inv.iter() {
                         if stack.is_empty() {
                             slots_empty += 1;

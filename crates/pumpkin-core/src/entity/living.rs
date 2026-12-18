@@ -54,7 +54,7 @@ use pumpkin_data::item_stack::{DamageResult, ItemStack};
 use pumpkin_data::sound::SoundCategory;
 use pumpkin_data::{Block, Enchantment};
 use pumpkin_data::{damage::DamageType, sound::Sound};
-use pumpkin_inventory::entity_equipment::EntityEquipment;
+use pumpkin_inventory::entity_equipment::{EntityEquipment, EquipmentData};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -108,7 +108,7 @@ pub struct LivingEntity {
     pairing_effects: std::sync::Mutex<FxHashMap<u8, Arc<()>>>,
     /// Effects queued behind the active one of the same type, nearest first. Lock after `active_effects`.
     pub hidden_effects: std::sync::Mutex<FxHashMap<&'static StatusEffect, Vec<Effect>>>,
-    pub entity_equipment: Arc<std::sync::Mutex<EntityEquipment>>,
+    pub entity_equipment: Arc<EntityEquipment>,
     pub equipment_drop_chances: Arc<std::sync::Mutex<FxHashMap<EquipmentSlot, f32>>>,
     pub movement_input: AtomicCell<Vector3<f64>>,
     speed: AtomicCell<f32>,
@@ -537,7 +537,7 @@ impl LivingEntity {
             active_effects: std::sync::Mutex::new(FxHashMap::default()),
             pairing_effects: std::sync::Mutex::default(),
             hidden_effects: std::sync::Mutex::new(FxHashMap::default()),
-            entity_equipment: Arc::new(std::sync::Mutex::new(EntityEquipment::new())),
+            entity_equipment: Arc::new(EntityEquipment::new()),
             equipment_drop_chances: Arc::new(std::sync::Mutex::new(FxHashMap::default())),
             equipment_slots: Arc::new(build_equipment_slots()),
             jumping: AtomicBool::new(false),
@@ -815,7 +815,7 @@ impl LivingEntity {
 
     pub(crate) fn bedrock_armor_from_equipment(
         &self,
-        equipment_guard: &EntityEquipment,
+        equipment_guard: &EquipmentData,
         overrides: &[(EquipmentSlot, ItemStack)],
     ) -> pumpkin_protocol::bedrock::client::CMobArmorEquipment {
         use pumpkin_protocol::bedrock::network_item::NetworkItemStackDescriptor;

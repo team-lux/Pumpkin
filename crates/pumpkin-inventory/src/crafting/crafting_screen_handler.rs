@@ -1454,7 +1454,7 @@ mod tests {
 
     fn test_handler() -> (CraftingTableScreenHandler, Arc<PlayerInventory>, TestPlayer) {
         let player_inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(rustc_hash::FxHashMap::default()),
         ));
         let player = TestPlayer::new(player_inventory.clone());

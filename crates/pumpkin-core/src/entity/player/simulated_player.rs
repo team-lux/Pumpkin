@@ -159,7 +159,7 @@ impl SimulatedPlayer {
     pub fn first_empty_inventory_slot(&self) -> Option<usize> {
         self.player
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -169,7 +169,7 @@ impl SimulatedPlayer {
     pub fn inventory_item(&self, slot: usize) -> SimulatedPlayerResult<ItemStack> {
         self.player
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(slot)
@@ -181,7 +181,7 @@ impl SimulatedPlayer {
     pub fn inventory_count(&self, item: &Item) -> u32 {
         self.player
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()

@@ -257,7 +257,7 @@ fn clean_carried_items(
     {
         let mut inventory = player
             .inventory
-            .main_inventory
+            .main_inventory()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stack in inventory.iter_mut() {

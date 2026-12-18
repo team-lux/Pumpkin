@@ -1,10 +1,13 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::net::java::play::use_item::force_inventory_slot;
+use crate::plugin::java_overworld_remove_on_interaction_stack_in_slot_if;
 use pumpkin_config::BookSizeConfig;
 
 impl JavaClient {
     pub fn handle_edit_book(&self, player: &Player, packet: &SEditBook<'_>) {
-        if let Some(server) = player.world().server.upgrade() {
+        let server = player.world().server.upgrade();
+        if let Some(server) = &server {
             let config = &server.advanced_config.networking.java.book_size;
             if config.enabled {
                 let (size, allowed) = book_size_and_allowance(&packet.pages, config);
@@ -20,29 +23,50 @@ impl JavaClient {
             }
         }
 
-        let held_stack = player.inventory().held_item();
-        if held_stack.item.id != Item::WRITABLE_BOOK.id {
+        let Some(slot) = edit_book_slot(packet) else {
+            return;
+        };
+        let inventory = player.inventory();
+        let Some(snapshot) = inventory.snapshot_slot(slot) else {
+            return;
+        };
+        if !is_writable_book_stack(snapshot.stack()) {
+            return;
+        }
+
+        // Remove a rule-matched writable book from the exact packet source slot
+        // atomically before the edit event runs. The match and removal finish
+        // before the callbacks and before any client synchronization.
+        if let Some(server) = &server
+            && server.has_remove_on_interaction_rules()
+            && java_overworld_remove_on_interaction_stack_in_slot_if(
+                server,
+                player,
+                slot,
+                is_writable_book_stack,
+            )
+        {
+            sync_exact_slot(player, slot);
             return;
         }
 
         let mut pages: Vec<String> = packet.pages.iter().map(|p| (*p).to_string()).collect();
         let mut title = packet.title.map(std::string::ToString::to_string);
         let signing = title.is_some();
-        let slot = player.inventory().get_selected_slot() as u32;
 
-        if let Some(player_arc) = player.world().get_player_by_uuid(player.gameprofile.id)
-            && let Some(server) = player.world().server.upgrade()
+        if let Some(server) = &server
+            && let Some(player_arc) = player.world().get_player_by_uuid(player.gameprofile.id)
         {
             let mut event =
                 crate::plugin::api::events::player::player_edit_book::PlayerEditBookEvent {
                     player: player_arc,
-                    slot,
+                    slot: slot as u32,
                     pages: pages.clone(),
                     title: title.clone(),
                     signing,
                     cancelled: false,
                 };
-            event = server.plugin_manager.fire_blocking(&server, event);
+            event = server.plugin_manager.fire_blocking(server, event);
             if event.cancelled {
                 return;
             }
@@ -50,7 +74,7 @@ impl JavaClient {
             title = event.title;
         }
 
-        if let Some(title) = title {
+        let replacement = if let Some(title) = title {
             let mut written_book = ItemStack::new(1, &Item::WRITTEN_BOOK);
             let content = WrittenBookContentImpl {
                 title,
@@ -62,9 +86,9 @@ impl JavaClient {
             written_book
                 .patch
                 .push((DataComponent::WrittenBookContent, Some(content.to_dyn())));
-            player.inventory().set_held_item(written_book);
+            written_book
         } else {
-            let mut writable_book = held_stack;
+            let mut writable_book = snapshot.stack().clone();
             let content = WritableBookContentImpl { pages };
             writable_book
                 .patch
@@ -72,8 +96,39 @@ impl JavaClient {
             writable_book
                 .patch
                 .push((DataComponent::WritableBookContent, Some(content.to_dyn())));
-            player.inventory().set_held_item(writable_book);
+            writable_book
+        };
+
+        // Commit only while the exact packet slot still belongs to the pre-event
+        // storage instance and generation, so a callback's inventory change is
+        // preserved instead of overwritten.
+        if !inventory.commit_slot_if_unchanged(&snapshot, replacement) {
+            sync_exact_slot(player, slot);
         }
+    }
+}
+
+fn edit_book_slot(packet: &SEditBook<'_>) -> Option<usize> {
+    usize::try_from(packet.slot.0).ok().filter(|&slot| {
+        PlayerInventory::is_valid_hotbar_index(slot) || slot == PlayerInventory::OFF_HAND_SLOT
+    })
+}
+
+const fn is_writable_book_stack(stack: &ItemStack) -> bool {
+    stack.item.id == Item::WRITABLE_BOOK.id
+}
+
+fn sync_exact_slot(player: &Player, slot: usize) {
+    force_inventory_slot(player, slot);
+    let stack = player.inventory().get_slot(slot);
+    if slot == player.inventory().get_selected_slot() as usize {
+        player
+            .living_entity
+            .send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
+    } else if slot == PlayerInventory::OFF_HAND_SLOT {
+        player
+            .living_entity
+            .send_equipment_changes(&[(EquipmentSlot::OFF_HAND, stack)]);
     }
 }
 

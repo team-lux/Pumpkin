@@ -5,9 +5,19 @@
 //! ([`crate::host::potions::PotionType`]). Rules are additive, in memory only,
 //! and indexed by exact item key and optional base potion. Registering a rule is
 //! synchronous, validates the whole rule before changing the registry, and runs
-//! no guest callback. It does not remove, scan, mutate, or cancel anything, and
-//! no interaction handler consults the registry in this increment, so a
-//! registered rule has no gameplay effect yet.
+//! no guest callback. It does not remove, scan, mutate, or cancel anything.
+//! In this increment the Java Overworld writable-book edit/sign packet route
+//! consults registered rules: it validates the packet's exact source slot
+//! (hotbar or off-hand), snapshots that slot, and atomically removes a matched
+//! writable-book stack from the exact packet slot before firing the edit event.
+//! A removed stack is replaced with an empty stack (discarding all stack data,
+//! including bundle contents); only that exact slot is synchronized afterwards,
+//! after the registry and inventory locks are released, and the edit is
+//! cancelled. No inventory scan or host-side item list is involved. Other
+//! interaction routes are not covered, and when no rule matches the edit/sign
+//! event and replacement proceed as before, with the replacement committed only
+//! while the pre-event slot snapshot's storage identity and generation remain
+//! unchanged so callback changes are never overwritten.
 //!
 //! Matching semantics mirror item deny rules: a rule without a base potion
 //! matches any stack with that exact item key, while a rule naming a vanilla base
@@ -16,15 +26,6 @@
 //! named-potion rule could apply to a stack whose stored potion contents cannot
 //! be inspected, matching fails closed and preserves the stack instead of
 //! guessing. Empty stacks never match.
-//!
-//! A future interaction handler is expected to scope removal to Java players in
-//! the Overworld, pass an exact inventory slot without resolving the selected
-//! hotbar slot, inspect and remove atomically under the appropriate inventory
-//! lock with no guest callback or client synchronization inside that lock,
-//! replace a matched slot with an empty stack (discarding all stack data,
-//! including bundle contents), and leave unrelated slots untouched. No such
-//! handler exists in this increment. Existing item deny-rule and entity spawn
-//! deny-rule registries are separate and unchanged.
 //!
 //! The item key must be a known vanilla item key of at most 128 UTF-8 bytes
 //! (plain or `minecraft:`-prefixed); unknown items are rejected. Each plugin

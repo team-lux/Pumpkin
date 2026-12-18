@@ -11,13 +11,18 @@
 //! stored potion contents fails closed, preserving the stack instead of
 //! guessing. Empty stacks never match.
 //!
-//! No interaction handler consults this registry in this increment; registered
-//! rules have no gameplay effect. A later handler is expected to scope removal
-//! to Java players in the Overworld, pass an exact inventory slot without
-//! resolving the selected hotbar slot, inspect and remove atomically under the
-//! appropriate inventory lock with no guest callback or client synchronization
-//! inside that lock, replace a matched slot with an empty stack (discarding all
-//! stack data, including bundle contents), and leave unrelated slots untouched.
+//! In this increment the Java Overworld writable-book edit/sign packet route
+//! consults this registry: it validates the packet's exact source slot (hotbar
+//! or off-hand), snapshots that slot, and atomically removes a rule-matched
+//! writable-book stack from the exact packet slot before firing the edit event.
+//! A removed stack is replaced with an empty stack (discarding all stack data,
+//! including bundle contents); only that exact slot is synchronized afterwards,
+//! after the registry and inventory locks are released, and the edit is
+//! cancelled. When no rule matches, the edit/sign event and replacement proceed
+//! as before and the replacement is committed only while the pre-event slot
+//! snapshot's storage identity and generation remain unchanged, so a plugin
+//! callback's inventory change is never overwritten. Other interaction routes
+//! are not covered, and no inventory scan or host-side item list is used.
 //! The returned host resource owns one registration; dropping the guest handle
 //! deletes the resource and drops its lease, and plugin store teardown drops
 //! retained handles too. Existing item deny-rule and entity spawn deny-rule

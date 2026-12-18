@@ -1859,8 +1859,9 @@ impl Server {
     /// Registers one declarative remove-on-interaction rule for `owner`.
     ///
     /// The rule is in memory only and is removed when the returned lease drops
-    /// or when the server is dropped. No interaction handler consults the
-    /// registry in this increment.
+    /// or when the server is dropped. In this increment the Java Overworld
+    /// writable-book edit/sign packet route consults the registry; other
+    /// interaction routes are not enforced yet.
     pub fn register_remove_on_interaction_rule(
         self: &Arc<Self>,
         owner: RemoveOnInteractionRuleOwnerId,

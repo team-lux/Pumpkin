@@ -6,10 +6,21 @@ package pumpkin:plugin@0.2.0;
 /// potion. Rules are additive: registrations from one plugin store do not
 /// replace another plugin store's rules. The host indexes them by exact item
 /// key and optional base potion. Registration itself is synchronous and runs no
-/// guest callback; it does not remove, scan, mutate, or cancel anything. No
-/// gameplay path consults this registry in this increment, so a registered rule
-/// has no gameplay effect yet. Existing item deny-rule, entity spawn deny-rule,
-/// event, and banned-potion guards remain separate and unchanged.
+/// guest callback; it does not remove, scan, mutate, or cancel anything. In
+/// this increment the Java Overworld writable-book edit/sign packet route
+/// consults registered rules: it validates the packet's exact source slot
+/// (hotbar or off-hand), snapshots that slot, and atomically removes a matched
+/// writable-book stack from the exact packet slot before firing the edit event.
+/// A removed stack is replaced with an empty stack (discarding all stack data,
+/// including bundle contents); only that exact slot is synchronized afterwards,
+/// after the registry and inventory locks are released, and the edit is
+/// cancelled. No inventory scan or host-side item list is involved. Other
+/// interaction routes are not covered, and when no rule matches the edit/sign
+/// event and replacement proceed as before, with the replacement committed only
+/// while the pre-event slot snapshot's storage identity and generation remain
+/// unchanged so callback changes are never overwritten. Existing item deny-rule,
+/// entity spawn deny-rule, event, and banned-potion guards remain separate and
+/// unchanged.
 ///
 /// Matching semantics mirror item deny-rule item/potion matching. A rule without
 /// a base potion (`none`) matches any stack with that exact item key. A rule
@@ -19,14 +30,6 @@ package pumpkin:plugin@0.2.0;
 /// stack whose stored `PotionContents` type cannot be inspected, matching fails
 /// closed and the stack is preserved rather than guessed. Empty stacks never
 /// match.
-///
-/// A later interaction handler, when present, will scope removal to Java players
-/// in the Overworld, take the exact supplied inventory slot without resolving the
-/// selected hotbar slot, inspect and remove it atomically under the appropriate
-/// inventory lock with no guest callback or client synchronization inside that
-/// lock, replace a matched slot with an empty stack (discarding the whole stack
-/// data, including bundle contents), and leave unrelated slots untouched. None
-/// of those handlers exists with this interface registration in this increment.
 ///
 /// Registration validates the whole rule before changing the registry, so a
 /// malformed rule registers nothing. The item key must be a non-empty vanilla
@@ -63,7 +66,8 @@ interface remove-on-interaction-rules {
     /// the registry unchanged and creates no handle. On success, the rule remains
     /// until the handle is dropped or the plugin store or server is torn down.
     /// Dropping a handle cannot remove another store's registration. The call is
-    /// synchronous and runs no guest callback. In this increment a registered
-    /// rule is a declaration only and has no gameplay effect.
+    /// synchronous and runs no guest callback. In this increment only the Java
+    /// Overworld writable-book edit/sign packet route enforces registered rules;
+    /// other interaction routes are not covered.
     register-rule: func(rule: remove-on-interaction-rule) -> result<remove-on-interaction-rule-registration, string>;
 }

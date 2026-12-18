@@ -64,7 +64,7 @@ pub use remove_on_interaction_rules::{
     RemoveOnInteractionRuleReadGuard, RemoveOnInteractionRuleRegistrationError,
     RemoveOnInteractionRuleRegistrationId, RemoveOnInteractionRuleRegistry,
     java_overworld_remove_on_interaction_match, java_overworld_remove_on_interaction_stack_in_slot,
-    remove_on_interaction_match_in,
+    java_overworld_remove_on_interaction_stack_in_slot_if, remove_on_interaction_match_in,
 };
 use unload::{UnloadGuard, release_library};
 

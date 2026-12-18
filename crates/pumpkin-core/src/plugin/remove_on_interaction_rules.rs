@@ -23,8 +23,21 @@
 //! data including bundle contents; no other slot is touched. The helper runs no
 //! guest callback and performs no client synchronization; neither runs under its
 //! registry or inventory lock. Registration itself does not remove, scan,
-//! mutate, or cancel anything. No interaction handler consults this registry in
-//! this increment, so registered rules have no gameplay effect.
+//! mutate, or cancel anything.
+//!
+//! In this increment the Java Overworld writable-book edit/sign packet route
+//! consults the registry. It validates the packet's exact source slot (hotbar or
+//! off-hand), snapshots that slot, and atomically removes a rule-matched
+//! writable-book stack from the exact packet slot before firing the edit event.
+//! On removal it synchronizes only that exact slot after the registry and
+//! inventory locks are released and cancels the edit; it never scans the
+//! inventory and no host-side item list is involved. When no rule matches, the
+//! edit/sign event and replacement proceed as before, and the replacement is
+//! committed only while the pre-event slot snapshot's storage identity and
+//! mutation generation are unchanged, so a plugin callback's inventory change
+//! is never overwritten. Other interaction routes (item/block use, entity
+//! interact and attack, digging, swings, inventory UI actions, dropping, pickup,
+//! crafting, and signs) are not covered by this increment.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128
@@ -175,8 +188,9 @@ pub enum RemoveOnInteractionMatch {
 
 /// Server-owned registry of plugin-declared remove-on-interaction rules.
 ///
-/// The registry is in memory only. No interaction handler consults it in this
-/// increment.
+/// The registry is in memory only. The Java Overworld writable-book edit/sign
+/// packet route consults it in this increment; other interaction routes are not
+/// enforced yet.
 #[derive(Default)]
 pub struct RemoveOnInteractionRuleRegistry {
     inner: RwLock<Inner>,
@@ -441,6 +455,26 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
     player: &Player,
     slot_index: usize,
 ) -> bool {
+    java_overworld_remove_on_interaction_stack_in_slot_if(server, player, slot_index, |_| true)
+}
+
+/// Atomically inspects and removes the stack in the exact supplied inventory
+/// slot when both `predicate` and a registered rule accept the current stack.
+///
+/// Scope, lock order, and replacement semantics are the same as
+/// [`java_overworld_remove_on_interaction_stack_in_slot`]. `predicate` runs
+/// synchronously under the registry read guard and inventory slot lock, before
+/// the rule match, and must not run plugin callbacks or client synchronization.
+/// The predicate and removal apply to the same locked slot state, so a stack
+/// that replaced the intended one cannot be removed unless it also satisfies the
+/// predicate.
+#[must_use]
+pub fn java_overworld_remove_on_interaction_stack_in_slot_if(
+    server: &Server,
+    player: &Player,
+    slot_index: usize,
+    predicate: impl FnOnce(&ItemStack) -> bool,
+) -> bool {
     if !java_overworld_in_scope(player) {
         return false;
     }
@@ -448,7 +482,9 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
     player
         .inventory
         .take_slot_if(slot_index, |stack| {
-            remove_on_interaction_match_in(&rules, player, stack) == RemoveOnInteractionMatch::Match
+            predicate(stack)
+                && remove_on_interaction_match_in(&rules, player, stack)
+                    == RemoveOnInteractionMatch::Match
         })
         .is_some()
 }

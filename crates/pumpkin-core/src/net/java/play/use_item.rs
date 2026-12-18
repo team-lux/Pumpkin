@@ -285,7 +285,8 @@ impl JavaClient {
     }
 }
 
-/// Sends the authoritative stack for a hand slot as a single container slot update.
+/// Sends the authoritative stack for a hand slot as a single container slot
+/// update.
 ///
 /// `sync_hand_slot` goes through the screen handler diff, which sees no
 /// server-side change after a denied use, so the client keeps its predicted item
@@ -297,6 +298,16 @@ pub(crate) fn force_hand_slot(player: &Player, hand: Hand) {
     } else {
         PlayerInventory::OFF_HAND_SLOT
     };
+    force_inventory_slot(player, slot_index);
+}
+
+/// Sends the authoritative stack for one exact player inventory slot as a single
+/// container slot update.
+///
+/// The supplied slot index is used as-is and is never resolved from the selected
+/// hotbar slot. The current stack in that exact slot is read at send time, then
+/// only that slot is sent.
+pub(crate) fn force_inventory_slot(player: &Player, slot_index: usize) {
     let stack = player.inventory.get_slot(slot_index);
     let inventory: Arc<dyn Inventory> = player.inventory.clone();
 
@@ -309,7 +320,7 @@ pub(crate) fn force_hand_slot(player: &Player, hand: Hand) {
         let handler = current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if send_hand_slot(&*handler, &inventory, slot_index, &stack) {
+        if send_inventory_slot(&*handler, &inventory, slot_index, &stack) {
             return;
         }
     }
@@ -319,10 +330,10 @@ pub(crate) fn force_hand_slot(player: &Player, hand: Hand) {
         .player_screen_handler
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    send_hand_slot(&*handler, &inventory, slot_index, &stack);
+    send_inventory_slot(&*handler, &inventory, slot_index, &stack);
 }
 
-fn send_hand_slot(
+fn send_inventory_slot(
     handler: &dyn ScreenHandler,
     inventory: &Arc<dyn Inventory>,
     slot_index: usize,

@@ -45,7 +45,6 @@ pub(crate) use deny_rules::{
     DenyRuleReadGuard, DenyRuleRegistry, java_overworld_action_denied, java_overworld_in_scope,
     potion_use_denied_in, use_denied_in,
 };
-pub(crate) use entity_spawn_deny_rules::EntitySpawnDenyRuleRegistry;
 pub use entity_spawn_deny_rules::{
     EntitySpawnDenyRule, EntitySpawnDenyRuleError, EntitySpawnDenyRuleLease,
     EntitySpawnDenyRuleOwnerId, EntitySpawnDenyRuleRegistrationError,
@@ -54,6 +53,7 @@ pub use entity_spawn_deny_rules::{
     MAX_ENTITY_SPAWN_DENY_RULE_SOURCES, MAX_ENTITY_SPAWN_DENY_RULES,
     MAX_ENTITY_SPAWN_DENY_RULES_PER_STORE,
 };
+pub(crate) use entity_spawn_deny_rules::{EntitySpawnDenyRuleRegistry, breeding_denied_in};
 use unload::{UnloadGuard, release_library};
 
 use crate::{

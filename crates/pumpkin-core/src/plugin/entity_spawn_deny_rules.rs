@@ -7,9 +7,16 @@
 //! because plugin store teardown drops retained host resources, it also removes
 //! every rule that store left behind. Nothing here is persisted.
 //!
-//! No spawn path, spawn event, or gameplay route consults this registry in this
-//! increment; the spawn-source labels remain declarative data. Registration is
-//! synchronous and callback-free, and existing guards are unchanged.
+//! [`EntitySpawnSources::BREEDING`] is enforced at two paired-breeding entry
+//! points: `BreedGoal::breed` for generic animal breeding and the villager
+//! birth path before either parent's food is consumed, a bed is reserved, ages
+//! change, or a child is created or spawned. Both perform a point-in-time
+//! lookup that releases the registry read lock before breeding side effects or
+//! plugin callbacks. Other source labels remain declarative data, and other
+//! spawn routes (including spawn eggs, dispensers, structure generation,
+//! curing, and downstream egg laying or hatching) do not consult the registry.
+//! Registration is synchronous and callback-free, and existing guards are
+//! unchanged.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -33,10 +40,10 @@ pub const MAX_ENTITY_SPAWN_DENY_RULES_PER_STORE: usize = 256;
 pub const MAX_ENTITY_SPAWN_DENY_RULES: usize = 4096;
 
 bitflags! {
-    /// Declarative spawn-source labels attached to an entity spawn deny rule.
+    /// Spawn-source labels attached to an entity spawn deny rule.
     ///
-    /// These labels are data only in this increment: no spawn route enforces
-    /// them yet.
+    /// [`Self::BREEDING`] is enforced at paired-breeding entry points; the
+    /// other labels are declarative data only.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct EntitySpawnSources: u8 {
         /// Structure-like world generation spawning.
@@ -194,8 +201,9 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared entity spawn deny rules.
 ///
-/// The registry is in memory only. No spawn path or other gameplay route
-/// consults it in this increment; the registered rules remain declarative data.
+/// The registry is in memory only. Only [`EntitySpawnSources::BREEDING`] is
+/// enforced, at the paired-breeding entry points noted in the module docs;
+/// other spawn paths and source labels remain declarative data.
 #[derive(Default)]
 pub struct EntitySpawnDenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -378,6 +386,24 @@ impl EntitySpawnDenyRuleRegistry {
     fn lock_read(&self) -> RwLockReadGuard<'_, Inner> {
         self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Returns whether a registered entity spawn deny rule denies the
+/// [`EntitySpawnSources::BREEDING`] source for `entity` in `dimension`.
+///
+/// This is a point-in-time query: the registry read lock is released before it
+/// returns, so callers can deny breeding before side effects or plugin
+/// callbacks. A rule registered after the lookup may apply to the next breeding
+/// attempt.
+#[must_use]
+pub(crate) fn breeding_denied_in(
+    server: &Server,
+    entity: &EntityType,
+    dimension: &Dimension,
+) -> bool {
+    server
+        .entity_spawn_deny_sources(entity.resource_name, Some(dimension))
+        .contains(EntitySpawnSources::BREEDING)
 }
 
 /// Keeps one declarative entity spawn deny rule registered until dropped.

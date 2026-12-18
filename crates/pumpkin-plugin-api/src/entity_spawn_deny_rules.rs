@@ -3,9 +3,11 @@
 //! [`register_rule`] takes an [`EntitySpawnDenyRule`] naming a vanilla entity
 //! registry key, an optional vanilla dimension key, and one or more spawn-source
 //! labels ([`SpawnSource`]). Rules are additive, in memory only, and indexed by
-//! entity key and optional dimension. Registering a rule does not deny, remove,
-//! scan, mutate, or cancel anything, and no spawn path or other gameplay route
-//! consults the registry in this increment; existing guards are unchanged.
+//! entity key and optional dimension. Only the `breeding` source is enforced,
+//! at generic paired animal breeding and the villager birth path; other spawn
+//! routes and source labels remain declarative data. Registering a rule does
+//! not itself deny, remove, scan, mutate, or cancel anything, and existing
+//! guards are unchanged.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the entity key must be a known vanilla entity key of at most

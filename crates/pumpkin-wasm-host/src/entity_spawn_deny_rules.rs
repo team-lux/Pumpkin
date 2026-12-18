@@ -2,11 +2,12 @@
 //!
 //! The guest submits one declarative rule per synchronous host call. The whole
 //! rule is validated before the server registry changes, so a rejected call
-//! installs nothing. Registered rules are additive, in memory only, and are not
-//! consulted by any spawn or gameplay path in this increment. The returned host
-//! resource owns one registration; dropping the guest handle deletes the
-//! resource and drops its lease, and plugin store teardown drops retained
-//! handles too.
+//! installs nothing. Registered rules are additive, in memory only, and only
+//! the `breeding` source is consulted, at generic paired animal breeding and
+//! the villager birth path; other spawn routes and source labels remain
+//! declarative data. The returned host resource owns one registration; dropping
+//! the guest handle deletes the resource and drops its lease, and plugin store
+//! teardown drops retained handles too.
 
 use pumpkin_core::plugin::{
     EntitySpawnDenyRule, EntitySpawnDenyRuleLease, EntitySpawnSources,

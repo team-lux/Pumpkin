@@ -127,8 +127,8 @@ pub struct Server {
     entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry,
 
     /// Declarative remove-on-interaction rules registered by plugins. The Java
-    /// writable-book edit/sign packet route consults them in the player's
-    /// current dimension for rules whose dimension scope includes that
+    /// writable-book edit/sign and use-item packet routes consult them in the
+    /// player's current dimension for rules whose dimension scope includes that
     /// dimension; rules constructed without an explicit scope remain
     /// Overworld-only. Other interaction routes are not enforced.
     remove_on_interaction_rules: RemoveOnInteractionRuleRegistry,
@@ -1860,11 +1860,11 @@ impl Server {
     /// Registers one declarative remove-on-interaction rule for `owner`.
     ///
     /// The rule is in memory only and is removed when the returned lease drops
-    /// or when the server is dropped. The Java writable-book edit/sign packet
-    /// route consults the registry in the player's current dimension for rules
-    /// whose dimension scope includes that dimension; rules constructed without
-    /// an explicit scope remain Overworld-only. Other interaction routes are not
-    /// enforced yet.
+    /// or when the server is dropped. The Java writable-book edit/sign and
+    /// use-item packet routes consult the registry in the player's current
+    /// dimension for rules whose dimension scope includes that dimension; rules
+    /// constructed without an explicit scope remain Overworld-only. Other
+    /// interaction routes are not enforced yet.
     pub fn register_remove_on_interaction_rule(
         self: &Arc<Self>,
         owner: RemoveOnInteractionRuleOwnerId,

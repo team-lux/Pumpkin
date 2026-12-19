@@ -1,9 +1,11 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::item::potion::PotionContents;
-use crate::plugin::{potion_use_denied_in, use_denied_in};
+use crate::plugin::{
+    java_remove_on_interaction_stack_in_slot_from_snapshot, potion_use_denied_in, use_denied_in,
+};
 use pumpkin_inventory::Inventory;
-use pumpkin_inventory::player::player_inventory::SlotSnapshot;
+use pumpkin_inventory::player::player_inventory::{SlotSnapshot, SnapshotSlotRemoval};
 use pumpkin_util::version::JavaMinecraftVersion;
 
 enum PreparedActiveHand {
@@ -35,6 +37,28 @@ impl JavaClient {
 
         let hand_snapshot = inventory.snapshot_hand(hand);
         let hand_slot = hand_snapshot.as_ref().map(SlotSnapshot::slot);
+
+        // Remove a rule-matched stack from the exact entry hand snapshot before
+        // the existing guards, callbacks, statistics, active hand, or effects
+        // run. A changed slot is a conflict that stops the use and resyncs that
+        // exact slot instead of deleting a replacement or consuming stale source.
+        if server.has_remove_on_interaction_rules()
+            && let Some(snapshot) = hand_snapshot.as_ref()
+        {
+            match java_remove_on_interaction_stack_in_slot_from_snapshot(
+                server,
+                player,
+                snapshot,
+                |_| true,
+            ) {
+                SnapshotSlotRemoval::Removed(_) | SnapshotSlotRemoval::Conflict => {
+                    sync_exact_slot(player, snapshot.slot());
+                    return;
+                }
+                SnapshotSlotRemoval::NotMatched => {}
+            }
+        }
+
         let mut item_in_hand = hand_snapshot.as_ref().map_or_else(
             || inventory.get_stack_in_hand(hand),
             |snapshot| snapshot.stack().clone(),
@@ -369,6 +393,27 @@ pub(crate) fn force_hand_slot(player: &Player, hand: Hand) {
         PlayerInventory::OFF_HAND_SLOT
     };
     force_inventory_slot(player, slot_index);
+}
+
+/// Sends the authoritative stack for one exact player inventory slot, including
+/// the matching hand equipment update when that slot is the current main hand
+/// or the off hand.
+///
+/// The supplied slot index is used as supplied and is never resolved from the
+/// selected hotbar slot; the equipment update checks the current selection at
+/// send time.
+pub(crate) fn sync_exact_slot(player: &Player, slot_index: usize) {
+    force_inventory_slot(player, slot_index);
+    let stack = player.inventory.get_slot(slot_index);
+    if slot_index == player.inventory.get_selected_slot() as usize {
+        player
+            .living_entity
+            .send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
+    } else if slot_index == PlayerInventory::OFF_HAND_SLOT {
+        player
+            .living_entity
+            .send_equipment_changes(&[(EquipmentSlot::OFF_HAND, stack)]);
+    }
 }
 
 /// Sends the authoritative stack for one exact player inventory slot as a single

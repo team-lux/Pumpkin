@@ -1,6 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use crate::net::java::play::use_item::force_inventory_slot;
+use crate::net::java::play::use_item::sync_exact_slot;
 use crate::plugin::java_remove_on_interaction_stack_in_slot_from_snapshot;
 use pumpkin_config::BookSizeConfig;
 use pumpkin_inventory::player::player_inventory::SnapshotSlotRemoval;
@@ -125,20 +125,6 @@ fn edit_book_slot(packet: &SEditBook<'_>) -> Option<usize> {
 
 const fn is_writable_book_stack(stack: &ItemStack) -> bool {
     stack.item.id == Item::WRITABLE_BOOK.id
-}
-
-fn sync_exact_slot(player: &Player, slot: usize) {
-    force_inventory_slot(player, slot);
-    let stack = player.inventory().get_slot(slot);
-    if slot == player.inventory().get_selected_slot() as usize {
-        player
-            .living_entity
-            .send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
-    } else if slot == PlayerInventory::OFF_HAND_SLOT {
-        player
-            .living_entity
-            .send_equipment_changes(&[(EquipmentSlot::OFF_HAND, stack)]);
-    }
 }
 
 /// Returns the UTF-8 size of `pages` and the byte budget they are allowed, as Paper computes it.

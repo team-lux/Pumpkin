@@ -22,11 +22,11 @@
 //! older hosts that only provide the canonical `plugin` world reject the opt-in
 //! world. This increment supports the opt-in world for Wasm guests only; native
 //! WIT guests stay on the canonical `plugin` world. The Java writable-book
-//! edit/sign packet route honors the rule's dimension scope in the Java player's
-//! current dimension, so an `overworld` rule applies only in the Overworld and
-//! an `all-dimensions` rule applies in every dimension. Only Java players are
-//! matched; Bedrock and simulated players are never matched. Other routes remain
-//! unchanged.
+//! edit/sign and use-item packet routes honor the rule's dimension scope in the
+//! Java player's current dimension, so an `overworld` rule applies only in the
+//! Overworld and an `all-dimensions` rule applies in every dimension. Only Java
+//! players are matched; Bedrock and simulated players are never matched. Other
+//! routes remain unchanged.
 
 pub use crate::wit::pumpkin::plugin::remove_on_interaction_rules_with_dimension_scope::{
     RemoveOnInteractionRule, RemoveOnInteractionRuleRegistration, RuleDimensionScope, register_rule,

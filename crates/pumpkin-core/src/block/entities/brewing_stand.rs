@@ -532,9 +532,9 @@ impl BrewingStandBlockEntity {
         {
             let rules = server.as_ref().map(|server| server.deny_rules_read());
             let denial_active = Self::brewing_denied_enabled(world)
-                || rules
-                    .as_ref()
-                    .is_some_and(|rules| rules.has_action(DenyActions::BREW));
+                || rules.as_ref().is_some_and(|rules| {
+                    rules.has_action_in_dimension(DenyActions::BREW, &world.dimension)
+                });
             if denial_active
                 && Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).blocked_only
             {
@@ -971,9 +971,9 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 return;
             };
             let rules = server.as_ref().map(|server| server.deny_rules_read());
-            let has_brew_rules = rules
-                .as_ref()
-                .is_some_and(|rules| rules.has_action(DenyActions::BREW));
+            let has_brew_rules = rules.as_ref().is_some_and(|rules| {
+                rules.has_action_in_dimension(DenyActions::BREW, &world.dimension)
+            });
             let started = if has_brew_rules {
                 self.fuel.load(Ordering::Relaxed) > 0
                     && Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).brewable

@@ -378,7 +378,7 @@ impl DenyRuleRegistry {
         self.read().is_empty()
     }
 
-    /// Returns whether any registered rule declares `action`.
+    /// Returns whether any registered rule declares `action` in the Overworld.
     #[must_use]
     pub fn has_action(&self, action: DenyActions) -> bool {
         self.read().has_action(action)
@@ -468,13 +468,20 @@ impl DenyRuleReadGuard<'_> {
         self.inner.rules.is_empty()
     }
 
-    /// Returns whether any registered rule declares `action`.
+    /// Returns whether any registered rule declares `action` in the Overworld.
     #[must_use]
     pub fn has_action(&self, action: DenyActions) -> bool {
+        self.has_action_in_dimension(action, &Dimension::OVERWORLD)
+    }
+
+    /// Returns whether any registered rule declares `action` and applies in
+    /// `dimension`.
+    #[must_use]
+    pub fn has_action_in_dimension(&self, action: DenyActions, dimension: &Dimension) -> bool {
         self.inner
             .rules
             .values()
-            .any(|entry| entry.actions.contains(action))
+            .any(|entry| entry.actions.contains(action) && entry.dimension_scope.matches(dimension))
     }
 
     /// Returns whether the held rules deny `action` for this Java Overworld

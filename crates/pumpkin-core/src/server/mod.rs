@@ -1815,7 +1815,8 @@ impl Server {
         self.deny_rules.unregister(id)
     }
 
-    /// Returns whether any declarative deny rule declares `action`.
+    /// Returns whether any declarative deny rule declares `action` in the
+    /// Overworld scope.
     #[must_use]
     pub(crate) fn has_deny_rule_action(&self, action: DenyActions) -> bool {
         self.deny_rules.has_action(action)

@@ -1,8 +1,10 @@
 //! Runtime-only plugin registrations of declarative remove-on-interaction rules.
 //!
-//! Rules are additive data entries indexed by a canonical vanilla item key and
-//! an optional named vanilla base potion. Each registration is owned by the
-//! plugin store that created it through a [`RemoveOnInteractionRuleOwnerId`]. A
+//! Rules are additive data entries indexed by a canonical vanilla item key,
+//! an optional named vanilla base potion, and a dimension scope. Existing rule
+//! constructors default to the Overworld scope; an explicit scope may instead
+//! cover all dimensions. Each registration is owned by the plugin store that
+//! created it through a [`RemoveOnInteractionRuleOwnerId`]. A
 //! [`RemoveOnInteractionRuleLease`] removes only its own registration on drop;
 //! because plugin store teardown drops retained host resources, it also removes
 //! every rule that store left behind. Nothing here is persisted.
@@ -14,6 +16,9 @@
 //! stack whose `PotionContents` stored type is uninspectable, the lookup is
 //! [`RemoveOnInteractionMatch::Uninspectable`] and the removal helper fails
 //! closed by preserving the stack instead of guessing. Empty stacks never match.
+//! Existing gameplay helpers remain Java Overworld scoped and match only rules
+//! whose dimension scope includes the Overworld; the read guard exposes an
+//! explicit-dimension matcher for later routes.
 //!
 //! The removal helper is scoped to Java players in the Overworld and takes the
 //! exact supplied inventory slot index; it never resolves `selected_slot`, so a
@@ -93,6 +98,7 @@
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
+use pumpkin_data::dimension::Dimension;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
@@ -100,6 +106,7 @@ use pumpkin_inventory::player::player_inventory::{SlotSnapshot, SnapshotSlotRemo
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
+use super::rule_dimension_scope::RuleDimensionScope;
 use crate::entity::player::Player;
 use crate::item::potion::PotionContents;
 use crate::plugin::java_overworld_in_scope;
@@ -149,6 +156,7 @@ pub enum RemoveOnInteractionRuleError {
 pub struct RemoveOnInteractionRule {
     item_key: &'static str,
     base_potion_id: Option<u8>,
+    dimension_scope: RuleDimensionScope,
 }
 
 impl RemoveOnInteractionRule {
@@ -156,10 +164,25 @@ impl RemoveOnInteractionRule {
     ///
     /// The stored item key is the item registry's canonical key; the item and
     /// potion values come from the generated vanilla registries, so an unknown
-    /// item or potion cannot reach this constructor.
+    /// item or potion cannot reach this constructor. The rule keeps the
+    /// Overworld-only dimension scope.
     pub fn new(
         item: &'static Item,
         base_potion: Option<&'static Potion>,
+    ) -> Result<Self, RemoveOnInteractionRuleError> {
+        Self::new_with_dimension_scope(item, base_potion, RuleDimensionScope::OVERWORLD)
+    }
+
+    /// Builds a rule for a vanilla item, optional named vanilla base potion, and
+    /// explicit dimension scope.
+    ///
+    /// The stored item key is the item registry's canonical key; the item and
+    /// potion values come from the generated vanilla registries, so an unknown
+    /// item or potion cannot reach this constructor.
+    pub fn new_with_dimension_scope(
+        item: &'static Item,
+        base_potion: Option<&'static Potion>,
+        dimension_scope: RuleDimensionScope,
     ) -> Result<Self, RemoveOnInteractionRuleError> {
         let item_key = item.registry_key;
         if item_key.is_empty() || item_key.len() > MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN {
@@ -168,6 +191,7 @@ impl RemoveOnInteractionRule {
         Ok(Self {
             item_key,
             base_potion_id: base_potion.map(|potion| potion.id),
+            dimension_scope,
         })
     }
 
@@ -181,6 +205,12 @@ impl RemoveOnInteractionRule {
     #[must_use]
     pub const fn base_potion_id(&self) -> Option<u8> {
         self.base_potion_id
+    }
+
+    /// Returns the dimension scope this rule applies to.
+    #[must_use]
+    pub const fn dimension_scope(&self) -> RuleDimensionScope {
+        self.dimension_scope
     }
 }
 
@@ -206,6 +236,7 @@ struct RuleEntry {
     item_key: &'static str,
     base_potion_id: Option<u8>,
     owner: RemoveOnInteractionRuleOwnerId,
+    dimension_scope: RuleDimensionScope,
 }
 
 #[derive(Default)]
@@ -237,7 +268,8 @@ pub enum RemoveOnInteractionMatch {
 /// Server-owned registry of plugin-declared remove-on-interaction rules.
 ///
 /// The registry is in memory only. The Java Overworld writable-book edit/sign
-/// packet route consults it in this increment; other interaction routes are not
+/// packet route consults it in this increment and matches rules whose dimension
+/// scope includes the Overworld; other interaction routes and dimensions are not
 /// enforced yet.
 #[derive(Default)]
 pub struct RemoveOnInteractionRuleRegistry {
@@ -277,6 +309,7 @@ impl RemoveOnInteractionRuleRegistry {
                 item_key: rule.item_key,
                 base_potion_id: rule.base_potion_id,
                 owner,
+                dimension_scope: rule.dimension_scope,
             },
         );
         let index = inner.by_item.entry(rule.item_key).or_default();
@@ -379,31 +412,64 @@ impl RemoveOnInteractionRuleReadGuard<'_> {
         self.inner.rules.is_empty()
     }
 
-    fn match_stack(&self, stack: &ItemStack) -> RemoveOnInteractionMatch {
+    /// Matches one stack against registered rules whose dimension scope includes
+    /// `dimension`.
+    ///
+    /// Empty stacks never match. A rule without a base potion matches any stack
+    /// with the exact item key; a rule naming a base potion matches only that
+    /// effective named vanilla potion id. When a named-potion rule that applies
+    /// to `dimension` exists for the item but the stack's potion contents cannot
+    /// be inspected, the result is [`RemoveOnInteractionMatch::Uninspectable`],
+    /// so destructive callers preserve the stack instead of guessing. The guard
+    /// must not be held across plugin callbacks or client synchronization.
+    #[must_use]
+    pub fn match_stack_in_dimension(
+        &self,
+        stack: &ItemStack,
+        dimension: &Dimension,
+    ) -> RemoveOnInteractionMatch {
         if stack.is_empty() {
             return RemoveOnInteractionMatch::NoMatch;
         }
         let Some(index) = self.inner.by_item.get(stack.item.registry_key) else {
             return RemoveOnInteractionMatch::NoMatch;
         };
-        if !index.any_potion.is_empty() {
+        if self.ids_match_dimension(&index.any_potion, dimension) {
             return RemoveOnInteractionMatch::Match;
         }
         if let Some(base_potion_id) = PotionContents::base_potion_id(stack) {
             return if index
                 .by_potion
                 .get(&base_potion_id)
-                .is_some_and(|ids| !ids.is_empty())
+                .is_some_and(|ids| self.ids_match_dimension(ids, dimension))
             {
                 RemoveOnInteractionMatch::Match
             } else {
                 RemoveOnInteractionMatch::NoMatch
             };
         }
-        if !index.by_potion.is_empty() && PotionContents::has_uninspectable_potion_contents(stack) {
+        if index
+            .by_potion
+            .values()
+            .any(|ids| self.ids_match_dimension(ids, dimension))
+            && PotionContents::has_uninspectable_potion_contents(stack)
+        {
             return RemoveOnInteractionMatch::Uninspectable;
         }
         RemoveOnInteractionMatch::NoMatch
+    }
+
+    fn ids_match_dimension(
+        &self,
+        ids: &FxHashSet<RemoveOnInteractionRuleRegistrationId>,
+        dimension: &Dimension,
+    ) -> bool {
+        ids.iter().any(|id| {
+            self.inner
+                .rules
+                .get(id)
+                .is_some_and(|entry| entry.dimension_scope.matches(dimension))
+        })
     }
 }
 
@@ -444,11 +510,12 @@ impl Drop for RemoveOnInteractionRuleLease {
 /// Matches one stack against registered remove-on-interaction rules while the
 /// caller holds the registry read guard.
 ///
-/// Only Java Overworld players are in scope; other players never match. Empty
-/// stacks never match. A rule without a base potion matches any stack with the
-/// exact item key; a rule naming a base potion matches only that effective named
-/// vanilla potion id. When named-potion rules exist for the item but the stack's
-/// potion contents cannot be inspected, the result is
+/// Only Java Overworld players and rules whose dimension scope includes the
+/// Overworld match; other players or dimension scopes never match. Empty stacks
+/// never match. A rule without a base potion matches any stack with the exact
+/// item key; a rule naming a base potion matches only that effective named
+/// vanilla potion id. When named-potion rules exist for the item in this scope
+/// but the stack's potion contents cannot be inspected, the result is
 /// [`RemoveOnInteractionMatch::Uninspectable`], so destructive callers preserve
 /// the stack instead of guessing. The guard must not be held across plugin
 /// callbacks or client synchronization.
@@ -461,15 +528,16 @@ pub fn remove_on_interaction_match_in(
     if !java_overworld_in_scope(player) {
         return RemoveOnInteractionMatch::NoMatch;
     }
-    rules.match_stack(stack)
+    rules.match_stack_in_dimension(stack, &Dimension::OVERWORLD)
 }
 
 /// Returns the point-in-time remove-on-interaction match for this Java Overworld
 /// player and stack.
 ///
-/// The registry read lock is released before returning. This does not remove or
-/// mutate anything; use [`java_overworld_remove_on_interaction_stack_in_slot`]
-/// for the exact-slot atomic removal.
+/// Only rules whose dimension scope includes the Overworld match. The registry
+/// read lock is released before returning. This does not remove or mutate
+/// anything; use [`java_overworld_remove_on_interaction_stack_in_slot`] for the
+/// exact-slot atomic removal.
 #[must_use]
 pub fn java_overworld_remove_on_interaction_match(
     server: &Server,
@@ -480,13 +548,14 @@ pub fn java_overworld_remove_on_interaction_match(
         return RemoveOnInteractionMatch::NoMatch;
     }
     let rules = server.remove_on_interaction_rules_read();
-    rules.match_stack(stack)
+    rules.match_stack_in_dimension(stack, &Dimension::OVERWORLD)
 }
 
 /// Atomically inspects and removes the stack in the exact supplied inventory
 /// slot when a registered rule matches it.
 ///
-/// Scope is Java players in the Overworld; other players are left unchanged.
+/// Scope is Java players in the Overworld and rules whose dimension scope
+/// includes the Overworld; other players and scopes are left unchanged.
 /// `slot_index` is an exact player inventory slot (main inventory or equipment),
 /// never a selected-slot lookup, so a concurrent selected-slot change cannot
 /// redirect the removal. The registry read guard is taken first and then the

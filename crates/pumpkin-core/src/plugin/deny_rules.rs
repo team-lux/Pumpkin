@@ -1,11 +1,13 @@
 //! Runtime-only plugin registrations of declarative item deny rules.
 //!
-//! Rules are additive data entries indexed by a canonical vanilla item key and
-//! an optional named vanilla base potion. Each registration is owned by the
-//! plugin store that created it through a [`DenyRuleOwnerId`]. A
-//! [`DenyRuleLease`] removes only its own registration on drop; because plugin
-//! store teardown drops retained host resources, it also removes every rule that
-//! store left behind. Nothing here is persisted.
+//! Rules are additive data entries indexed by a canonical vanilla item key,
+//! an optional named vanilla base potion, and a dimension scope. Existing rule
+//! constructors default to the Overworld scope; an explicit scope may instead
+//! cover all dimensions. Each registration is owned by the plugin store that
+//! created it through a [`DenyRuleOwnerId`]. A [`DenyRuleLease`] removes only
+//! its own registration on drop; because plugin store teardown drops retained
+//! host resources, it also removes every rule that store left behind. Nothing
+//! here is persisted.
 //!
 //! [`DenyActions::BREW`] is enforced by the Overworld brewing stand output guard,
 //! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard,
@@ -35,7 +37,10 @@
 //! Each `USE` decision is evaluated at one point in time and drops the guard
 //! before side effects or plugin callbacks; a rule registered afterward may
 //! apply to a later check or the next action. No deny-rule read guard is held
-//! across plugin callbacks.
+//! across plugin callbacks. Existing gameplay guards remain Java Overworld
+//! scoped and consult only rules whose dimension scope includes the Overworld;
+//! scope-aware registry helpers accept another explicit dimension for later
+//! routes.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -47,6 +52,7 @@ use pumpkin_data::potion::Potion;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
+use super::rule_dimension_scope::RuleDimensionScope;
 use crate::entity::player::Player;
 use crate::item::carried::CarriedItemMatch;
 use crate::item::potion::PotionContents;
@@ -131,6 +137,7 @@ pub struct DenyRule {
     item_key: &'static str,
     base_potion_id: Option<u8>,
     actions: DenyActions,
+    dimension_scope: RuleDimensionScope,
 }
 
 impl DenyRule {
@@ -139,11 +146,27 @@ impl DenyRule {
     /// The action set must not be empty. The stored item key is the item
     /// registry's canonical key; the item and potion values come from the
     /// generated vanilla registries, so an unknown item or potion cannot reach
-    /// this constructor.
+    /// this constructor. The rule keeps the Overworld-only dimension scope.
     pub fn new(
         item: &'static Item,
         base_potion: Option<&'static Potion>,
         actions: DenyActions,
+    ) -> Result<Self, DenyRuleError> {
+        Self::new_with_dimension_scope(item, base_potion, actions, RuleDimensionScope::OVERWORLD)
+    }
+
+    /// Builds a rule for a vanilla item, optional named vanilla base potion, and
+    /// explicit dimension scope.
+    ///
+    /// The action set must not be empty. The stored item key is the item
+    /// registry's canonical key; the item and potion values come from the
+    /// generated vanilla registries, so an unknown item or potion cannot reach
+    /// this constructor.
+    pub fn new_with_dimension_scope(
+        item: &'static Item,
+        base_potion: Option<&'static Potion>,
+        actions: DenyActions,
+        dimension_scope: RuleDimensionScope,
     ) -> Result<Self, DenyRuleError> {
         let item_key = item.registry_key;
         if item_key.is_empty() || item_key.len() > MAX_DENY_RULE_ITEM_KEY_LEN {
@@ -156,6 +179,7 @@ impl DenyRule {
             item_key,
             base_potion_id: base_potion.map(|potion| potion.id),
             actions,
+            dimension_scope,
         })
     }
 
@@ -175,6 +199,12 @@ impl DenyRule {
     #[must_use]
     pub const fn actions(&self) -> DenyActions {
         self.actions
+    }
+
+    /// Returns the dimension scope this rule applies to.
+    #[must_use]
+    pub const fn dimension_scope(&self) -> RuleDimensionScope {
+        self.dimension_scope
     }
 }
 
@@ -201,6 +231,7 @@ struct RuleEntry {
     base_potion_id: Option<u8>,
     owner: DenyRuleOwnerId,
     actions: DenyActions,
+    dimension_scope: RuleDimensionScope,
 }
 
 #[derive(Default)]
@@ -223,8 +254,9 @@ struct Inner {
 /// the Java Overworld player crafting output guard, direct Java Overworld player
 /// pickup, Java Overworld login carried-item cleanup, the Java Overworld
 /// entry/post-consume item-use guard, and the potion-only post-interact,
-/// active-drink, throw, and water-to-mud guards consult it; other action labels
-/// and item-use routes are not enforced.
+/// active-drink, throw, and water-to-mud guards consult it; these guards match
+/// rules whose dimension scope includes the Overworld. Other action labels,
+/// item-use routes, and dimensions are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -261,6 +293,7 @@ impl DenyRuleRegistry {
                 base_potion_id: rule.base_potion_id,
                 owner,
                 actions: rule.actions,
+                dimension_scope: rule.dimension_scope,
             },
         );
         let index = inner.by_item.entry(rule.item_key).or_default();
@@ -352,42 +385,58 @@ impl DenyRuleRegistry {
     }
 
     /// Returns the union of declared action labels for every rule indexed by
-    /// `item_key`, across all base potion constraints.
+    /// `item_key`, across all base potion constraints, whose dimension scope
+    /// includes the Overworld.
     ///
     /// `item_key` accepts the same plain or `minecraft:`-prefixed form as
     /// [`Self::actions_for`].
     #[must_use]
     pub fn item_actions(&self, item_key: &str) -> DenyActions {
-        let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
-        let inner = self.lock_read();
-        let Some(index) = inner.by_item.get(item_key) else {
-            return DenyActions::empty();
-        };
-        let mut actions = DenyActions::empty();
-        for id in &index.any_potion {
-            if let Some(entry) = inner.rules.get(id) {
-                actions |= entry.actions;
-            }
-        }
-        for ids in index.by_potion.values() {
-            for id in ids {
-                if let Some(entry) = inner.rules.get(id) {
-                    actions |= entry.actions;
-                }
-            }
-        }
-        actions
+        self.item_actions_in_dimension(item_key, &Dimension::OVERWORLD)
     }
 
-    /// Returns the union of declared action labels matching the item and base potion.
+    /// Returns the union of declared action labels for every rule indexed by
+    /// `item_key`, across all base potion constraints, whose dimension scope
+    /// includes `dimension`.
+    ///
+    /// `item_key` accepts the same plain or `minecraft:`-prefixed form as
+    /// [`Self::actions_for_in_dimension`].
+    #[must_use]
+    pub fn item_actions_in_dimension(&self, item_key: &str, dimension: &Dimension) -> DenyActions {
+        self.read().item_actions_in_dimension(item_key, dimension)
+    }
+
+    /// Returns the union of declared action labels matching the item and base
+    /// potion in the Overworld.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id.
+    /// named vanilla potion id. Only rules whose dimension scope includes the
+    /// Overworld match; use [`Self::actions_for_in_dimension`] for another
+    /// explicit dimension.
     #[must_use]
     pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
-        self.read().actions_for(item_key, base_potion_id)
+        self.actions_for_in_dimension(item_key, base_potion_id, &Dimension::OVERWORLD)
+    }
+
+    /// Returns the union of declared action labels matching the item, base
+    /// potion, and explicit dimension.
+    ///
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing. A rule without
+    /// a base potion matches any base potion; a rule naming one matches only that
+    /// named vanilla potion id. Only rules whose dimension scope includes
+    /// `dimension` match.
+    #[must_use]
+    pub fn actions_for_in_dimension(
+        &self,
+        item_key: &str,
+        base_potion_id: Option<u8>,
+        dimension: &Dimension,
+    ) -> DenyActions {
+        self.read()
+            .actions_for_in_dimension(item_key, base_potion_id, dimension)
     }
 
     fn lock_write(&self) -> RwLockWriteGuard<'_, Inner> {
@@ -434,7 +483,8 @@ impl DenyRuleReadGuard<'_> {
     /// Keep this guard alive across a callback-free transfer when the decision
     /// and mutation must not be split; drop it before any plugin callback or
     /// side effect. A `USE` decision is evaluated at one point in time and drops
-    /// the guard before its side effects.
+    /// the guard before its side effects. Only rules whose dimension scope
+    /// includes the Overworld match.
     #[must_use]
     pub fn java_overworld_action_denied(
         &self,
@@ -446,18 +496,67 @@ impl DenyRuleReadGuard<'_> {
             return false;
         }
         let base_potion_id = PotionContents::base_potion_id(stack);
-        self.actions_for(stack.item.registry_key, base_potion_id)
-            .contains(action)
+        self.actions_for_in_dimension(
+            stack.item.registry_key,
+            base_potion_id,
+            &Dimension::OVERWORLD,
+        )
+        .contains(action)
     }
 
-    /// Returns the union of declared action labels matching the item and base potion.
+    /// Returns the union of declared action labels for every rule indexed by
+    /// `item_key`, across all base potion constraints, whose dimension scope
+    /// includes `dimension`.
+    ///
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing.
+    #[must_use]
+    pub fn item_actions_in_dimension(&self, item_key: &str, dimension: &Dimension) -> DenyActions {
+        let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
+        let Some(index) = self.inner.by_item.get(item_key) else {
+            return DenyActions::empty();
+        };
+        let mut actions = DenyActions::empty();
+        for id in &index.any_potion {
+            actions |= self.rule_actions_in_dimension(id, dimension);
+        }
+        for ids in index.by_potion.values() {
+            for id in ids {
+                actions |= self.rule_actions_in_dimension(id, dimension);
+            }
+        }
+        actions
+    }
+
+    /// Returns the union of declared action labels matching the item and base
+    /// potion in the Overworld.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id.
+    /// named vanilla potion id. Only rules whose dimension scope includes the
+    /// Overworld match; use [`Self::actions_for_in_dimension`] for another
+    /// explicit dimension.
     #[must_use]
     pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
+        self.actions_for_in_dimension(item_key, base_potion_id, &Dimension::OVERWORLD)
+    }
+
+    /// Returns the union of declared action labels matching the item, base
+    /// potion, and explicit dimension.
+    ///
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing. A rule without
+    /// a base potion matches any base potion; a rule naming one matches only that
+    /// named vanilla potion id. Only rules whose dimension scope includes
+    /// `dimension` match.
+    #[must_use]
+    pub fn actions_for_in_dimension(
+        &self,
+        item_key: &str,
+        base_potion_id: Option<u8>,
+        dimension: &Dimension,
+    ) -> DenyActions {
         // Mirror the single optional namespace prefix stripped by
         // `Item::from_registry_key` during registration, without allocating.
         let item_key = item_key.strip_prefix("minecraft:").unwrap_or(item_key);
@@ -466,20 +565,28 @@ impl DenyRuleReadGuard<'_> {
         };
         let mut actions = DenyActions::empty();
         for id in &index.any_potion {
-            if let Some(entry) = self.inner.rules.get(id) {
-                actions |= entry.actions;
-            }
+            actions |= self.rule_actions_in_dimension(id, dimension);
         }
         if let Some(potion_id) = base_potion_id
             && let Some(ids) = index.by_potion.get(&potion_id)
         {
             for id in ids {
-                if let Some(entry) = self.inner.rules.get(id) {
-                    actions |= entry.actions;
-                }
+                actions |= self.rule_actions_in_dimension(id, dimension);
             }
         }
         actions
+    }
+
+    fn rule_actions_in_dimension(
+        &self,
+        id: &DenyRuleRegistrationId,
+        dimension: &Dimension,
+    ) -> DenyActions {
+        self.inner
+            .rules
+            .get(id)
+            .filter(|entry| entry.dimension_scope.matches(dimension))
+            .map_or_else(DenyActions::empty, |entry| entry.actions)
     }
 }
 
@@ -520,10 +627,11 @@ impl Drop for DenyRuleLease {
 /// Matches one carried stack against registered [`DenyActions::LOGIN_CLEANUP`]
 /// rules without running a guest callback.
 ///
-/// A rule without a base potion matches the item key alone. A rule naming a
-/// vanilla base potion matches only the stack's effective named potion id; when
-/// that potion entry exists but its stored type cannot be inspected, the result
-/// is [`CarriedItemMatch::Uninspectable`] if a named-potion rule could apply, so
+/// Only rules whose dimension scope includes the Overworld match. A rule without
+/// a base potion matches the item key alone. A rule naming a vanilla base potion
+/// matches only the stack's effective named potion id; when that potion entry
+/// exists but its stored type cannot be inspected, the result is
+/// [`CarriedItemMatch::Uninspectable`] if a named-potion rule could apply, so
 /// cleanup preserves and reports the stack instead of guessing. Empty stacks
 /// never match.
 #[must_use]
@@ -567,10 +675,11 @@ pub fn java_overworld_in_scope(player: &Player) -> bool {
 
 /// Returns whether a registered rule denies `action` for this player and stack.
 ///
-/// Only Java players in the Overworld are in scope; Bedrock, simulated, and
-/// other-dimension players are never denied by declarative rules. Empty stacks
-/// do not match. A rule without a base potion matches any contents; a rule
-/// naming a base potion matches only that effective named vanilla potion id.
+/// Only Java players in the Overworld and rules whose dimension scope includes
+/// the Overworld are in scope; Bedrock, simulated, other-dimension players, and
+/// rules scoped to other dimensions are never denied here. Empty stacks do not
+/// match. A rule without a base potion matches any contents; a rule naming a
+/// base potion matches only that effective named vanilla potion id.
 pub fn java_overworld_action_denied(
     server: &Server,
     player: &Player,

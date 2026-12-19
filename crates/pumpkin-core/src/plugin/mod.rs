@@ -35,6 +35,7 @@ pub mod mailbox;
 pub mod permissions;
 mod reloading;
 mod remove_on_interaction_rules;
+mod rule_dimension_scope;
 mod unload;
 
 pub use deny_rules::{
@@ -67,6 +68,7 @@ pub use remove_on_interaction_rules::{
     java_overworld_remove_on_interaction_stack_in_slot_from_snapshot,
     remove_on_interaction_match_in,
 };
+pub use rule_dimension_scope::RuleDimensionScope;
 use unload::{UnloadGuard, release_library};
 
 use crate::{

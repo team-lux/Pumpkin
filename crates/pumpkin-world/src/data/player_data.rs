@@ -1,9 +1,13 @@
 use pumpkin_nbt::compound::NbtCompound;
 use std::fs::{File, create_dir_all};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use tracing::{debug, error};
 use uuid::Uuid;
+
+mod shared;
+pub use shared::SharedSlot;
 
 /// Manages the storage and retrieval of player data from disk and memory cache.
 ///
@@ -14,6 +18,7 @@ pub struct PlayerDataStorage {
     data_path: PathBuf,
     /// Whether player data saving is enabled
     save_enabled: bool,
+    recovery_pending: RwLock<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +29,8 @@ pub enum PlayerDataError {
     Nbt(String),
     #[error("player data replaced but directory sync failed: {0}")]
     DirectorySync(#[source] io::Error),
+    #[error("shared transfer published but durability unconfirmed: {0}")]
+    Published(#[source] Box<Self>),
 }
 
 impl PlayerDataStorage {
@@ -42,6 +49,7 @@ impl PlayerDataStorage {
         Self {
             data_path: path,
             save_enabled: enabled,
+            recovery_pending: RwLock::new(true),
         }
     }
 
@@ -83,27 +91,28 @@ impl PlayerDataStorage {
             return Ok((false, NbtCompound::new()));
         }
 
-        // If not in cache, load from disk
+        let _guard = self.ready()?;
         let path = self.get_player_data_path(uuid);
-        let file = match File::open(&path) {
+        let data = Self::read_data(&path)?;
+        Ok((data.is_some(), data.unwrap_or_default()))
+    }
+
+    fn read_data(path: &Path) -> Result<Option<NbtCompound>, PlayerDataError> {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                debug!("No player data file found for {uuid}");
-                return Ok((false, NbtCompound::new()));
+                return Ok(None);
             }
             Err(e) => {
-                error!("Failed to open player data file for {uuid}: {e}");
+                error!("Failed to open {}: {e}", path.display());
                 return Err(PlayerDataError::Io(e));
             }
         };
 
         match pumpkin_nbt::nbt_compress::read_gzip_compound_tag(file) {
-            Ok(nbt) => {
-                debug!("Loaded player data for {uuid} from disk");
-                Ok((true, nbt))
-            }
+            Ok(nbt) => Ok(Some(nbt)),
             Err(e) => {
-                error!("Failed to read player data for {uuid}: {e}");
+                error!("Failed to read {}: {e}", path.display());
                 Err(PlayerDataError::Nbt(e.to_string()))
             }
         }
@@ -128,26 +137,26 @@ impl PlayerDataStorage {
             return Ok(());
         }
 
-        let path = self.get_player_data_path(uuid);
+        let _guard = self.ready()?;
+        create_dir_all(&self.data_path)?;
+        self.replace(&self.get_player_data_path(uuid), data)?;
+        debug!("Saved player data for {uuid} to disk");
+        Ok(())
+    }
 
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent()
-            && let Err(e) = create_dir_all(parent)
-        {
-            error!("Failed to create player data directory for {uuid}: {e}");
-            return Err(PlayerDataError::Io(e));
-        }
-
+    fn replace(&self, path: &Path, data: NbtCompound) -> Result<(), PlayerDataError> {
         let mut pending = tempfile::NamedTempFile::new_in(&self.data_path)?;
         pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, &mut pending)
             .map_err(|e| PlayerDataError::Nbt(e.to_string()))?;
         pending.as_file().sync_all()?;
         pending.persist(path).map_err(|e| e.error)?;
+        self.sync_directory()
+            .map_err(PlayerDataError::DirectorySync)
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
         #[cfg(unix)]
-        File::open(&self.data_path)
-            .and_then(|dir| dir.sync_all())
-            .map_err(PlayerDataError::DirectorySync)?;
-        debug!("Saved player data for {uuid} to disk");
+        File::open(&self.data_path)?.sync_all()?;
         Ok(())
     }
 }

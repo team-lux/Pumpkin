@@ -8,8 +8,9 @@
 //! exact item key; a named-potion rule matches only that effective named vanilla
 //! base potion id; custom-effect contents without a named potion id do not
 //! match; and a named-potion rule that could apply to a stack with uninspectable
-//! stored potion contents fails closed, preserving the stack instead of
-//! guessing. Empty stacks never match.
+//! stored potion contents preserves the stack rather than guessing or deleting
+//! it, so the covered routes proceed with the interaction as if no rule
+//! matched. Empty stacks never match.
 //!
 //! In this increment two Java packet routes consult this registry in the Java
 //! player's current dimension: the writable-book edit/sign route and the
@@ -36,9 +37,9 @@
 //! rule matches, existing behavior proceeds as before, with the edit/sign
 //! replacement committed only while the pre-event slot snapshot's storage
 //! identity, generation, and stack remain unchanged under the slot lock, so a
-//! plugin callback's inventory change is never overwritten. Other interaction
-//! routes are not covered, and no inventory scan or host-side item list is used.
-//! The returned host resource owns one registration; dropping the guest handle
+//! plugin callback's inventory change is never overwritten. No inventory scan or
+//! host-side item list is used. The returned host resource owns one
+//! registration; dropping the guest handle
 //! deletes the resource and drops its lease, and plugin store teardown drops
 //! retained handles too. The separate
 //! `remove-on-interaction-rules-with-dimension-scope` interface in the opt-in

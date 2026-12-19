@@ -14,9 +14,10 @@
 //! vanilla base potion is that potion. Custom-effect contents without a named
 //! potion id do not match a named rule. If a named-potion rule that applies in
 //! the checked dimension could apply to a stack whose `PotionContents` stored
-//! type is uninspectable, the lookup is [`RemoveOnInteractionMatch::Uninspectable`]
-//! and destructive helpers fail closed by preserving the stack instead of
-//! guessing. Empty stacks never match.
+//! type is uninspectable, the lookup is [`RemoveOnInteractionMatch::Uninspectable`].
+//! Destructive helpers preserve the stack instead of guessing, and covered
+//! routes treat the result as no matching removal so the interaction proceeds.
+//! Empty stacks never match.
 //!
 //! The Java current-dimension helpers and the writable-book and use-item packet
 //! routes evaluate each rule's dimension scope in the Java player's current
@@ -28,7 +29,7 @@
 //! [`remove_on_interaction_match_in`] helpers remain Java Overworld scoped and
 //! match only rules whose dimension scope includes the Overworld; the read guard
 //! and the current-dimension helpers evaluate explicit rule dimension scopes
-//! rather than only the Overworld. No other interaction routes are covered.
+//! rather than only the Overworld.
 //!
 //! The removal helpers are scoped to Java players and take the exact supplied
 //! inventory slot index; they never resolve `selected_slot`, so a concurrent
@@ -79,9 +80,11 @@
 //! replaced with an empty stack, discarding all stack data including bundle
 //! contents, and any active hand use owned by that exact removed snapshot state
 //! is cancelled atomically with the removal. A named-potion candidate whose
-//! stack contents cannot be inspected preserves the stack instead of guessing
-//! or deleting it. When no rule matches, existing guards, callbacks, statistics,
-//! preparation, and effects proceed as before. Both routes verify the snapshot's
+//! stack contents cannot be inspected is treated as no matching removal: the
+//! stack is preserved rather than guessed at or deleted, and the interaction
+//! proceeds through the existing guards, callbacks, statistics, preparation,
+//! and effects as if no rule matched. When no rule matches, those existing
+//! steps proceed as before. Both routes verify the snapshot's
 //! storage identity, equipment mapping, mutation generation, and stack contents
 //! under the same slot lock as the rule match and removal, run no guest callback
 //! and perform no client synchronization under those locks, and never scan the
@@ -90,9 +93,6 @@
 //! Mid-use behavior is otherwise unchanged: a matched stack installed by a
 //! consume or interact callback during the same use-item handling is not removed
 //! mid-packet, and stored active-item clones or ticks are not canceled globally.
-//! Other interaction routes (use-on-block, entity interact and attack, digging,
-//! swings, inventory UI actions, dropping, pickup, crafting, and signs) are not
-//! covered by this increment.
 //!
 //! Active-use coverage in this increment: Java player uses started from exact
 //! hand snapshots (consume/shield/kinetic item-use preparation and bow, bundle,
@@ -303,7 +303,8 @@ pub enum RemoveOnInteractionMatch {
     /// A registered rule matches the stack.
     Match,
     /// A named-potion rule could match, but the stack's potion contents cannot
-    /// be inspected, so removal fails closed and preserves the stack.
+    /// be inspected; destructive helpers preserve the stack, and covered routes
+    /// treat it as no matching removal so the interaction proceeds.
     Uninspectable,
 }
 
@@ -312,8 +313,7 @@ pub enum RemoveOnInteractionMatch {
 /// The registry is in memory only. The Java writable-book edit/sign and use-item
 /// packet routes consult it in the player's current world dimension and match
 /// rules whose dimension scope includes that dimension; rules constructed
-/// without an explicit scope remain Overworld-only. Other interaction routes are
-/// not enforced yet.
+/// without an explicit scope remain Overworld-only.
 #[derive(Default)]
 pub struct RemoveOnInteractionRuleRegistry {
     inner: RwLock<Inner>,
@@ -463,8 +463,10 @@ impl RemoveOnInteractionRuleReadGuard<'_> {
     /// effective named vanilla potion id. When a named-potion rule that applies
     /// to `dimension` exists for the item but the stack's potion contents cannot
     /// be inspected, the result is [`RemoveOnInteractionMatch::Uninspectable`],
-    /// so destructive callers preserve the stack instead of guessing. The guard
-    /// must not be held across plugin callbacks or client synchronization.
+    /// so destructive callers preserve the stack instead of guessing and
+    /// covered routes treat it as no matching removal so the interaction
+    /// proceeds. The guard must not be held across plugin callbacks or client
+    /// synchronization.
     #[must_use]
     pub fn match_stack_in_dimension(
         &self,
@@ -560,8 +562,9 @@ impl Drop for RemoveOnInteractionRuleLease {
 /// vanilla potion id. When named-potion rules that apply to the Overworld exist
 /// for the item but the stack's potion contents cannot be inspected, the result
 /// is [`RemoveOnInteractionMatch::Uninspectable`], so destructive callers
-/// preserve the stack instead of guessing. The guard must not be held across
-/// plugin callbacks or client synchronization.
+/// preserve the stack instead of guessing and covered routes treat it as no
+/// matching removal so the interaction proceeds. The guard must not be held
+/// across plugin callbacks or client synchronization.
 ///
 /// This legacy helper remains Java Overworld scoped; use
 /// [`remove_on_interaction_match_in_player_dimension`] for the Java player's
@@ -589,8 +592,9 @@ pub fn remove_on_interaction_match_in(
 /// vanilla potion id. When named-potion rules that apply in the player's current
 /// dimension exist for the item but the stack's potion contents cannot be
 /// inspected, the result is [`RemoveOnInteractionMatch::Uninspectable`], so
-/// destructive callers preserve the stack instead of guessing. The guard must
-/// not be held across plugin callbacks or client synchronization.
+/// destructive callers preserve the stack instead of guessing and covered
+/// routes treat it as no matching removal so the interaction proceeds. The
+/// guard must not be held across plugin callbacks or client synchronization.
 #[must_use]
 pub fn remove_on_interaction_match_in_player_dimension(
     rules: &RemoveOnInteractionRuleReadGuard<'_>,
@@ -660,8 +664,9 @@ pub fn java_remove_on_interaction_match(
 /// the slot is replaced with an empty stack, discarding the entire stack data
 /// including any bundle contents; unrelated slots are untouched. An empty slot,
 /// unknown slot, no match, or an uninspectable named-potion candidate is left
-/// unchanged. No guest callback and no client synchronization runs under these
-/// locks; the caller must synchronize the exact slot afterwards if needed.
+/// unchanged, so callers treat it as no matching removal and proceed. No guest
+/// callback and no client synchronization runs under these locks; the caller
+/// must synchronize the exact slot afterwards if needed.
 ///
 /// This legacy helper remains Java Overworld scoped; use
 /// [`java_remove_on_interaction_stack_in_slot`] for the player's current
@@ -698,9 +703,10 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
 /// definite match the slot is replaced with an empty stack, discarding the
 /// entire stack data including any bundle contents; unrelated slots are
 /// untouched. An empty slot, unknown slot, no match, or an uninspectable
-/// named-potion candidate is left unchanged. No guest callback and no client
-/// synchronization runs under these locks; the caller must synchronize the exact
-/// slot afterwards if needed.
+/// named-potion candidate is left unchanged, so callers treat it as no matching
+/// removal and proceed. No guest callback and no client synchronization runs
+/// under these locks; the caller must synchronize the exact slot afterwards if
+/// needed.
 #[must_use]
 pub fn java_remove_on_interaction_stack_in_slot(
     server: &Server,

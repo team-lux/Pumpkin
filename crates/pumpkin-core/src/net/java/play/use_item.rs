@@ -400,20 +400,28 @@ pub(crate) fn force_hand_slot(player: &Player, hand: Hand) {
 /// or the off hand.
 ///
 /// The supplied slot index is used as supplied and is never resolved from the
-/// selected hotbar slot; the equipment update checks the current selection at
-/// send time.
+/// selected hotbar slot. The main-hand equipment update holds the selection
+/// lock from the selected-slot check through equipment attribute application
+/// and packet send, so a concurrent selection change cannot apply the wrong
+/// stack's modifiers; `send_equipment_changes` runs no guest callback. The
+/// off-hand update is independent of selection.
 pub(crate) fn sync_exact_slot(player: &Player, slot_index: usize) {
     force_inventory_slot(player, slot_index);
-    let stack = player.inventory.get_slot(slot_index);
-    if slot_index == player.inventory.get_selected_slot() as usize {
-        player
-            .living_entity
-            .send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
-    } else if slot_index == PlayerInventory::OFF_HAND_SLOT {
+    if slot_index == PlayerInventory::OFF_HAND_SLOT {
+        let stack = player.inventory.get_slot(slot_index);
         player
             .living_entity
             .send_equipment_changes(&[(EquipmentSlot::OFF_HAND, stack)]);
+        return;
     }
+    let _ = player
+        .inventory
+        .with_selected_hotbar_slot(slot_index, |_selection_generation| {
+            let stack = player.inventory.get_slot(slot_index);
+            player
+                .living_entity
+                .send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, stack)]);
+        });
 }
 
 /// Sends the authoritative stack for one exact player inventory slot as a single

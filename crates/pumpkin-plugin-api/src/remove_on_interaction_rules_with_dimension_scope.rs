@@ -25,8 +25,7 @@
 //! edit/sign and use-item packet routes honor the rule's dimension scope in the
 //! Java player's current dimension, so an `overworld` rule applies only in the
 //! Overworld and an `all-dimensions` rule applies in every dimension. Only Java
-//! players are matched; Bedrock and simulated players are never matched. Other
-//! routes remain unchanged.
+//! players are matched; Bedrock and simulated players are never matched.
 
 pub use crate::wit::pumpkin::plugin::remove_on_interaction_rules_with_dimension_scope::{
     RemoveOnInteractionRule, RemoveOnInteractionRuleRegistration, RuleDimensionScope, register_rule,

@@ -34,8 +34,8 @@
 //! (discarding all stack data, including bundle contents), with no guest
 //! callback or client synchronization under the registry, active-use, or
 //! inventory locks; only that exact slot is synchronized afterwards. No
-//! inventory scan or host-side item list is involved. Other interaction routes
-//! are not covered. When no rule matches, existing behavior proceeds as before,
+//! inventory scan or host-side item list is involved. When no rule matches,
+//! existing behavior proceeds as before,
 //! with the edit/sign replacement committed only while the pre-event slot
 //! snapshot's storage identity, generation, and stack remain unchanged under the
 //! slot lock so callback changes are never overwritten.
@@ -45,8 +45,9 @@
 //! potion matches only a stack whose effective named vanilla base potion is that
 //! potion (custom-effect contents without a named potion id do not match). If a
 //! named-potion rule that applies in the player's current dimension could apply
-//! to a stack whose stored potion contents cannot be inspected, matching fails
-//! closed and preserves the stack instead of guessing. Empty stacks never match.
+//! to a stack whose stored potion contents cannot be inspected, the stack is
+//! preserved rather than guessed at or deleted, and the covered routes proceed
+//! with the interaction as if no rule matched. Empty stacks never match.
 //!
 //! The item key must be a known vanilla item key of at most 128 UTF-8 bytes
 //! (plain or `minecraft:`-prefixed); unknown items are rejected. Each plugin

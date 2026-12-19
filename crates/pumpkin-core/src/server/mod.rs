@@ -130,7 +130,7 @@ pub struct Server {
     /// writable-book edit/sign and use-item packet routes consult them in the
     /// player's current dimension for rules whose dimension scope includes that
     /// dimension; rules constructed without an explicit scope remain
-    /// Overworld-only. Other interaction routes are not enforced.
+    /// Overworld-only.
     remove_on_interaction_rules: RemoveOnInteractionRuleRegistry,
 
     /// Permission manager for the server.
@@ -1863,8 +1863,7 @@ impl Server {
     /// or when the server is dropped. The Java writable-book edit/sign and
     /// use-item packet routes consult the registry in the player's current
     /// dimension for rules whose dimension scope includes that dimension; rules
-    /// constructed without an explicit scope remain Overworld-only. Other
-    /// interaction routes are not enforced yet.
+    /// constructed without an explicit scope remain Overworld-only.
     pub fn register_remove_on_interaction_rule(
         self: &Arc<Self>,
         owner: RemoveOnInteractionRuleOwnerId,

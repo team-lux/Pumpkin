@@ -95,9 +95,8 @@ interface deny-rules-with-dimension-scope {
 /// scope in the Java player's current dimension, so an `overworld` rule applies
 /// only in the Overworld and an `all-dimensions` rule applies in every
 /// dimension. Only Java players are matched; Bedrock and simulated players are
-/// never matched. All other canonical `remove-on-interaction-rules` coverage and
-/// uncovered routes remain as documented on `remove-on-interaction-rules`; no
-/// gameplay routing changes are introduced here.
+/// never matched. The canonical `remove-on-interaction-rules` interface
+/// documents the covered routes and their behavior.
 interface remove-on-interaction-rules-with-dimension-scope {
     use remove-on-interaction-rules.{
         remove-on-interaction-rule,
@@ -123,7 +122,8 @@ interface remove-on-interaction-rules-with-dimension-scope {
     /// synchronous and runs no guest callback. The registered rule is consulted
     /// by the canonical Java writable-book edit/sign and use-item packet routes in
     /// the player's current dimension when its dimension scope includes that
-    /// dimension; other routes remain unchanged.
+    /// dimension, with the behavior documented on
+    /// `remove-on-interaction-rules`.
     register-rule: func(
         rule: remove-on-interaction-rule,
         dimension-scope: rule-dimension-scope,

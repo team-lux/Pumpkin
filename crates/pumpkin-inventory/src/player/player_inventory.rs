@@ -507,6 +507,31 @@ impl PlayerInventory {
         }
     }
 
+    /// Runs `action` while holding the selection lock only if `slot` is the
+    /// currently selected hotbar slot, passing the stable selection generation.
+    ///
+    /// `set_selected_slot` shares the selection lock and bumps the generation on
+    /// each change, so neither the selected slot nor its version can change
+    /// while `action` runs. Callers use this to serialize selected-hand
+    /// equipment synchronization with selection changes without reading the
+    /// selected slot again afterwards. The caller must hold the active-use lock
+    /// first when used from active-use transitions; `action` must not run guest
+    /// callbacks or acquire locks in the opposite order.
+    pub fn with_selected_hotbar_slot<R>(
+        &self,
+        slot: usize,
+        action: impl FnOnce(u64) -> R,
+    ) -> Option<R> {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.selected_slot.load(Ordering::Relaxed) as usize != slot {
+            return None;
+        }
+        Some(action(self.selection_generation.load(Ordering::Relaxed)))
+    }
+
     /// Runs `action` while holding the selection lock only if `hand` still
     /// selects `slot` with the same selection generation.
     ///

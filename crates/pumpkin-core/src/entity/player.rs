@@ -4251,15 +4251,25 @@ impl Player {
         self.cancelled_creative_dig.store(None);
     }
 
-    /// Consumes the cancelled creative started-digging marker, reporting whether
-    /// it matched this world and position.
+    /// Consumes the cancelled creative started-digging marker only when it
+    /// matches this world and position, leaving unrelated markers intact.
     pub(crate) fn take_cancelled_creative_dig_start(&self, position: BlockPos) -> bool {
         let world_uuid = self.world().uuid;
-        self.cancelled_creative_dig
-            .swap(None)
-            .is_some_and(|(cancelled_world, cancelled_pos)| {
-                cancelled_world == world_uuid && cancelled_pos == position
-            })
+        loop {
+            let Some(current) = self.cancelled_creative_dig.load() else {
+                return false;
+            };
+            if current.0 != world_uuid || current.1 != position {
+                return false;
+            }
+            if self
+                .cancelled_creative_dig
+                .compare_exchange(Some(current), None)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     pub(crate) fn stop_mining(&self) {

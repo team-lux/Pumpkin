@@ -113,9 +113,9 @@
 //! and clear active normal and delayed mining while stopping their break
 //! animations and resynchronizing their stopped target blocks, so a cancelled
 //! start cannot later complete. A one-shot cancelled-position marker also
-//! rejects the next creative finish for the cancelled click without changing
-//! ordinary creative digging. The spear-jab route removes before the jab effect
-//! and its swing.
+//! rejects the next matching creative finish for the cancelled world position
+//! without changing ordinary creative digging. The spear-jab route removes
+//! before the jab effect and its swing.
 //! These guards add no game-mode gate, so creative and spectator paths that
 //! reach the interaction are covered; existing spectator menu and camera paths
 //! are guarded before they run, while handlers that already return early for

@@ -34,8 +34,9 @@
 //! validates its block, break speed, and mining rules, and the current target
 //! outside creative, before removal, so creative finished digging cannot break
 //! while holding a matched stack. A one-shot cancelled-position marker also
-//! rejects the next creative finish for the cancelled click without changing
-//! ordinary creative digging. Guards add no game-mode gate, so creative and
+//! rejects the next matching creative finish for the cancelled world position
+//! without changing ordinary creative digging. Guards add no game-mode gate,
+//! so creative and
 //! spectator paths that
 //! reach the interaction are covered; existing spectator menu and camera paths
 //! are guarded before they run, while handlers that already return early for

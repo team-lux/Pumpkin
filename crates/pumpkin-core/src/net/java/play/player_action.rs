@@ -222,8 +222,6 @@ impl JavaClient {
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
-                    let cancelled_start = player.take_cancelled_creative_dig_start(location);
-
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
                     let gamemode = player.gamemode.load();
@@ -256,9 +254,12 @@ impl JavaClient {
                         return;
                     }
 
-                    let removed_banned_stack =
-                        remove_hand_on_interaction(player, server, Hand::Right);
-                    if removed_banned_stack || cancelled_start {
+                    if player.take_cancelled_creative_dig_start(location) {
+                        self.cancel_mining_and_resync(player, &world, location);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
                         self.cancel_mining_and_resync(player, &world, location);
                         self.update_sequence(player_action.sequence.0);
                         return;

@@ -22,6 +22,8 @@ pub enum PlayerDataError {
     Io(#[from] io::Error),
     #[error("NBT error: {0}")]
     Nbt(String),
+    #[error("player data replaced but directory sync failed: {0}")]
+    DirectorySync(#[source] io::Error),
 }
 
 impl PlayerDataStorage {
@@ -143,7 +145,9 @@ impl PlayerDataStorage {
         pending.as_file().sync_all()?;
         pending.persist(path).map_err(|e| e.error)?;
         #[cfg(unix)]
-        File::open(&self.data_path)?.sync_all()?;
+        File::open(&self.data_path)
+            .and_then(|dir| dir.sync_all())
+            .map_err(PlayerDataError::DirectorySync)?;
         debug!("Saved player data for {uuid} to disk");
         Ok(())
     }

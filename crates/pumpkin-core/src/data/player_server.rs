@@ -12,6 +12,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 use uuid::Uuid;
 
@@ -19,6 +20,21 @@ use uuid::Uuid;
 struct SaveQueue {
     sequence: u64,
     writers: HashMap<Uuid, Weak<Mutex<u64>>>,
+    sessions: HashMap<Uuid, CancellationToken>,
+}
+
+pub(crate) struct PlayerSession<'a> {
+    storage: &'a ServerPlayerData,
+    uuid: Uuid,
+}
+
+impl Drop for PlayerSession<'_> {
+    fn drop(&mut self) {
+        let previous = self.storage.queue().sessions.remove(&self.uuid);
+        if let Some(done) = previous {
+            done.cancel();
+        }
+    }
 }
 
 struct Snapshot {
@@ -37,9 +53,11 @@ impl Snapshot {
         if self.sequence <= *latest {
             return Ok(());
         }
-        // A directory sync can fail after replacement. Never retry an older image.
-        *latest = self.sequence;
-        storage.save_player_data(&self.uuid, self.data)
+        let result = storage.save_player_data(&self.uuid, self.data);
+        if matches!(result, Ok(()) | Err(PlayerDataError::DirectorySync(_))) {
+            *latest = self.sequence;
+        }
+        result
     }
 }
 
@@ -55,6 +73,42 @@ pub struct ServerPlayerData {
 }
 
 impl ServerPlayerData {
+    fn queue(&self) -> std::sync::MutexGuard<'_, SaveQueue> {
+        self.saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_session(&self, uuid: Uuid) -> Result<PlayerSession<'_>, CancellationToken> {
+        let (writer, cutoff) = {
+            let mut queue = self.queue();
+            if let Some(done) = queue.sessions.get(&uuid) {
+                return Err(done.clone());
+            }
+            queue.sessions.insert(uuid, CancellationToken::new());
+            (
+                queue.writers.get(&uuid).and_then(Weak::upgrade),
+                queue.sequence,
+            )
+        };
+        let session = PlayerSession {
+            storage: self,
+            uuid,
+        };
+        // Drain an in-flight replacement and fence queued snapshots before loading.
+        if let Some(writer) = writer {
+            let mut latest = writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *latest = (*latest).max(cutoff);
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn has_session(&self, uuid: Uuid) -> bool {
+        self.queue().sessions.contains_key(&uuid)
+    }
+
     /// Creates a new `ServerPlayerData` with specified configuration.
     pub fn new(data_path: impl Into<PathBuf>, save_interval: Duration, enabled: bool) -> Self {
         Self {
@@ -100,9 +154,7 @@ impl ServerPlayerData {
 
         if should_save && self.storage.is_save_enabled() {
             self.last_save.store(now);
-            self.saves
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            self.queue()
                 .writers
                 .retain(|_, writer| writer.strong_count() != 0);
             let mut snapshots = Vec::new();
@@ -201,10 +253,7 @@ impl ServerPlayerData {
         let uuid = player.gameprofile.id;
         // Reserve before extraction without waiting for disk I/O on the tick thread.
         let (sequence, writer) = {
-            let mut queue = self
-                .saves
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut queue = self.queue();
             if !include_closed && player.client.closed() {
                 return None;
             }

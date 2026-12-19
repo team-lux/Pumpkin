@@ -381,11 +381,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
             }
             InventoryProvider::PlayerMain(player) => {
                 if slot < 36 {
-                    let s = player.inventory().get_stack(slot as usize);
-                    player.inventory().set_stack(
-                        slot as usize,
-                        pumpkin_data::item_stack::ItemStack::EMPTY.clone(),
-                    );
+                    let s = player.inventory().remove_stack(slot as usize);
                     player.sync_hand_slot(
                         slot as usize,
                         pumpkin_data::item_stack::ItemStack::EMPTY.clone(),

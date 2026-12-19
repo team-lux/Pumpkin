@@ -33,11 +33,12 @@ impl JavaClient {
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
                     if remove_hand_on_interaction(player, server, Hand::Right) {
-                        player.cancel_mining();
-                        self.sync_block_state_to_client(&world, position);
+                        player.mark_cancelled_creative_dig_start(position);
+                        self.cancel_mining_and_resync(player, &world, position);
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
+                    player.clear_cancelled_creative_dig_start();
                     let (block, state) = world.get_block_and_state(&position);
 
                     if let Some(server_arc) = world.server.upgrade() {
@@ -221,6 +222,7 @@ impl JavaClient {
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
+                    let cancelled_start = player.take_cancelled_creative_dig_start(location);
 
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
@@ -254,9 +256,10 @@ impl JavaClient {
                         return;
                     }
 
-                    if remove_hand_on_interaction(player, server, Hand::Right) {
-                        player.cancel_mining();
-                        self.sync_block_state_to_client(&world, location);
+                    let removed_banned_stack =
+                        remove_hand_on_interaction(player, server, Hand::Right);
+                    if removed_banned_stack || cancelled_start {
+                        self.cancel_mining_and_resync(player, &world, location);
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
@@ -351,6 +354,15 @@ impl JavaClient {
             self.packet_sequence.load(Ordering::Relaxed).max(sequence),
             Ordering::Relaxed,
         );
+    }
+
+    fn cancel_mining_and_resync(&self, player: &Player, world: &World, clicked: BlockPos) {
+        for target in player.cancel_mining().into_iter().flatten() {
+            if target != clicked {
+                self.sync_block_state_to_client(world, target);
+            }
+        }
+        self.sync_block_state_to_client(world, clicked);
     }
 
     pub(super) fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {

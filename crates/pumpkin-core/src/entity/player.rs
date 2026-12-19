@@ -755,6 +755,9 @@ pub struct Player {
     pub delayed_destroy_pos: Mutex<BlockPos>,
     /// Start tick of the delayed destroy.
     pub delayed_tick_start: AtomicI32,
+    /// Last creative started-digging click cancelled by remove-on-interaction,
+    /// as its world UUID and clicked position; consumed by the next finish.
+    cancelled_creative_dig: AtomicCell<Option<(uuid::Uuid, BlockPos)>>,
     pub last_input: AtomicI8,
     /// A counter for teleport IDs used to track pending teleports.
     pub teleport_id_count: AtomicI32,
@@ -1098,6 +1101,7 @@ impl Player {
             has_delayed_destroy: AtomicBool::new(false),
             delayed_destroy_pos: Mutex::new(BlockPos::ZERO),
             delayed_tick_start: AtomicI32::new(0),
+            cancelled_creative_dig: AtomicCell::new(None),
             abilities: std::sync::Mutex::new(abilities),
             stats: std::sync::Mutex::new(statistics::Statistics::default()),
             gamemode: AtomicCell::new(gamemode),
@@ -4235,6 +4239,27 @@ impl Player {
             .store(-1, Ordering::Relaxed);
         self.current_block_breaking_speed
             .store(0, Ordering::Relaxed);
+        self.clear_cancelled_creative_dig_start();
+    }
+
+    pub(crate) fn mark_cancelled_creative_dig_start(&self, position: BlockPos) {
+        self.cancelled_creative_dig
+            .store(Some((self.world().uuid, position)));
+    }
+
+    pub(crate) fn clear_cancelled_creative_dig_start(&self) {
+        self.cancelled_creative_dig.store(None);
+    }
+
+    /// Consumes the cancelled creative started-digging marker, reporting whether
+    /// it matched this world and position.
+    pub(crate) fn take_cancelled_creative_dig_start(&self, position: BlockPos) -> bool {
+        let world_uuid = self.world().uuid;
+        self.cancelled_creative_dig
+            .swap(None)
+            .is_some_and(|(cancelled_world, cancelled_pos)| {
+                cancelled_world == world_uuid && cancelled_pos == position
+            })
     }
 
     pub(crate) fn stop_mining(&self) {
@@ -4257,15 +4282,16 @@ impl Player {
     }
 
     /// Clears normal and delayed mining state and stops their break animations
-    /// without running plugin callbacks.
-    pub(crate) fn cancel_mining(&self) {
+    /// without running plugin callbacks. Returns the distinct stopped targets so
+    /// the caller can resynchronize their block state.
+    pub(crate) fn cancel_mining(&self) -> [Option<BlockPos>; 2] {
         let was_mining = self.mining.swap(false, Ordering::Relaxed);
         let was_delayed = self.has_delayed_destroy.swap(false, Ordering::Relaxed);
         let stage = self.current_block_destroy_stage.swap(-1, Ordering::Relaxed);
         self.current_block_breaking_speed
             .store(0, Ordering::Relaxed);
         if !was_mining && !was_delayed && stage < 0 {
-            return;
+            return [None, None];
         }
         let mining_pos = *self
             .mining_pos
@@ -4276,22 +4302,24 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let world = self.world();
-        let mut stopped = None;
+        let mut stopped = [None, None];
         if was_mining || stage >= 0 {
             world.set_block_breaking(
                 &self.living_entity.entity,
                 mining_pos,
                 BlockBreakingProgress::Stop,
             );
-            stopped = Some(mining_pos);
+            stopped[0] = Some(mining_pos);
         }
-        if was_delayed && stopped != Some(delayed_pos) {
+        if was_delayed && stopped[0] != Some(delayed_pos) {
             world.set_block_breaking(
                 &self.living_entity.entity,
                 delayed_pos,
                 BlockBreakingProgress::Stop,
             );
+            stopped[1] = Some(delayed_pos);
         }
+        stopped
     }
 
     pub fn jump(&self) {

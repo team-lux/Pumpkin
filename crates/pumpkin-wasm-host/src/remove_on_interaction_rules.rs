@@ -36,10 +36,13 @@
 //! click; use-item-on also resynchronizes the clicked and adjacent blocks, and
 //! started and finished digging resynchronize the clicked block, acknowledge the
 //! sequence, and clear active normal and delayed mining with stop break
-//! animations; finished digging validates its block, break speed, and mining
-//! rules, and the current target outside creative, before removal, so creative
-//! finished digging cannot break while holding a matched stack. Guards add no
-//! game-mode gate, so creative and spectator paths that
+//! animations and resynchronized stopped target blocks; finished digging
+//! validates its block, break speed, and mining rules, and the current target
+//! outside creative, before removal, so creative finished digging cannot break
+//! while holding a matched stack. A one-shot cancelled-position marker also
+//! rejects the next creative finish for the cancelled click without changing
+//! ordinary creative digging. Guards add no game-mode gate, so creative and
+//! spectator paths that
 //! reach the interaction are covered; existing spectator menu and camera paths
 //! are guarded before they run, while handlers that already return early for
 //! spectators before validation (attack packet and spear jab) keep that no-op.

@@ -84,6 +84,13 @@ pub(crate) enum ActiveUseSource {
     PlayerSlot(SlotSnapshot),
 }
 
+/// Outcome of attempting to start a snapshot-bound active hand use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveUseStart {
+    Started(u64),
+    Rejected,
+}
+
 struct ActiveUseState {
     // Bumped on every start/clear so an old generation never names a later use.
     generation: u64,
@@ -1242,20 +1249,19 @@ impl LivingEntity {
                 .active_use
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !player.inventory.slot_is_current_hand(hand, snapshot.slot())
-                || !player.inventory.slot_matches_snapshot(snapshot)
-            {
-                return None;
-            }
-            let source = bind_source.then(|| ActiveUseSource::PlayerSlot(snapshot.clone()));
-            self.activate_hand_state_locked(
-                &mut state,
-                hand,
-                snapshot.stack().clone(),
-                duration,
-                source,
-                is_blocking,
-            )
+            player
+                .inventory
+                .with_validated_hand_snapshot(hand, snapshot, || {
+                    let source = bind_source.then(|| ActiveUseSource::PlayerSlot(snapshot.clone()));
+                    self.activate_hand_state_locked(
+                        &mut state,
+                        hand,
+                        snapshot.stack().clone(),
+                        duration,
+                        source,
+                        is_blocking,
+                    )
+                })?
         };
         self.finish_active_start(generation, &stack_for_vibration, is_blocking);
         Some(generation)

@@ -28,6 +28,15 @@ impl ItemBehaviour for SpyglassItem {
         _pitch: f32,
         hand: Hand,
     ) {
+        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
+            return;
+        };
+        if matches!(
+            player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION),
+            crate::entity::living::ActiveUseStart::Rejected
+        ) {
+            return;
+        }
         player.world().play_sound_fine(
             Sound::ItemSpyglassUse,
             SoundCategory::Players,
@@ -45,10 +54,6 @@ impl ItemBehaviour for SpyglassItem {
                 looking_at,
             },
         );
-        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
-            return;
-        };
-        let _ = player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
     }
 
     fn on_stopped_using(&self, _stack: &pumpkin_data::item_stack::ItemStack, player: &Player) {

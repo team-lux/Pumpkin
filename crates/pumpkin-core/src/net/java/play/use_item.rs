@@ -6,6 +6,12 @@ use pumpkin_inventory::Inventory;
 use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::version::JavaMinecraftVersion;
 
+enum PreparedActiveHand {
+    NotStarted,
+    Started(u64),
+    Rejected,
+}
+
 impl JavaClient {
     #[allow(clippy::too_many_lines)]
     pub fn handle_use_item(&self, player: &Arc<Player>, use_item: &SUseItem, server: &Arc<Server>) {
@@ -127,12 +133,16 @@ impl JavaClient {
         } else {
             player.rotation()
         };
-        let prepared_generation = Self::prepare_hand_item_for_use(
+        let prepared_generation = match Self::prepare_hand_item_for_use(
             player,
             hand,
             hand_snapshot.as_ref(),
             &mut item_in_hand,
-        );
+        ) {
+            PreparedActiveHand::NotStarted => None,
+            PreparedActiveHand::Started(generation) => Some(generation),
+            PreparedActiveHand::Rejected => return,
+        };
 
         if !Self::should_continue_use_after_fish_event(server, player, hand, item_for_use) {
             return;
@@ -205,16 +215,16 @@ impl JavaClient {
         hand: Hand,
         hand_snapshot: Option<&SlotSnapshot>,
         held: &mut ItemStack,
-    ) -> Option<u64> {
+    ) -> PreparedActiveHand {
         let inventory = player.inventory();
-        let mut active_generation = None;
+        let mut prepared = PreparedActiveHand::NotStarted;
 
         let group = held
             .get_use_cooldown()
             .and_then(|c| c.cooldown_group.clone())
             .unwrap_or_else(|| held.item.registry_key.to_string());
         if player.is_on_cooldown(&group) {
-            return None;
+            return PreparedActiveHand::NotStarted;
         }
 
         if held.get_data_component::<ConsumableImpl>().is_some()
@@ -229,18 +239,27 @@ impl JavaClient {
                 .is_none_or(|food| player.can_eat(food.can_always_eat));
             if can_use {
                 if let Some(snapshot) = hand_snapshot {
-                    active_generation = player.start_active_hand_from_snapshot(
+                    prepared = match player.start_active_hand_from_snapshot(
                         hand,
                         snapshot,
                         held.get_max_use_time(),
-                    );
+                    ) {
+                        crate::entity::living::ActiveUseStart::Started(generation) => {
+                            PreparedActiveHand::Started(generation)
+                        }
+                        crate::entity::living::ActiveUseStart::Rejected => {
+                            return PreparedActiveHand::Rejected;
+                        }
+                    };
                 } else {
-                    active_generation = Some(player.living_entity.set_active_hand_with_source(
-                        hand,
-                        held.clone(),
-                        held.get_max_use_time(),
-                        None,
-                    ));
+                    prepared = PreparedActiveHand::Started(
+                        player.living_entity.set_active_hand_with_source(
+                            hand,
+                            held.clone(),
+                            held.get_max_use_time(),
+                            None,
+                        ),
+                    );
                 }
             }
         }
@@ -268,7 +287,7 @@ impl JavaClient {
             if (current_equipped.has_prevent_armor_change() && gamemode != GameMode::Creative)
                 || current_equipped.are_items_and_components_equal(held)
             {
-                return active_generation;
+                return prepared;
             }
 
             let equipped = if held.item_count <= 1 {
@@ -303,7 +322,7 @@ impl JavaClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .send_content_updates();
         }
-        active_generation
+        prepared
     }
 
     fn should_continue_use_after_fish_event(

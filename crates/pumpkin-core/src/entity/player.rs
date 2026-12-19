@@ -2407,16 +2407,19 @@ impl Player {
         let updated = (result != DamageResult::Untouched).then_some((result, stack.clone()));
 
         if let Some((result, updated_stack)) = updated {
-            let Some(committed_snapshot) = self.living_entity.commit_durability_slot_if_unchanged(
-                &self.inventory,
-                &previous_snapshot,
-                updated_stack,
-            ) else {
+            if self
+                .living_entity
+                .commit_durability_slot_if_unchanged(
+                    &self.inventory,
+                    &previous_snapshot,
+                    updated_stack,
+                )
+                .is_none()
+            {
                 let current = self.inventory.get_slot(slot_index);
                 self.sync_hand_slot(slot_index, current);
                 return false;
-            };
-            let committed_stack = committed_snapshot.stack().clone();
+            }
             self.trigger_item_durability_changed(original_item);
             if result == DamageResult::Broken {
                 self.fire_player_item_break_event(original_item);
@@ -2439,14 +2442,20 @@ impl Player {
                 );
             }
 
+            let current_slot_stack = self.inventory.get_slot(slot_index);
             self.try_send_slot_set_packet(&CSetPlayerInventory::new(
                 (slot_index as i32).into(),
-                &ItemStackSerializer::from(committed_stack.clone()),
+                &ItemStackSerializer::from(current_slot_stack),
             ));
             self.sync_inventory_to_client();
 
+            let equipment_index = self
+                .inventory
+                .equipment_slot_index(slot)
+                .unwrap_or(slot_index);
+            let current_equipment_stack = self.inventory.get_slot(equipment_index);
             self.living_entity
-                .send_equipment_changes(&[(slot.clone(), committed_stack)]);
+                .send_equipment_changes(&[(slot.clone(), current_equipment_stack)]);
 
             return true;
         }
@@ -5876,20 +5885,26 @@ impl Player {
     /// Starts an active hand use from a hand snapshot validated under the
     /// active-use lock. A Java player binds the exact source slot; other
     /// platforms keep the legacy unversioned active use after validation.
+    ///
+    /// A rejected snapshot resynchronizes the captured exact slot and returns
+    /// `Rejected` so callers suppress start-dependent effects.
     pub(crate) fn start_active_hand_from_snapshot(
         &self,
         hand: Hand,
         snapshot: &SlotSnapshot,
         duration: i32,
-    ) -> Option<u64> {
+    ) -> crate::entity::living::ActiveUseStart {
         let bind_source = matches!(self.client.as_ref(), ClientPlatform::Java(_));
-        self.living_entity.start_active_hand_from_snapshot(
-            self,
-            hand,
-            snapshot,
-            duration,
-            bind_source,
-        )
+        self.living_entity
+            .start_active_hand_from_snapshot(self, hand, snapshot, duration, bind_source)
+            .map_or_else(
+                || {
+                    let current = self.inventory.get_slot(snapshot.slot());
+                    self.sync_hand_slot(snapshot.slot(), current);
+                    crate::entity::living::ActiveUseStart::Rejected
+                },
+                crate::entity::living::ActiveUseStart::Started,
+            )
     }
 
     pub fn update_bedrock_shield_sneaking(&self) {

@@ -460,17 +460,63 @@ impl PlayerInventory {
         }
     }
 
-    /// Returns whether `slot` is the current slot for `hand`.
-    #[must_use]
-    pub fn slot_is_current_hand(&self, hand: Hand, slot: usize) -> bool {
-        match hand {
-            Hand::Left => slot == Self::OFF_HAND_SLOT,
-            Hand::Right => {
-                let _selection = self
-                    .selection_lock
+    /// Runs `action` while holding the selection lock and the captured slot's
+    /// storage lock, only if `snapshot` still names the current hand slot and
+    /// that exact slot state.
+    ///
+    /// The caller must hold the active-use lock first, giving the consistent
+    /// active-use -> selection -> slot lock order. `action` must not run guest
+    /// callbacks or acquire locks in the opposite order.
+    pub fn with_validated_hand_snapshot<R>(
+        &self,
+        hand: Hand,
+        snapshot: &SlotSnapshot,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let selected_matches = match hand {
+            Hand::Left => snapshot.slot == Self::OFF_HAND_SLOT,
+            Hand::Right => self.selected_slot.load(Ordering::Relaxed) as usize == snapshot.slot,
+        };
+        if !selected_matches {
+            return None;
+        }
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return None;
+                }
+                let inventory = self
+                    .main_inventory
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let (stack, generation) = inventory.snapshot(snapshot.slot)?;
+                if self.main_inventory.identity() != snapshot.storage_identity
+                    || generation != snapshot.generation
+                    || !stack.are_equal(snapshot.stack())
+                {
+                    return None;
+                }
+                Some(action())
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return None;
+                }
+                let equipment = self
+                    .entity_equipment
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+                if equipment.storage_identity() != snapshot.storage_identity
+                    || equipment.generation(equipment_slot) != snapshot.generation
+                    || !equipment.get(equipment_slot).are_equal(snapshot.stack())
+                {
+                    return None;
+                }
+                Some(action())
             }
         }
     }

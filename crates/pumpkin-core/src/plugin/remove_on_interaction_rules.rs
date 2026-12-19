@@ -48,33 +48,41 @@
 //! pickup, crafting, and signs) are not covered by this increment.
 //!
 //! Active-use coverage in this increment: Java player uses started from exact
-//! hand snapshots (consume/shield/kinetic item-use preparation and bow, shield,
-//! goat horn, spyglass, and spear item starts) validate the selected hand and
-//! exact slot snapshot under the active-use lock, holding selection and slot
-//! locks through activation. Item dispatch passes the original packet snapshot
-//! to those starts and verifies captured item identity, failing and resyncing
-//! the captured slot when rejected. Selecting another hotbar slot invalidates
-//! bound tick, completion, and release validation, including away-and-back
-//! selection history via a selection generation captured atomically with the
-//! initial right-hand snapshot; offhand active uses ignore hotbar selection
-//! generation while still validating the offhand snapshot. Source-less
-//! Bedrock/mob release keeps the legacy path. Completion holds the selection
-//! lock through its exact source commit. Source-bound bow release validates its exact source
-//! slot for damage, but its projectile spawn/ammo consumption/bow damage span guest
-//! callbacks and remain an uncovered blocker requiring an exact source+ammo
-//! snapshot transaction with cancellation-safe publication. Durability changes
-//! commit through the captured slot snapshot and refresh a matching bound
-//! source in the same active-use -> inventory transition; postcommit break
-//! effects and authoritative equipment sync run only after that transition
-//! succeeds. Bundle extraction,
-//! crossbow loading, brush, and trident active uses still start through the
-//! legacy source-less path, so snapshot-validated removal does not cancel them
-//! and they are not claimed as covered until safely bound. Full source-bound
-//! CAS for bundle extraction and drop, atomic weapon+ammo commits for crossbow
-//! loading, and source-bound cancellation-safe trident release/spawn are
-//! blocked on broad item transaction and world entity-publication reservation
-//! changes and are not implemented; only defensive generation checks exist for
-//! their callback writes and clears. Guest callbacks already in flight during a
+//! hand snapshots (consume/shield/kinetic item-use preparation and bow, bundle,
+//! shield, goat horn, spyglass, and spear item starts) validate the selected
+//! hand and exact slot snapshot under the active-use lock, holding selection
+//! and slot locks through activation. Item dispatch passes the original packet
+//! snapshot to those starts and verifies captured item identity, failing and
+//! resyncing the captured slot when rejected. Selecting another hotbar slot
+//! invalidates bound tick, completion, and release validation, including
+//! away-and-back selection history via a selection generation captured
+//! atomically with the initial right-hand snapshot; offhand active uses ignore
+//! hotbar selection generation while still validating the offhand snapshot.
+//! Source-less Bedrock/mob starts and releases keep the legacy path.
+//! Completion holds the selection lock through its exact source commit.
+//! Source-bound bow release validates its exact source slot for damage, but
+//! its projectile spawn/ammo consumption/bow damage span guest callbacks and
+//! remain an uncovered blocker requiring an exact source+ammo snapshot
+//! transaction with cancellation-safe publication. Bound Java bundle
+//! extraction validates the active generation, exact source snapshot, active
+//! hand, and selection epoch, then commits the updated bundle and refreshes
+//! the bound source and stored active item atomically under the active-use ->
+//! selection -> slot lock order; the detached extracted stack is dropped only
+//! after the commit succeeds and locks are released, and the exact committed
+//! slot is resynchronized from current inventory after the drop callback.
+//! Extraction still uses the ordinary item-drop spawn path, so a cancelled item
+//! spawn remains lossy as before; removing a bundle stack still discards its
+//! contents with the stack. Durability changes commit through the captured
+//! slot snapshot and refresh a matching bound source in the same active-use ->
+//! inventory transition; postcommit break effects and authoritative equipment
+//! sync run only after that transition succeeds. Crossbow loading, brush, and
+//! trident active uses still start through the legacy source-less path, so
+//! snapshot-validated removal does not cancel them and they are not claimed as
+//! covered until safely bound. Atomic weapon+ammo commits for crossbow loading
+//! and source-bound cancellation-safe trident release/spawn remain blocked on
+//! broad item transaction and world entity-publication reservation changes
+//! and are not implemented; only defensive generation checks exist for their
+//! callback writes and clears. Guest callbacks already in flight during a
 //! tick, release, or completion can still finish the current item callback
 //! after a concurrent removal; no lock is held across a guest callback.
 //!

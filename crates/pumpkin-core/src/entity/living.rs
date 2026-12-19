@@ -98,6 +98,12 @@ pub(crate) enum ActiveReleaseSource {
     ExactSlot(usize),
 }
 
+/// Active-use source classification for exact-slot item transitions.
+pub(crate) enum ActiveBoundSource {
+    Bound { hand: Hand, snapshot: SlotSnapshot },
+    Legacy,
+}
+
 struct ActiveUseState {
     // Bumped on every start/clear so an old generation never names a later use.
     generation: u64,
@@ -1425,6 +1431,50 @@ impl LivingEntity {
         active.then_some(state.generation)
     }
 
+    /// Returns the active-use source binding for `generation`.
+    ///
+    /// A bound Java player source returns its exact hand source snapshot and
+    /// hand; a source-less Bedrock/mob use is reported as
+    /// [`ActiveBoundSource::Legacy`]. Returns `None` when the generation is
+    /// stale, the bound source no longer matches the active item, or a bound
+    /// use has no active hand.
+    pub(crate) fn active_bound_source_for_generation(
+        &self,
+        generation: u64,
+    ) -> Option<ActiveBoundSource> {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation {
+            return None;
+        }
+        let item = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        if item.is_empty() {
+            return None;
+        }
+        match &state.source {
+            Some(ActiveUseSource::PlayerSlot(snapshot)) => {
+                if !snapshot.stack().are_equal(&item) {
+                    return None;
+                }
+                let hand = *self
+                    .active_hand
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(ActiveBoundSource::Bound {
+                    hand: hand?,
+                    snapshot: snapshot.clone(),
+                })
+            }
+            None => Some(ActiveBoundSource::Legacy),
+        }
+    }
+
     /// Runs `action` only while `generation` is still the current active use.
     ///
     /// The active-use lock is held for the duration of `action`, so `action`
@@ -1520,6 +1570,70 @@ impl LivingEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replacement);
         true
+    }
+
+    /// Commits one exact-source bound slot replacement while `generation` is
+    /// current and the bound source, active hand, selection epoch, and exact
+    /// slot state still match `expected_source`.
+    ///
+    /// The active-use lock is held across selection and slot validation and
+    /// the bound source and stored active item are updated together before it
+    /// is released. Runs no callbacks or synchronization; callers drop
+    /// detached items and sync only after this returns.
+    pub(crate) fn commit_bound_active_use_slot(
+        &self,
+        player: &crate::entity::player::Player,
+        generation: u64,
+        hand: Hand,
+        expected_source: &SlotSnapshot,
+        replacement: ItemStack,
+    ) -> Option<SlotSnapshot> {
+        let mut state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation {
+            return None;
+        }
+        let active = match state.source.as_ref() {
+            Some(ActiveUseSource::PlayerSlot(active))
+                if active.is_same_slot_state(expected_source) =>
+            {
+                active.clone()
+            }
+            _ => return None,
+        };
+        let active_hand = *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active_hand != Some(hand) {
+            return None;
+        }
+        let item_matches = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|item| expected_source.stack().are_equal(item));
+        if !item_matches {
+            return None;
+        }
+        let commit_replacement = replacement.clone();
+        let committed = player
+            .inventory
+            .with_validated_hand_selection(hand, active.slot(), state.selection_generation, || {
+                player
+                    .inventory
+                    .commit_slot_if_unchanged_with_snapshot(&active, commit_replacement)
+            })
+            .flatten()?;
+        state.source = Some(ActiveUseSource::PlayerSlot(committed.clone()));
+        *self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replacement);
+        Some(committed)
     }
 
     /// Returns the active generation and, when its versioned Java source is

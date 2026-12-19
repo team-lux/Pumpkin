@@ -223,6 +223,18 @@ impl BrewingStandBlockEntity {
             .contains(DenyActions::BREW)
     }
 
+    /// Whether the current Overworld-scoped brew guard has an applicable BREW
+    /// deny rule.
+    fn brew_rules_active(
+        rules: Option<&DenyRuleReadGuard<'_>>,
+        world: &Arc<crate::world::World>,
+    ) -> bool {
+        world.dimension == Dimension::OVERWORLD
+            && rules.is_some_and(|rules| {
+                rules.has_action_in_dimension(DenyActions::BREW, &Dimension::OVERWORLD)
+            })
+    }
+
     /// Whether any guard that can deny a brew output is active in this world.
     fn brew_denial_active(world: &Arc<crate::world::World>) -> bool {
         if Self::brewing_denied_enabled(world) {
@@ -532,9 +544,7 @@ impl BrewingStandBlockEntity {
         {
             let rules = server.as_ref().map(|server| server.deny_rules_read());
             let denial_active = Self::brewing_denied_enabled(world)
-                || rules.as_ref().is_some_and(|rules| {
-                    rules.has_action_in_dimension(DenyActions::BREW, &world.dimension)
-                });
+                || Self::brew_rules_active(rules.as_ref(), world);
             if denial_active
                 && Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).blocked_only
             {
@@ -971,9 +981,7 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 return;
             };
             let rules = server.as_ref().map(|server| server.deny_rules_read());
-            let has_brew_rules = rules.as_ref().is_some_and(|rules| {
-                rules.has_action_in_dimension(DenyActions::BREW, &world.dimension)
-            });
+            let has_brew_rules = Self::brew_rules_active(rules.as_ref(), world);
             let started = if has_brew_rules {
                 self.fuel.load(Ordering::Relaxed) > 0
                     && Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).brewable

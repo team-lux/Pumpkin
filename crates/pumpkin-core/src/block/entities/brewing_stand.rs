@@ -9,7 +9,6 @@ use crate::item::potion::PotionContents;
 use crate::plugin::{DenyActions, DenyRuleReadGuard};
 use pumpkin_data::block_properties::BlockProperties;
 use pumpkin_data::data_component_impl::BrewingFuelImpl;
-use pumpkin_data::dimension::Dimension;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
@@ -203,7 +202,7 @@ impl BrewingStandBlockEntity {
             || Self::brew_output_denied_by_rules(output, world, rules)
     }
 
-    /// Whether an Overworld declarative deny rule denies `output` for BREW.
+    /// Whether an applicable declarative deny rule denies `output` for BREW.
     fn brew_output_denied_by_rules(
         output: &ItemStack,
         world: &Arc<crate::world::World>,
@@ -212,27 +211,25 @@ impl BrewingStandBlockEntity {
         let Some(rules) = rules else {
             return false;
         };
-        if output.is_empty() || world.dimension != Dimension::OVERWORLD || rules.is_empty() {
+        if output.is_empty() || rules.is_empty() {
             return false;
         }
         rules
-            .actions_for(
+            .actions_for_in_dimension(
                 output.item.registry_key,
                 PotionContents::base_potion_id(output),
+                &world.dimension,
             )
             .contains(DenyActions::BREW)
     }
 
-    /// Whether the current Overworld-scoped brew guard has an applicable BREW
-    /// deny rule.
+    /// Whether the current brew guard has an applicable BREW deny rule.
     fn brew_rules_active(
         rules: Option<&DenyRuleReadGuard<'_>>,
         world: &Arc<crate::world::World>,
     ) -> bool {
-        world.dimension == Dimension::OVERWORLD
-            && rules.is_some_and(|rules| {
-                rules.has_action_in_dimension(DenyActions::BREW, &Dimension::OVERWORLD)
-            })
+        rules
+            .is_some_and(|rules| rules.has_action_in_dimension(DenyActions::BREW, &world.dimension))
     }
 
     /// Whether any guard that can deny a brew output is active in this world.

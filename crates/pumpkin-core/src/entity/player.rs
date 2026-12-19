@@ -2369,9 +2369,11 @@ impl Player {
         let Some(slot_index) = self.inventory.equipment_slot_index(slot) else {
             return false;
         };
-        let previous_snapshot = self.inventory.snapshot_slot(slot_index);
+        let Some(previous_snapshot) = self.inventory.snapshot_slot(slot_index) else {
+            return false;
+        };
 
-        let mut stack = self.inventory.get_slot(slot_index);
+        let mut stack = previous_snapshot.stack().clone();
         let original_item = stack.item;
         let break_sound = stack
             .get_data_component::<pumpkin_data::data_component_impl::BreakSoundImpl>()
@@ -2383,11 +2385,19 @@ impl Player {
         let updated = (result != DamageResult::Untouched).then_some((result, stack.clone()));
 
         if let Some((result, updated_stack)) = updated {
-            self.inventory.set_slot(slot_index, updated_stack.clone());
-            if let Some(previous) = previous_snapshot.as_ref() {
-                self.living_entity
-                    .refresh_active_use_source_after_slot_change(self, previous, &updated_stack);
-            }
+            let Some(committed_snapshot) = self
+                .inventory
+                .commit_slot_if_unchanged_with_snapshot(&previous_snapshot, updated_stack.clone())
+            else {
+                let current = self.inventory.get_slot(slot_index);
+                self.sync_hand_slot(slot_index, current);
+                return false;
+            };
+            self.living_entity.refresh_active_use_source_after_commit(
+                &previous_snapshot,
+                &committed_snapshot,
+                &updated_stack,
+            );
             if result == DamageResult::Broken {
                 self.increment_stat(
                     statistics::StatisticCategory::Broken,

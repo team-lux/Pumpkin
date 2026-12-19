@@ -13,6 +13,69 @@ pub struct BundleItem;
 
 impl BundleItem {
     pub const USE_DURATION: i32 = 200;
+
+    fn on_use_tick_inner(
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        let Some(player) = user.get_player() else {
+            return;
+        };
+        let is_first_tick = remaining_use_ticks == Self::USE_DURATION;
+        if !is_first_tick
+            && (remaining_use_ticks >= Self::USE_DURATION - 10 || remaining_use_ticks % 2 != 0)
+        {
+            return;
+        }
+
+        let hand = active_hand.unwrap_or_else(|| {
+            player
+                .living_entity
+                .active_hand
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(Hand::Right)
+        });
+        let mut held = player.inventory.get_stack_in_hand(hand);
+        if held.is_empty() || held.item.id != stack.item.id {
+            return;
+        }
+
+        if let Some(bundle_contents) = held.get_data_component_mut::<BundleContentsImpl>()
+            && let Some(extracted_stack) = bundle_contents.try_extract()
+        {
+            let updated_bundle = held.clone();
+            if !player
+                .living_entity
+                .commit_legacy_active_hand_item_if_generation(
+                    &player.inventory,
+                    active_generation,
+                    hand,
+                    updated_bundle.clone(),
+                )
+            {
+                return;
+            }
+            let position = player.position();
+            player.world().play_sound_fine(
+                Sound::ItemBundleDropContents,
+                SoundCategory::Players,
+                &position,
+                0.8,
+                0.8 + rand::random::<f32>() * 0.4,
+            );
+            player.drop_item(extracted_stack);
+            let slot_index = match hand {
+                Hand::Right => player.inventory.get_selected_slot() as usize,
+                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            };
+            player.sync_hand_slot(slot_index, updated_bundle);
+            player.increment_stat(StatisticCategory::Used, i32::from(stack.item.id), 1);
+        }
+    }
 }
 
 impl ItemMetadata for BundleItem {
@@ -50,56 +113,30 @@ impl ItemBehaviour for BundleItem {
         user: &dyn crate::entity::EntityBase,
         remaining_use_ticks: i32,
     ) {
-        let Some(player) = user.get_player() else {
+        let Some(generation) = user
+            .get_living_entity()
+            .and_then(crate::entity::living::LivingEntity::active_use_generation)
+        else {
             return;
         };
-        let is_first_tick = remaining_use_ticks == Self::USE_DURATION;
-        if !is_first_tick
-            && (remaining_use_ticks >= Self::USE_DURATION - 10 || remaining_use_ticks % 2 != 0)
-        {
-            return;
-        }
+        Self::on_use_tick_inner(stack, user, remaining_use_ticks, None, generation);
+    }
 
-        let active_hand = *player
-            .living_entity
-            .active_hand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hand = active_hand.unwrap_or(Hand::Right);
-        let mut held = player.inventory.get_stack_in_hand(hand);
-        if held.is_empty() || held.item.id != stack.item.id {
-            return;
-        }
-
-        if let Some(bundle_contents) = held.get_data_component_mut::<BundleContentsImpl>()
-            && let Some(extracted_stack) = bundle_contents.try_extract()
-        {
-            let position = player.position();
-            player.world().play_sound_fine(
-                Sound::ItemBundleDropContents,
-                SoundCategory::Players,
-                &position,
-                0.8,
-                0.8 + rand::random::<f32>() * 0.4,
-            );
-            let updated_bundle = held.clone();
-
-            player.drop_item(extracted_stack);
-            player
-                .inventory
-                .set_stack_in_hand(hand, updated_bundle.clone());
-            let slot_index = match hand {
-                Hand::Right => player.inventory.get_selected_slot() as usize,
-                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
-            };
-            player.sync_hand_slot(slot_index, updated_bundle.clone());
-            *player
-                .living_entity
-                .item_in_use
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updated_bundle);
-            player.increment_stat(StatisticCategory::Used, i32::from(stack.item.id), 1);
-        }
+    fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        Self::on_use_tick_inner(
+            stack,
+            user,
+            remaining_use_ticks,
+            active_hand,
+            active_generation,
+        );
     }
 
     fn get_use_duration(&self) -> i32 {

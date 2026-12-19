@@ -92,6 +92,17 @@ impl ItemRegistry {
         }
     }
 
+    pub fn on_stopped_using_with_generation(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        active_generation: u64,
+    ) {
+        if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
+            behaviour.on_stopped_using_with_generation(stack, player, active_generation);
+        }
+    }
+
     pub fn on_spear_jab(&self, stack: &ItemStack, player: &Player) {
         if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
             behaviour.on_spear_jab(stack, player);
@@ -116,6 +127,36 @@ impl ItemRegistry {
             .is_some()
         {
             crate::item::items::spear::SpearItem.on_use_tick(stack, user, remaining_use_ticks);
+        }
+    }
+
+    pub fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
+            behaviour.on_use_tick_with_generation(
+                stack,
+                user,
+                remaining_use_ticks,
+                active_hand,
+                active_generation,
+            );
+        } else if stack
+            .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
+            .is_some()
+        {
+            crate::item::items::spear::SpearItem.on_use_tick_with_generation(
+                stack,
+                user,
+                remaining_use_ticks,
+                active_hand,
+                active_generation,
+            );
         }
     }
 

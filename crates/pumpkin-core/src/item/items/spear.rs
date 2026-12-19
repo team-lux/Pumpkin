@@ -132,28 +132,35 @@ impl ItemBehaviour for SpearItem {
         let Some(living) = user.get_living_entity() else {
             return;
         };
+        let active_generation = living.active_use_generation().unwrap_or(0);
         let active_hand = *living
             .active_hand
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(hand) = active_hand else {
-            return;
-        };
-        let held = user.get_player().map_or_else(
-            || {
-                living
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&Self::slot_of(hand))
-            },
-            |player| player.inventory().get_stack_in_hand(hand),
+        Self::on_use_tick_inner(
+            stack,
+            user,
+            remaining_use_ticks,
+            active_hand,
+            active_generation,
         );
-        if held.item.id != stack.item.id {
-            living.clear_active_hand();
-            return;
-        }
-        Self::kinetic_attack(&held, user, hand, remaining_use_ticks);
+    }
+
+    fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        Self::on_use_tick_inner(
+            stack,
+            user,
+            remaining_use_ticks,
+            active_hand,
+            active_generation,
+        );
     }
 
     fn get_use_duration(&self) -> i32 {
@@ -174,6 +181,43 @@ struct StabEffects {
 
 impl SpearItem {
     const USE_DURATION: i32 = 72_000;
+
+    fn on_use_tick_inner(
+        stack: &ItemStack,
+        user: &dyn EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        let Some(living) = user.get_living_entity() else {
+            return;
+        };
+        if active_generation != 0 && living.active_use_generation() != Some(active_generation) {
+            return;
+        }
+        let Some(hand) = active_hand else {
+            return;
+        };
+        let held = user.get_player().map_or_else(
+            || {
+                living
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&Self::slot_of(hand))
+            },
+            |player| player.inventory().get_stack_in_hand(hand),
+        );
+        if held.item.id != stack.item.id {
+            if active_generation != 0 {
+                living.clear_active_hand_if_generation(active_generation);
+            } else {
+                living.clear_active_hand();
+            }
+            return;
+        }
+        Self::kinetic_attack(&held, user, hand, remaining_use_ticks);
+    }
 
     fn stab_attack(
         player: &Player,

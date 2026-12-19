@@ -280,7 +280,9 @@ impl JavaClient {
                 Status::ReleaseItemInUse => {
                     match player.living_entity.active_use_for_release(player) {
                         Some((generation, Some(stack), _)) => {
-                            server.item_registry.on_stopped_using(&stack, player);
+                            server
+                                .item_registry
+                                .on_stopped_using_with_generation(&stack, player, generation);
                             player
                                 .living_entity
                                 .clear_active_hand_if_generation(generation);

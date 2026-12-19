@@ -3,7 +3,9 @@ use pumpkin_data::potion::Effect;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
 use pumpkin_inventory::build_equipment_slots;
-use pumpkin_inventory::player::player_inventory::{PlayerInventory, SlotSnapshot};
+use pumpkin_inventory::player::player_inventory::{
+    PlayerInventory, SlotSnapshot, SnapshotSlotRemoval,
+};
 use pumpkin_protocol::bedrock::client::take_item_actor::CTakeItemActor;
 use pumpkin_protocol::bedrock::server::actor_event::{ActorEventID, SActorEvent};
 use pumpkin_protocol::codec::var_ulong::VarULong;
@@ -96,7 +98,7 @@ struct ActiveUseSnapshot {
     source: Option<ActiveUseSource>,
 }
 
-struct ClearedActiveUse {
+pub(crate) struct ClearedActiveUse {
     generation: u64,
     prev_item: Option<ItemStack>,
 }
@@ -1302,6 +1304,116 @@ impl LivingEntity {
         })
     }
 
+    pub(crate) fn active_use_generation(&self) -> Option<u64> {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        active.then_some(state.generation)
+    }
+
+    /// Runs `action` only while `generation` is still the current active use.
+    ///
+    /// The active-use lock is held for the duration of `action`, so `action`
+    /// must not reacquire it, run guest callbacks, or call back into active-use
+    /// mutators. Inventory/equipment locks are acquired after it, matching the
+    /// active-use -> inventory lock order.
+    pub(crate) fn with_active_use_generation<T>(
+        &self,
+        generation: u64,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation {
+            return None;
+        }
+        Some(action())
+    }
+
+    /// Replaces the stored active item for a legacy source-less use only while
+    /// `generation` is current and the active hand matches.
+    pub(crate) fn replace_legacy_active_item_if_generation(
+        &self,
+        generation: u64,
+        hand: Hand,
+        stack: ItemStack,
+    ) -> bool {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation || state.source.is_some() {
+            return false;
+        }
+        if self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
+            return false;
+        }
+        let active_hand = *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active_hand.is_some_and(|active_hand| active_hand != hand) {
+            return false;
+        }
+        *self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stack);
+        true
+    }
+
+    /// Commits one legacy source-less hand replacement and its stored active
+    /// item together only while `generation` is current.
+    pub(crate) fn commit_legacy_active_hand_item_if_generation(
+        &self,
+        inventory: &PlayerInventory,
+        generation: u64,
+        hand: Hand,
+        replacement: ItemStack,
+    ) -> bool {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation || state.source.is_some() {
+            return false;
+        }
+        if self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
+            return false;
+        }
+        let active_hand = *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active_hand.is_some_and(|active_hand| active_hand != hand) {
+            return false;
+        }
+        inventory.set_stack_in_hand(hand, replacement.clone());
+        *self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replacement);
+        true
+    }
+
     /// Returns the active generation and, when its versioned Java source is
     /// still the current hand slot state, the active stack for release
     /// callbacks. `None` in the item slot means the source changed and only
@@ -1334,13 +1446,12 @@ impl LivingEntity {
         ))
     }
 
-    /// Refreshes the active Java source snapshot after an authorized durability
-    /// change of the exact source slot, so the slot's new generation remains
-    /// bound to the same active use.
-    pub(crate) fn refresh_active_use_source_after_slot_change(
+    /// Refreshes the active Java source snapshot after a CAS durability commit
+    /// of its exact source slot.
+    pub(crate) fn refresh_active_use_source_after_commit(
         &self,
-        player: &crate::entity::player::Player,
         previous: &SlotSnapshot,
+        committed: &SlotSnapshot,
         replacement: &ItemStack,
     ) -> bool {
         let mut state = self
@@ -1362,18 +1473,12 @@ impl LivingEntity {
             || !active.stack().are_equal(&item)
             || !previous.stack().are_equal(&item)
             || replacement.is_empty()
+            || !committed.is_same_storage_slot(previous)
+            || !committed.stack().are_equal(replacement)
         {
             return false;
         }
-        let Some(new_snapshot) = player.inventory.snapshot_slot(previous.slot()) else {
-            return false;
-        };
-        if !new_snapshot.is_same_storage_slot(previous)
-            || !new_snapshot.stack().are_equal(replacement)
-        {
-            return false;
-        }
-        state.source = Some(ActiveUseSource::PlayerSlot(new_snapshot));
+        state.source = Some(ActiveUseSource::PlayerSlot(committed.clone()));
         *self
             .item_in_use
             .lock()
@@ -1490,32 +1595,46 @@ impl LivingEntity {
             })
     }
 
-    /// Clears the active use only while its versioned Java source is exactly
-    /// the slot state `snapshot` identifies.
+    /// Removes the exact snapshot slot and cancels its active use atomically
+    /// under one active-use -> inventory lock order.
     ///
-    /// A different slot, a mutated stack version, or a newer active use is
-    /// left untouched. Side effects run after releasing the active-use lock.
-    pub(crate) fn cancel_active_use_for_slot_snapshot(&self, snapshot: &SlotSnapshot) -> bool {
-        let cleared = {
-            let mut state = self
-                .active_use
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let matches = matches!(
-                &state.source,
-                Some(ActiveUseSource::PlayerSlot(active))
-                    if active.is_same_slot_state(snapshot)
-            );
-            if !matches {
-                return false;
-            }
-            ClearedActiveUse {
-                prev_item: self.clear_active_use_state_locked(&mut state),
-                generation: state.generation,
-            }
+    /// The active-use lock is held across the snapshot-validated removal and
+    /// cancellation, so no new active use can start between removal and
+    /// cancellation. Only an active use owned by the exact removed snapshot
+    /// state is cleared; a newer or different-slot use is left untouched.
+    /// Side effects are returned for the caller to finish after releasing the
+    /// active-use lock and any outer registry guard.
+    pub(crate) fn remove_slot_and_cancel_active_use(
+        &self,
+        inventory: &PlayerInventory,
+        snapshot: &SlotSnapshot,
+        predicate: impl FnOnce(&ItemStack) -> bool,
+    ) -> (SnapshotSlotRemoval, Option<ClearedActiveUse>) {
+        let mut state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = inventory.take_slot_if_snapshot(snapshot, predicate);
+        if !matches!(result, SnapshotSlotRemoval::Removed(_)) {
+            return (result, None);
+        }
+        let matches = matches!(
+            &state.source,
+            Some(ActiveUseSource::PlayerSlot(active))
+                if active.is_same_slot_state(snapshot)
+        );
+        if !matches {
+            return (result, None);
+        }
+        let cleared = ClearedActiveUse {
+            prev_item: self.clear_active_use_state_locked(&mut state),
+            generation: state.generation,
         };
-        self.finish_cleared_active_use(&cleared);
-        true
+        (result, Some(cleared))
+    }
+
+    pub(crate) fn finish_active_use_cancellation(&self, cleared: &ClearedActiveUse) {
+        self.finish_cleared_active_use(cleared);
     }
 
     fn clear_active_hand_transition(
@@ -5744,10 +5863,12 @@ impl EntityBase for LivingEntity {
                         }
                     }
                 } else {
-                    server.item_registry.on_use_tick(
+                    server.item_registry.on_use_tick_with_generation(
                         &active.item,
                         caller,
                         active.remaining_use_ticks,
+                        active.hand,
+                        active.generation,
                     );
                 }
             } else if self.clear_active_hand_if_generation(active.generation)

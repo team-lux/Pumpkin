@@ -51,13 +51,14 @@
 //! hand snapshots (consume/shield/kinetic item-use preparation and bow, shield,
 //! goat horn, spyglass, and spear item starts) are bound to that source slot
 //! snapshot and active-use generation. Durability changes to a bound source
-//! refresh the snapshot after the item-damage events return. Bundle extraction,
-//! crossbow loading, brush, and trident active uses still start through the
-//! legacy unversioned active-use path, so snapshot-validated removal does not
-//! cancel them and source-mutating item callbacks for them are uncovered.
-//! Guest callbacks already in flight during a tick, release, or completion can
-//! still finish the current item callback after a concurrent removal; no lock
-//! is held across a guest callback.
+//! commit through the captured slot snapshot and refresh only after that CAS
+//! commit. Bundle extraction, crossbow loading, brush, and trident active uses
+//! still start through the legacy source-less path, so snapshot-validated
+//! removal does not cancel them and they are not claimed as covered until
+//! safely bound; their direct active-item writes and clears are generation
+//! checked. Guest callbacks already in flight during a tick, release, or
+//! completion can still finish the current item callback after a concurrent
+//! removal; no lock is held across a guest callback.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128
@@ -500,12 +501,14 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
 /// deleted. `NotMatched` means the slot still matched the snapshot but the
 /// predicate or registry rejected it; `Removed` carries the discarded stack.
 ///
-/// On [`SnapshotSlotRemoval::Removed`], an active hand use is cancelled only
-/// when its versioned Java source is the exact removed snapshot state; a newer
-/// or different-slot active use is left untouched. Cancellation runs after the
-/// registry and inventory locks are released. No guest callback and no client
-/// synchronization runs under those locks or during cancellation; the caller
-/// must synchronize the exact slot afterwards.
+/// On [`SnapshotSlotRemoval::Removed`], an active hand use is cancelled
+/// atomically with the removal only when its versioned Java source is the exact
+/// removed snapshot state; a newer or different-slot active use is left
+/// untouched. Cancellation shares the active-use -> inventory lock order and
+/// holds the active-use lock across both, so no new active use can start in the
+/// gap. Cancellation side effects run after the registry and active-use locks
+/// are released. No guest callback and no client synchronization runs under
+/// those locks; the caller must synchronize the exact slot afterwards.
 #[must_use]
 pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
     server: &Server,
@@ -516,18 +519,22 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
     if !java_overworld_in_scope(player) {
         return SnapshotSlotRemoval::NotMatched;
     }
-    let result = {
+    let (result, cleared) = {
         let rules = server.remove_on_interaction_rules_read();
-        player.inventory.take_slot_if_snapshot(snapshot, |stack| {
-            predicate(stack)
-                && remove_on_interaction_match_in(&rules, player, stack)
-                    == RemoveOnInteractionMatch::Match
-        })
+        player.living_entity.remove_slot_and_cancel_active_use(
+            &player.inventory,
+            snapshot,
+            |stack| {
+                predicate(stack)
+                    && remove_on_interaction_match_in(&rules, player, stack)
+                        == RemoveOnInteractionMatch::Match
+            },
+        )
     };
-    if matches!(result, SnapshotSlotRemoval::Removed(_)) {
+    if let Some(cleared) = cleared {
         player
             .living_entity
-            .cancel_active_use_for_slot_snapshot(snapshot);
+            .finish_active_use_cancellation(&cleared);
     }
     result
 }

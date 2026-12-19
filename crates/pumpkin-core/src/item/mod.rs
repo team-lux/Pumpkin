@@ -91,6 +91,15 @@ pub trait ItemBehaviour: Send + Sync {
 
     fn on_stopped_using(&self, _stack: &ItemStack, _player: &Player) {}
 
+    fn on_stopped_using_with_generation(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        _active_generation: u64,
+    ) {
+        self.on_stopped_using(stack, player);
+    }
+
     fn on_spear_jab(&self, _stack: &ItemStack, _player: &Player) {}
 
     fn on_use_tick(
@@ -99,6 +108,17 @@ pub trait ItemBehaviour: Send + Sync {
         _user: &dyn crate::entity::EntityBase,
         _remaining_use_ticks: i32,
     ) {
+    }
+
+    fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        _active_hand: Option<Hand>,
+        _active_generation: u64,
+    ) {
+        self.on_use_tick(stack, user, remaining_use_ticks);
     }
 
     /// Returns the maximum number of ticks this item can be used for.

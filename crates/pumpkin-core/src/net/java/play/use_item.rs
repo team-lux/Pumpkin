@@ -7,6 +7,7 @@ use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 impl JavaClient {
+    #[allow(clippy::too_many_lines)]
     pub fn handle_use_item(&self, player: &Arc<Player>, use_item: &SUseItem, server: &Arc<Server>) {
         if !player.has_client_loaded() {
             return;

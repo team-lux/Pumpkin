@@ -224,6 +224,11 @@ impl JavaClient {
                     }
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
+                    if player.take_cancelled_creative_dig_start(location) {
+                        self.cancel_mining_and_resync(player, &world, location);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
                     let gamemode = player.gamemode.load();
                     // Vanilla STOP_DESTROY_BLOCK only applies to the current destroy target.
                     let is_mining_target = player.mining.load(Ordering::Relaxed)
@@ -254,11 +259,6 @@ impl JavaClient {
                         return;
                     }
 
-                    if player.take_cancelled_creative_dig_start(location) {
-                        self.cancel_mining_and_resync(player, &world, location);
-                        self.update_sequence(player_action.sequence.0);
-                        return;
-                    }
                     if remove_hand_on_interaction(player, server, Hand::Right) {
                         self.cancel_mining_and_resync(player, &world, location);
                         self.update_sequence(player_action.sequence.0);

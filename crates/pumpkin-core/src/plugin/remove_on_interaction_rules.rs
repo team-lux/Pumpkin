@@ -19,8 +19,8 @@
 //! routes treat the result as no matching removal so the interaction proceeds.
 //! Empty stacks never match.
 //!
-//! The Java current-dimension helpers and the writable-book and use-item packet
-//! routes evaluate each rule's dimension scope in the Java player's current
+//! The Java current-dimension helpers and the covered packet routes evaluate
+//! each rule's dimension scope in the Java player's current
 //! world dimension; rules constructed without an explicit scope remain
 //! Overworld-only, and Bedrock and simulated players never match. The preexisting
 //! [`java_overworld_remove_on_interaction_match`],
@@ -52,19 +52,24 @@
 //! synchronization under a registry, active-use, or inventory lock.
 //! Registration itself does not remove, scan, mutate, or cancel anything.
 //!
-//! In this increment two Java packet routes consult the registry in the player's
-//! current dimension: the writable-book edit/sign route and the use-item packet
-//! route (right-click air/item use). The writable-book route validates the
-//! packet's exact source slot (hotbar or off-hand), snapshots that slot, and
-//! atomically removes only that validated snapshot's writable-book stack when a
-//! rule matches. Removal runs before firing the edit event, synchronizes only
-//! that exact slot after the registry and inventory locks are released, and
-//! cancels the edit; it never scans the inventory and no host-side item list is
-//! involved. When no rule matches, the edit/sign event and replacement proceed
-//! as before, and the replacement is committed only while the pre-event slot
-//! snapshot's storage identity, mutation generation, and stack remain unchanged
-//! under the slot lock, so a plugin callback's inventory change is never
-//! overwritten and an ABA change cannot be committed over.
+//! In this increment Java packet routes consult the registry in the player's
+//! current dimension: the writable-book edit/sign route, the use-item packet
+//! route (right-click air/item use), the use-item-on packet route (right-click
+//! block use with the packet hand), the interact packet route (Interact and
+//! InteractAt with the packet hand, Attack with the selected main hand), the
+//! attack packet route (selected main hand), the started-digging action
+//! (selected main hand), and the spear-jab action (selected main hand). The
+//! writable-book route validates the packet's exact source slot (hotbar or
+//! off-hand), snapshots that slot, and atomically removes only that validated
+//! snapshot's writable-book stack when a rule matches. Removal runs before
+//! firing the edit event, synchronizes only that exact slot after the registry
+//! and inventory locks are released, and cancels the edit; it never scans the
+//! inventory and no host-side item list is involved. When no rule matches, the
+//! edit/sign event and replacement proceed as before, and the replacement is
+//! committed only while the pre-event slot snapshot's storage identity,
+//! mutation generation, and stack remain unchanged under the slot lock, so a
+//! plugin callback's inventory change is never overwritten and an ABA change
+//! cannot be committed over.
 //!
 //! The use-item packet route resolves the exact entry hand slot once (selected
 //! hotbar slot for the main hand or fixed off-hand slot), snapshots that slot,
@@ -84,11 +89,33 @@
 //! stack is preserved rather than guessed at or deleted, and the interaction
 //! proceeds through the existing guards, callbacks, statistics, preparation,
 //! and effects as if no rule matched. When no rule matches, those existing
-//! steps proceed as before. Both routes verify the snapshot's
+//! steps proceed as before. Every covered route verifies its snapshot's
 //! storage identity, equipment mapping, mutation generation, and stack contents
-//! under the same slot lock as the rule match and removal, run no guest callback
-//! and perform no client synchronization under those locks, and never scan the
-//! inventory or use a host-side item list.
+//! under the same slot lock as the rule match and removal, runs no guest
+//! callback and performs no client synchronization under those locks, and never
+//! scans the inventory or uses a host-side item list.
+//!
+//! The use-item-on route validates target reach, face, and the packet hand
+//! before removing and stops before spectator menu handling, events,
+//! statistics, item use, and block placement or use; on removal or conflict it
+//! resynchronizes the exact slot and the clicked and adjacent blocks. The
+//! interact route validates the target and reach, resolves the packet hand, and
+//! removes before spectator camera handling, entity interact events, item use
+//! on the entity, and attacks. The attack route validates the target, reach,
+//! and invalid-target rules and removes before entity interact events and the
+//! attack. The started-digging route validates reach and removes before
+//! callbacks, statistics, and block breaking; on removal or conflict it
+//! resynchronizes the exact slot and clicked block and acknowledges the
+//! sequence. The spear-jab route removes before the jab effect and its swing.
+//! These guards add no game-mode gate, so creative and spectator paths that
+//! reach the interaction are covered; existing spectator menu and camera paths
+//! are guarded before they run, while handlers that already return early for
+//! spectators before validation (the attack packet and spear-jab action) retain
+//! that no-op behavior. Cancelling does not swing the hand, open a screen, or
+//! transfer items. Arm-swing animation packets, inventory and container clicks
+//! or transfers, creative slot changes, dropping, pickup, crafting, sign
+//! editing, bundle selection, and mid-active-use ticks, completion, and release
+//! are not covered by these route hooks.
 //!
 //! Mid-use behavior is otherwise unchanged: a matched stack installed by a
 //! consume or interact callback during the same use-item handling is not removed
@@ -310,10 +337,10 @@ pub enum RemoveOnInteractionMatch {
 
 /// Server-owned registry of plugin-declared remove-on-interaction rules.
 ///
-/// The registry is in memory only. The Java writable-book edit/sign and use-item
-/// packet routes consult it in the player's current world dimension and match
-/// rules whose dimension scope includes that dimension; rules constructed
-/// without an explicit scope remain Overworld-only.
+/// The registry is in memory only. The covered Java packet routes consult it in
+/// the player's current world dimension and match rules whose dimension scope
+/// includes that dimension; rules constructed without an explicit scope remain
+/// Overworld-only.
 #[derive(Default)]
 pub struct RemoveOnInteractionRuleRegistry {
     inner: RwLock<Inner>,

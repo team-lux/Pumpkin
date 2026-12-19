@@ -21,10 +21,10 @@
 //! A scoped guest requires a host that provides the separate scoped interfaces;
 //! older hosts that only provide the canonical `plugin` world reject the opt-in
 //! world. This increment supports the opt-in world for Wasm guests only; native
-//! WIT guests stay on the canonical `plugin` world. The Java writable-book
-//! edit/sign and use-item packet routes honor the rule's dimension scope in the
-//! Java player's current dimension, so an `overworld` rule applies only in the
-//! Overworld and an `all-dimensions` rule applies in every dimension. Only Java
+//! WIT guests stay on the canonical `plugin` world. The covered Java packet
+//! interaction routes honor the rule's dimension scope in the Java player's
+//! current dimension, so an `overworld` rule applies only in the Overworld and
+//! an `all-dimensions` rule applies in every dimension. Only Java
 //! players are matched; Bedrock and simulated players are never matched.
 
 pub use crate::wit::pumpkin::plugin::remove_on_interaction_rules_with_dimension_scope::{

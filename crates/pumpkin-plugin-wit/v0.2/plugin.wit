@@ -39,8 +39,8 @@ world plugin {
     /// Provides runtime-only declarative item deny-rule registration.
     import deny-rules;
     /// Provides runtime-only declarative remove-on-interaction rule
-    /// registration and enforcement for the Java writable-book edit/sign and
-    /// use-item packet routes in the player's current dimension.
+    /// registration and enforcement for the covered Java packet interaction
+    /// routes in the player's current dimension.
     import remove-on-interaction-rules;
     /// Provides runtime-only declarative entity spawn deny-rule registration
     /// and enforcement.

@@ -379,6 +379,33 @@ impl JavaClient {
     }
 }
 
+/// Removes a rule-matched stack from the exact hand snapshot and resynchronizes
+/// that exact slot.
+///
+/// The hand snapshot is taken once for the supplied hand (the selected hotbar
+/// slot or the fixed off-hand slot). A snapshot conflict removes nothing but
+/// still resynchronizes the exact slot and stops the interaction. Uninspectable
+/// named-potion candidates are preserved and treated as no matching removal.
+#[must_use]
+pub(crate) fn remove_hand_on_interaction(player: &Player, server: &Server, hand: Hand) -> bool {
+    if !server.has_remove_on_interaction_rules() {
+        return false;
+    }
+    let inventory = player.inventory();
+    let Some(snapshot) = inventory.snapshot_hand(hand) else {
+        return false;
+    };
+    match java_remove_on_interaction_stack_in_slot_from_snapshot(server, player, &snapshot, |_| {
+        true
+    }) {
+        SnapshotSlotRemoval::Removed(_) | SnapshotSlotRemoval::Conflict => {
+            sync_exact_slot(player, snapshot.slot());
+            true
+        }
+        SnapshotSlotRemoval::NotMatched => false,
+    }
+}
+
 /// Sends the authoritative stack for a hand slot as a single container slot
 /// update.
 ///

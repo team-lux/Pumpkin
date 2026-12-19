@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::net::java::play::use_item::remove_hand_on_interaction;
 
 /// Vanilla `ServerPlayerGameMode.handleBlockBreakAction` accepts a finished dig once the
 /// break progress reaches 0.7, so a client finish that arrives a little early still counts.
@@ -31,6 +32,11 @@ impl JavaClient {
                     let position = player_action.position;
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
+                        self.sync_block_state_to_client(&world, position);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
                     let (block, state) = world.get_block_and_state(&position);
 
                     if let Some(server_arc) = world.server.upgrade() {
@@ -311,6 +317,9 @@ impl JavaClient {
                     if player.gamemode.load() == GameMode::Spectator {
                         return;
                     }
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
+                        return;
+                    }
 
                     let stack = player.inventory().held_item();
                     server.item_registry.on_spear_jab(&stack, player);
@@ -336,7 +345,7 @@ impl JavaClient {
         );
     }
 
-    fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {
+    pub(super) fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {
         let real_state_id = world.get_block_state_id(&position);
         let player = self.player.load_full();
         let player = player.as_ref().as_ref();

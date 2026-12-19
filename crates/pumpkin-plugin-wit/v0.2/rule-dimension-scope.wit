@@ -91,10 +91,10 @@ interface deny-rules-with-dimension-scope {
 /// whole rule before changing the registry, and runs no guest callback.
 ///
 /// The dimension scope is either `overworld` or `all-dimensions`. The Java
-/// writable-book edit/sign and use-item packet routes honor the rule's dimension
-/// scope in the Java player's current dimension, so an `overworld` rule applies
-/// only in the Overworld and an `all-dimensions` rule applies in every
-/// dimension. Only Java players are matched; Bedrock and simulated players are
+/// covered Java packet interaction routes honor the rule's dimension scope in
+/// the Java player's current dimension, so an `overworld` rule applies only in
+/// the Overworld and an `all-dimensions` rule applies in every dimension. Only
+/// Java players are matched; Bedrock and simulated players are
 /// never matched. The canonical `remove-on-interaction-rules` interface
 /// documents the covered routes and their behavior.
 interface remove-on-interaction-rules-with-dimension-scope {
@@ -108,7 +108,7 @@ interface remove-on-interaction-rules-with-dimension-scope {
         /// Applies only in the Overworld.
         overworld,
         /// Applies in every dimension. Honored outside the Overworld by the
-        /// Java writable-book edit/sign and use-item packet routes.
+        /// covered Java packet interaction routes.
         all-dimensions,
     }
 
@@ -120,10 +120,9 @@ interface remove-on-interaction-rules-with-dimension-scope {
     /// until the handle is dropped or the plugin store or server is torn down.
     /// Dropping a handle cannot remove another store's registration. The call is
     /// synchronous and runs no guest callback. The registered rule is consulted
-    /// by the canonical Java writable-book edit/sign and use-item packet routes in
-    /// the player's current dimension when its dimension scope includes that
-    /// dimension, with the behavior documented on
-    /// `remove-on-interaction-rules`.
+    /// by the covered Java packet interaction routes in the player's current
+    /// dimension when its dimension scope includes that dimension, with the
+    /// behavior documented on `remove-on-interaction-rules`.
     register-rule: func(
         rule: remove-on-interaction-rule,
         dimension-scope: rule-dimension-scope,

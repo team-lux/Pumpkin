@@ -12,45 +12,61 @@
 //! it, so the covered routes proceed with the interaction as if no rule
 //! matched. Empty stacks never match.
 //!
-//! In this increment two Java packet routes consult this registry in the Java
-//! player's current dimension: the writable-book edit/sign route and the
-//! use-item packet route (right-click air/item use). The writable-book route
-//! validates the packet's exact source slot (hotbar or off-hand), snapshots that
-//! slot, and atomically removes only that validated snapshot's writable-book
-//! stack when a rule matches. Removal runs before firing the edit event and
-//! cancels the edit. The use-item packet route resolves the exact entry hand
-//! slot once (selected hotbar slot or fixed off-hand slot), snapshots it, and
-//! atomically removes only that validated snapshot's whole stack when a rule
-//! matches; removal runs before the existing banned-potion and deny guards,
+//! In this increment Java packet routes consult this registry in the Java
+//! player's current dimension: the writable-book edit/sign route, the use-item
+//! packet route (right-click air/item use), the use-item-on packet route
+//! (right-click block use with the packet hand), the interact packet route
+//! (entity Interact/InteractAt with the packet hand, Attack with the selected
+//! main hand), the attack packet route (selected main hand), started digging
+//! (selected main hand), and spear jab (selected main hand). The writable-book
+//! route validates the packet's exact source slot (hotbar or off-hand),
+//! snapshots that slot, and atomically removes only that validated snapshot's
+//! writable-book stack when a rule matches. Removal runs before firing the edit
+//! event and cancels the edit. The use-item packet route resolves the exact
+//! entry hand slot once (selected hotbar slot or fixed off-hand slot), snapshots
+//! it, and atomically removes only that validated snapshot's whole stack when a
+//! rule matches; removal runs before the existing banned-potion and deny guards,
 //! consume/interact callbacks, statistics, active-hand preparation, and item
 //! effects, cancels any active hand use owned by that exact removed snapshot
-//! state, synchronizes only that exact slot, and stops the interaction. In both
-//! routes the snapshot's storage identity, equipment mapping, mutation
-//! generation, and stack contents are verified under the same slot lock as the
-//! rule match and removal; a changed slot is a conflict that removes nothing and
-//! resynchronizes the exact slot instead of deleting a replacement stack, the
-//! use-item route also stops that interaction, and a later selected-slot change
-//! cannot redirect removal or synchronization. Removed stacks are replaced with
-//! an empty stack (discarding all stack data, including bundle contents), with
-//! no guest callback or client synchronization under the registry, active-use,
-//! or inventory locks; only that exact slot is synchronized afterwards. When no
+//! state, synchronizes only that exact slot, and stops the interaction. The
+//! other routes take an exact hand snapshot, validate target reach and hand
+//! where the packet carries them, remove before their interaction callbacks,
+//! statistics, or effects, synchronize only that exact slot, and cancel the
+//! click; use-item-on also resynchronizes the clicked and adjacent blocks, and
+//! started digging resynchronizes the clicked block and acknowledges its
+//! sequence. Guards add no game-mode gate, so creative and spectator paths that
+//! reach the interaction are covered; existing spectator menu and camera paths
+//! are guarded before they run, while handlers that already return early for
+//! spectators before validation (attack packet and spear jab) keep that no-op.
+//! Cancelling does not swing the hand, open a screen, or transfer items;
+//! arm-swing animation packets, inventory and container clicks or transfers,
+//! creative slot changes, dropping, pickup, crafting, sign editing, bundle
+//! selection, and mid-active-use transitions remain uncovered. In every route
+//! the snapshot's storage identity, equipment mapping, mutation generation, and
+//! stack contents are verified under the same slot lock as the rule match and
+//! removal; a changed slot is a conflict that removes nothing, stops that
+//! interaction, and resynchronizes the exact slot instead of deleting a
+//! replacement stack, and a later selected-slot change cannot redirect removal
+//! or synchronization. Removed stacks are replaced with an empty stack
+//! (discarding all stack data, including bundle contents), with no guest
+//! callback or client synchronization under the registry, active-use, or
+//! inventory locks; only that exact slot is synchronized afterwards. When no
 //! rule matches, existing behavior proceeds as before, with the edit/sign
 //! replacement committed only while the pre-event slot snapshot's storage
 //! identity, generation, and stack remain unchanged under the slot lock, so a
 //! plugin callback's inventory change is never overwritten. No inventory scan or
 //! host-side item list is used. The returned host resource owns one
-//! registration; dropping the guest handle
-//! deletes the resource and drops its lease, and plugin store teardown drops
-//! retained handles too. The separate
+//! registration; dropping the guest handle deletes the resource and drops its
+//! lease, and plugin store teardown drops retained handles too. The separate
 //! `remove-on-interaction-rules-with-dimension-scope` interface in the opt-in
 //! `plugin-with-rule-dimension-scope` world accepts an explicit `overworld` or
 //! `all-dimensions` scope and shares this registry, owner, limits, and canonical
-//! handle. The writable-book and use-item packet routes honor that scope in the
-//! Java player's current dimension, so canonical and explicit `overworld` rules
-//! apply only in the Overworld while `all-dimensions` rules apply in every
-//! dimension; only Java players are matched, and Bedrock and simulated players
-//! are never matched. Existing item deny-rule and entity spawn deny-rule
-//! registries are separate and unchanged.
+//! handle. Covered routes honor that scope in the Java player's current
+//! dimension, so canonical and explicit `overworld` rules apply only in the
+//! Overworld while `all-dimensions` rules apply in every dimension; only Java
+//! players are matched, and Bedrock and simulated players are never matched.
+//! Existing item deny-rule and entity spawn deny-rule registries are separate
+//! and unchanged.
 
 use pumpkin_core::plugin::{
     MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN, RemoveOnInteractionRule,

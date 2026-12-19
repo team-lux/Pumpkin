@@ -7,39 +7,55 @@ package pumpkin:plugin@0.2.0;
 /// replace another plugin store's rules. The host indexes them by exact item
 /// key and optional base potion. Registration itself is synchronous and runs no
 /// guest callback; it does not remove, scan, mutate, or cancel anything. In
-/// this increment two Java packet routes consult registered rules in the Java
-/// player's current dimension: the writable-book edit/sign route and the
-/// use-item packet route (right-click air/item use). The writable-book route
-/// validates the packet's exact source slot (hotbar or off-hand), snapshots that
-/// slot, and atomically removes only that validated snapshot's writable-book
-/// stack when a rule matches. Removal runs before firing the edit event and
-/// cancels the edit. The use-item packet route resolves the exact entry hand
-/// slot once (selected hotbar slot or fixed off-hand slot), snapshots it, and
-/// atomically removes only that validated snapshot's whole stack when a rule
-/// matches; removal runs before the existing banned-potion and deny guards,
+/// this increment Java packet routes consult registered rules in the Java
+/// player's current dimension: the writable-book edit/sign route, the use-item
+/// packet route (right-click air/item use), the use-item-on packet route
+/// (right-click block use with the packet hand), the interact packet route
+/// (entity Interact/InteractAt with the packet hand, Attack with the selected
+/// main hand), the attack packet route (selected main hand), started digging
+/// (selected main hand), and spear jab (selected main hand). The writable-book
+/// route validates the packet's exact source slot (hotbar or off-hand),
+/// snapshots that slot, and atomically removes only that validated snapshot's
+/// writable-book stack when a rule matches. Removal runs before firing the edit
+/// event and cancels the edit. The use-item packet route resolves the exact
+/// entry hand slot once (selected hotbar slot or fixed off-hand slot), snapshots
+/// it, and atomically removes only that validated snapshot's whole stack when a
+/// rule matches; removal runs before the existing banned-potion and deny guards,
 /// consume/interact callbacks, statistics, active-hand preparation, and item
 /// effects, cancels any active hand use owned by that exact removed snapshot
-/// state, synchronizes only that exact slot, and stops the interaction. Rules
+/// state, synchronizes only that exact slot, and stops the interaction. The
+/// other routes take an exact hand snapshot, validate target reach and hand
+/// where the packet carries them, remove before their interaction callbacks,
+/// statistics, or effects, synchronize only that exact slot, and cancel the
+/// click; use-item-on also resynchronizes the clicked and adjacent blocks, and
+/// started digging resynchronizes the clicked block and acknowledges its
+/// sequence. Guards add no game-mode gate, so creative and spectator paths that
+/// reach the interaction are covered; existing spectator menu and camera paths
+/// are guarded before they run, while handlers that already return early for
+/// spectators before validation (attack packet and spear jab) keep that no-op.
+/// Cancelling does not swing the hand, open a screen, or transfer items;
+/// arm-swing animation packets, inventory and container clicks or transfers,
+/// creative slot changes, dropping, pickup, crafting, sign editing, bundle
+/// selection, and mid-active-use transitions remain uncovered. Rules
 /// registered through this canonical interface keep the Overworld-only default
 /// scope and so apply only in the Overworld; an explicit dimension scope
 /// registered through `remove-on-interaction-rules-with-dimension-scope` can
 /// apply in another dimension the player is in. Only Java players are matched;
-/// Bedrock and simulated players are never matched. In both routes the
+/// Bedrock and simulated players are never matched. In every route the
 /// snapshot's storage identity, equipment mapping, mutation generation, and
 /// stack contents are verified under the same slot lock as the rule match and
-/// removal; a changed slot is a conflict that removes nothing and resynchronizes
-/// the exact slot instead of deleting a replacement stack, the use-item route
-/// also stops that interaction, and a later selected-slot change cannot redirect
-/// removal or synchronization. Removed stacks are replaced with an empty stack
+/// removal; a changed slot is a conflict that removes nothing, stops that
+/// interaction, and resynchronizes the exact slot instead of deleting a
+/// replacement stack, and a later selected-slot change cannot redirect removal
+/// or synchronization. Removed stacks are replaced with an empty stack
 /// (discarding all stack data, including bundle contents), with no guest
 /// callback or client synchronization under the registry, active-use, or
 /// inventory locks; only that exact slot is synchronized afterwards. No
 /// inventory scan or host-side item list is involved. When no rule matches,
-/// existing behavior proceeds as before,
-/// with the edit/sign replacement committed only while the pre-event slot
-/// snapshot's storage identity, generation, and stack remain unchanged under the
-/// slot lock so callback changes are never overwritten. Existing item deny-rule,
-/// entity spawn
+/// existing behavior proceeds as before, with the edit/sign replacement
+/// committed only while the pre-event slot snapshot's storage identity,
+/// generation, and stack remain unchanged under the slot lock so callback
+/// changes are never overwritten. Existing item deny-rule, entity spawn
 /// deny-rule, event, and banned-potion guards remain separate and unchanged.
 ///
 /// Matching semantics mirror item deny-rule item/potion matching. A rule without
@@ -87,9 +103,9 @@ interface remove-on-interaction-rules {
     /// the registry unchanged and creates no handle. On success, the rule remains
     /// until the handle is dropped or the plugin store or server is torn down.
     /// Dropping a handle cannot remove another store's registration. The call is
-    /// synchronous and runs no guest callback. In this increment the Java
-    /// writable-book edit/sign and use-item packet routes enforce registered
-    /// rules in the player's current dimension, and canonical registrations keep
-    /// the Overworld-only default scope.
+    /// synchronous and runs no guest callback. In this increment the covered Java
+    /// packet interaction routes described above enforce registered rules in the
+    /// player's current dimension, and canonical registrations keep the
+    /// Overworld-only default scope.
     register-rule: func(rule: remove-on-interaction-rule) -> result<remove-on-interaction-rule-registration, string>;
 }

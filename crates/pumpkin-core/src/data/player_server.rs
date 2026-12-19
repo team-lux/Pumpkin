@@ -282,6 +282,16 @@ impl ServerPlayerData {
         })
     }
 
+    pub fn shared_ranges(
+        &self,
+        grant: &StorageGrant,
+        first: u32,
+        width: u8,
+        ordinal: u32,
+    ) -> Result<(u32, Option<u32>), PlayerDataError> {
+        self.storage.shared_ranges(grant.key(first), width, ordinal)
+    }
+
     pub fn shared_slot(
         &self,
         grant: &StorageGrant,

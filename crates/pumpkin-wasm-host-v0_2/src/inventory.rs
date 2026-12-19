@@ -1046,6 +1046,34 @@ fn update_cursor_stack(
 }
 
 impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+    async fn shared_ranges(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        grant: u64,
+        first: u32,
+        width: u8,
+        ordinal: u32,
+    ) -> wasmtime::Result<Result<(u32, Option<u32>), ()>> {
+        let player = accessor.get_res(&res)?;
+        let Some(delegate) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Err(()));
+        };
+        let server = accessor.server()?;
+        let Some(grant) = server
+            .player_data_storage
+            .grants
+            .acquire(grant, &delegate, &player)
+        else {
+            return Ok(Err(()));
+        };
+        let result = super::run_blocking(accessor, move || {
+            server
+                .player_data_storage
+                .shared_ranges(&grant, first, width, ordinal)
+        })
+        .await?;
+        Ok(result.map_err(|error| tracing::error!("Shared storage range read failed: {error}")))
+    }
     async fn shared_slots(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

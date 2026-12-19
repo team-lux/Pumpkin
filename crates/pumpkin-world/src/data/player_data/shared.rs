@@ -1,7 +1,10 @@
 use super::{PlayerDataError as Error, PlayerDataStorage};
 use pumpkin_nbt::compound::NbtCompound;
+use std::collections::{BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf, sync::RwLockReadGuard};
 use uuid::Uuid;
+
+pub(super) type SlotIndex = HashMap<String, BTreeSet<u32>>;
 
 const JOURNAL: &str = "shared-transfer.pending";
 
@@ -13,7 +16,7 @@ pub struct SharedSlot<'a> {
 }
 
 impl SharedSlot<'_> {
-    fn path(self, store: &PlayerDataStorage) -> Result<PathBuf, Error> {
+    fn prefix(self) -> Result<String, Error> {
         if self.owner.is_empty() || self.owner.len() > 96 {
             return Err(Error::Nbt("Invalid storage owner".into()));
         }
@@ -22,9 +25,12 @@ impl SharedSlot<'_> {
             use std::fmt::Write;
             write!(name, "{byte:02x}").map_err(|_| invalid())?;
         }
+        Ok(format!("{name}-{}", self.storage))
+    }
+    fn path(self, store: &PlayerDataStorage) -> Result<PathBuf, Error> {
         Ok(store
             .data_path
-            .join(format!("{name}-{}-{}.nbt", self.storage, self.slot)))
+            .join(format!("{}-{}.nbt", self.prefix()?, self.slot)))
     }
 }
 
@@ -82,6 +88,14 @@ impl PlayerDataStorage {
         self.sync_directory()?;
         self.replace(&self.get_player_data_path(&uuid), player.clone())?;
         self.replace(&path, slot.clone())?;
+        if let Some(index) = self.shared_index.lock().map_err(|_| invalid())?.as_mut() {
+            let slots = index.entry(key.prefix()?).or_default();
+            if slot.get("Item").is_some() {
+                slots.insert(key.slot);
+            } else {
+                slots.remove(&key.slot);
+            }
+        }
         fs::remove_file(self.data_path.join(JOURNAL))?;
         self.sync_directory()?;
         Ok(())
@@ -97,6 +111,66 @@ impl PlayerDataStorage {
             revision(slot)?;
         }
         Ok(data)
+    }
+
+    /// Count nonempty ranges beyond the configured capacity, returning the requested range start.
+    pub fn shared_ranges(
+        &self,
+        key: SharedSlot<'_>,
+        width: u8,
+        ordinal: u32,
+    ) -> Result<(u32, Option<u32>), Error> {
+        if !self.save_enabled || width == 0 {
+            return Err(invalid());
+        }
+        let _guard = self.ready()?;
+        let mut cache = self.shared_index.lock().map_err(|_| invalid())?;
+        if cache.is_none() {
+            let mut index = SlotIndex::new();
+            for file in fs::read_dir(&self.data_path)? {
+                let name = file?.file_name();
+                if let Some((prefix, number)) = name
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(".nbt"))
+                    .and_then(|s| s.rsplit_once('-'))
+                    && prefix.starts_with("shared-")
+                    && let Ok(slot) = number.parse::<u32>()
+                {
+                    index.entry(prefix.to_owned()).or_default().insert(slot);
+                }
+            }
+            *cache = Some(index);
+        }
+        let prefix = key.prefix()?;
+        let Some(slots) = cache.as_mut().and_then(|index| index.get_mut(&prefix)) else {
+            return Ok((0, None));
+        };
+        let mut count = 0u32;
+        let mut requested = None;
+        let mut last = None;
+        let mut empty = Vec::new();
+        for &slot in slots.range(key.slot..) {
+            let first = slot - (slot - key.slot) % u32::from(width);
+            if last == Some(first) {
+                continue;
+            }
+            let data =
+                Self::read_data(&SharedSlot { slot, ..key }.path(self)?)?.ok_or_else(invalid)?;
+            revision(&data)?;
+            if data.get("Item").is_none() {
+                empty.push(slot);
+                continue;
+            }
+            last = Some(first);
+            if count == ordinal {
+                requested = Some(first);
+            }
+            count = count.checked_add(1).ok_or_else(invalid)?;
+        }
+        for slot in empty {
+            slots.remove(&slot);
+        }
+        Ok((count, requested))
     }
 
     /// A published record owns both after-images, even if installation must finish on restart.

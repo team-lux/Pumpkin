@@ -103,6 +103,8 @@ interface inventory {
         /// Bound to this player session, the issuer instance and the named delegate.
         grant-shared-storage: func(storage: u64, delegate: string) -> option<u64>;
         shared-access-current: func(grant: u64) -> bool;
+        /// Count occupied ranges at or beyond first and locate one by zero-based ordinal.
+        shared-ranges: async func(grant: u64, first: u32, width: u8, ordinal: u32) -> result<tuple<u32,option<u32>>>;
 
         /// At most 54 slots. Each revision applies only to its corresponding item.
         shared-slots: async func(grant: u64, first: u32, count: u8) -> result<list<tuple<s64, option<item-stack>>>>;

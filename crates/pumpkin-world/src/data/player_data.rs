@@ -19,6 +19,7 @@ pub struct PlayerDataStorage {
     /// Whether player data saving is enabled
     save_enabled: bool,
     recovery_pending: RwLock<bool>,
+    shared_index: std::sync::Mutex<Option<shared::SlotIndex>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +51,7 @@ impl PlayerDataStorage {
             data_path: path,
             save_enabled: enabled,
             recovery_pending: RwLock::new(true),
+            shared_index: std::sync::Mutex::default(),
         }
     }
 

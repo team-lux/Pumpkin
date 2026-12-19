@@ -7,12 +7,12 @@
 wasmtime::component::bindgen!({
     path: "../pumpkin-plugin-wit/v0.2",
     interfaces: "
-        import pumpkin:plugin/deny-rules-with-dimension-scope@0.2.0;
-        import pumpkin:plugin/remove-on-interaction-rules-with-dimension-scope@0.2.0;
+        import pumpkin:plugin/deny-rules-with-dimension-scope@0.2.1;
+        import pumpkin:plugin/remove-on-interaction-rules-with-dimension-scope@0.2.1;
     ",
     with: {
-        "pumpkin:plugin/deny-rules@0.2.0": crate::pumpkin::plugin::deny_rules,
-        "pumpkin:plugin/remove-on-interaction-rules@0.2.0": crate::pumpkin::plugin::remove_on_interaction_rules,
+        "pumpkin:plugin/deny-rules@0.2.1": crate::pumpkin::plugin::deny_rules,
+        "pumpkin:plugin/remove-on-interaction-rules@0.2.1": crate::pumpkin::plugin::remove_on_interaction_rules,
     },
     imports: { default: trappable },
 });

@@ -354,7 +354,7 @@ impl PiglinAi {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for slot in &SAFE_ARMOR_SLOTS {
-            if let Some(stack) = guard.equipment.get(slot)
+            if let Some(stack) = guard.items().get(slot)
                 && !stack.is_empty()
                 && stack.item.has_tag(&tag::Item::MINECRAFT_PIGLIN_SAFE_ARMOR)
             {

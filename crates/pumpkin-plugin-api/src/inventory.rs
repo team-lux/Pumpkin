@@ -2,6 +2,9 @@
 //!
 //! This module provides a unified API for inspecting, modifying, and interacting
 //! with player inventories, ender chests, custom GUIs, and container block entities.
+//! `PlayerInventory::plugin_slot` returns a copy scoped to this plugin and player.
+//! `PlayerInventory::transfer_plugin_slot` consumes a comparison stack, not a
+//! replacement item. A save error after a move must not trigger an automatic retry.
 //!
 //! # Examples
 //!
@@ -29,4 +32,6 @@
 //! }
 //! ```
 
-pub use crate::wit::pumpkin::plugin::inventory::{Inventory, PlayerInventory};
+pub use crate::wit::pumpkin::plugin::inventory::{
+    Inventory, PlayerInventory, revoke_shared_storage,
+};

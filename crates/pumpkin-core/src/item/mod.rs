@@ -1,3 +1,4 @@
+pub mod carried;
 pub mod items;
 pub mod potion;
 pub mod registry;
@@ -13,6 +14,7 @@ use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -49,6 +51,20 @@ pub trait ItemBehaviour: Send + Sync {
         self.normal_use_with_rotation(item, player, yaw, pitch);
     }
 
+    /// Same as [`Self::normal_use_with_hand`], carrying the original exact
+    /// hand snapshot captured by the dispatching packet when available.
+    fn normal_use_with_hand_snapshot(
+        &self,
+        item: &Item,
+        player: &Player,
+        yaw: f32,
+        pitch: f32,
+        hand: Hand,
+        _snapshot: Option<&SlotSnapshot>,
+    ) {
+        self.normal_use_with_hand(item, player, yaw, pitch, hand);
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn use_on_block(
         &self,
@@ -63,6 +79,22 @@ pub trait ItemBehaviour: Send + Sync {
         BlockActionResult::Pass
     }
 
+    /// Same as [`Self::use_on_block`], with the using hand when it is known.
+    #[expect(clippy::too_many_arguments)]
+    fn use_on_block_with_hand(
+        &self,
+        item: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        face: BlockDirection,
+        cursor_pos: Vector3<f32>,
+        block: &Block,
+        _hand: Option<Hand>,
+        server: &Server,
+    ) -> BlockActionResult {
+        self.use_on_block(item, player, location, face, cursor_pos, block, server)
+    }
+
     fn use_on_entity(
         &self,
         _item: &mut ItemStack,
@@ -74,6 +106,15 @@ pub trait ItemBehaviour: Send + Sync {
 
     fn on_stopped_using(&self, _stack: &ItemStack, _player: &Player) {}
 
+    fn on_stopped_using_with_generation(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        _active_generation: u64,
+    ) {
+        self.on_stopped_using(stack, player);
+    }
+
     fn on_spear_jab(&self, _stack: &ItemStack, _player: &Player) {}
 
     fn on_use_tick(
@@ -82,6 +123,17 @@ pub trait ItemBehaviour: Send + Sync {
         _user: &dyn crate::entity::EntityBase,
         _remaining_use_ticks: i32,
     ) {
+    }
+
+    fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        _active_hand: Option<Hand>,
+        _active_generation: u64,
+    ) {
+        self.on_use_tick(stack, user, remaining_use_ticks);
     }
 
     /// Returns the maximum number of ticks this item can be used for.

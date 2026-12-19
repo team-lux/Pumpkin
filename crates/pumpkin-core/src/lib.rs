@@ -241,6 +241,28 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
             pending.close();
         }
         PacketHandlerResult::ReadyToPlay(profile, config) => {
+            // World removal precedes the disconnect save, so world membership alone
+            // cannot protect a reconnect from loading the previous snapshot.
+            let storage = &server.player_data_storage;
+            let mut session = storage.begin_session(profile.id);
+            if let Err(done) = &session
+                && server
+                    .get_player_by_uuid(profile.id)
+                    .is_none_or(|p| p.client.closed())
+                && tokio::time::timeout(Duration::from_secs(5), done.cancelled())
+                    .await
+                    .is_ok()
+            {
+                session = storage.begin_session(profile.id);
+            }
+            let Ok(_session) = session else {
+                pending.kick(TextComponent::translate_cross(
+                    pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                    pumpkin_data::translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                    [],
+                )).await;
+                return;
+            };
             let mut java_client =
                 JavaClient::from_pending(pending, profile.clone(), config.clone());
             java_client.configure_waypoint_lease_limit(

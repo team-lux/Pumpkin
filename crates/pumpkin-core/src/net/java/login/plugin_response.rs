@@ -79,20 +79,21 @@ impl PendingConnection {
     /// Returns `false` when the old session is still there after the timeout (for example when a
     /// plugin cancelled the kick); the caller must then reject the new login.
     async fn evict_previous_session(server: &Arc<Server>, profile: &GameProfile) -> bool {
-        let Some(old_player) = server.get_player_by_uuid(profile.id) else {
-            return true;
-        };
-        tracing::warn!(
-            "Disconnecting stale session for {} ({}) on new login",
-            profile.name,
-            profile.id
-        );
-        old_player.kick(
-            crate::DisconnectReason::Kicked,
-            &TextComponent::text("Logged in from another location"),
-        );
+        if let Some(old_player) = server.get_player_by_uuid(profile.id) {
+            tracing::warn!(
+                "Disconnecting stale session for {} ({}) on new login",
+                profile.name,
+                profile.id
+            );
+            old_player.kick(
+                crate::DisconnectReason::Kicked,
+                &TextComponent::text("Logged in from another location"),
+            );
+        }
         let deadline = tokio::time::Instant::now() + Self::SESSION_EVICTION_TIMEOUT;
-        while server.get_player_by_uuid(profile.id).is_some() {
+        while server.player_data_storage.has_session(profile.id)
+            || server.get_player_by_uuid(profile.id).is_some()
+        {
             if tokio::time::Instant::now() >= deadline {
                 return false;
             }

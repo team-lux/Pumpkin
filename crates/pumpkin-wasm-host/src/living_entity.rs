@@ -419,9 +419,9 @@ impl HostLivingEntity for PluginHostState {
                 pumpkin_data::data_component_impl::EquipmentSlot,
                 pumpkin_data::item_stack::ItemStack,
             )> = equipment
-                .equipment
-                .drain()
-                .map(|(slot, _)| (slot, pumpkin_data::item_stack::ItemStack::EMPTY.clone()))
+                .take_all()
+                .into_keys()
+                .map(|slot| (slot, pumpkin_data::item_stack::ItemStack::EMPTY.clone()))
                 .collect();
             drop(equipment);
 

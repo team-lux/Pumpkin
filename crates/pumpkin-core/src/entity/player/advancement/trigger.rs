@@ -353,7 +353,7 @@ impl Player {
                 let mut slots_empty = 0;
                 let mut slots_occupied = 0;
 
-                if let Ok(main_inv) = self.inventory.main_inventory.try_read() {
+                if let Ok(main_inv) = self.inventory.main_inventory().try_read() {
                     for stack in main_inv.iter() {
                         if stack.is_empty() {
                             slots_empty += 1;
@@ -371,7 +371,7 @@ impl Player {
                     }
                 }
                 if let Ok(equipment) = self.inventory.entity_equipment.try_lock() {
-                    for stack in equipment.equipment.values() {
+                    for stack in equipment.items().values() {
                         if !stack.is_empty() {
                             inventory_items.push((
                                 stack.item.registry_key,
@@ -419,7 +419,7 @@ impl Player {
                     .ok()
                     .and_then(|guard| {
                         guard
-                            .equipment
+                            .items()
                             .get(&pumpkin_data::data_component_impl::EquipmentSlot::FEET)
                             .filter(|stack| !stack.is_empty())
                             .map(|stack| stack.item.registry_key.to_string())

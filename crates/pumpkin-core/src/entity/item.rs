@@ -34,6 +34,7 @@ use std::sync::{
 use super::{Entity, EntityBase, living::LivingEntity, player::Player};
 use crate::block::blocks::bubble_column::SURFACE_UPWARD_ACCELERATION;
 use crate::item::potion::PotionContents;
+use crate::plugin::{DenyActions, java_in_scope};
 use crate::world::entity_islands::{self, AuditedReach};
 
 pub struct ItemEntity {
@@ -604,6 +605,17 @@ impl ItemEntity {
             entity.velocity_dirty.store(true, Ordering::SeqCst);
         }
     }
+
+    fn deny_registered_pickup(&self, player: &Player, stack: &ItemStack) -> bool {
+        if !java_in_scope(player) {
+            return false;
+        }
+        let Some(server) = self.entity.world.load().server.upgrade() else {
+            return false;
+        };
+        let rules = server.deny_rules_read();
+        rules.java_action_denied(player, stack, DenyActions::PLAYER_PICKUP)
+    }
 }
 
 impl EntityBase for ItemEntity {
@@ -804,6 +816,7 @@ impl EntityBase for ItemEntity {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_player_collision(&self, player: &Arc<Player>) {
         // Vanilla `playerTouch`: pickup only when `pickupDelay == 0`.
         if self.pickup_delay.load(Ordering::Relaxed) != 0 {
@@ -835,6 +848,9 @@ impl EntityBase for ItemEntity {
             if deny_banned_potion_pickup && PotionContents::is_banned_potion_variant(&stack) {
                 return;
             }
+            if self.deny_registered_pickup(player, &stack) {
+                return;
+            }
             (stack.item.registry_key.to_string(), stack.item_count)
         };
         if self.entity.world.load().cancelled_by_plugin(|| {
@@ -855,6 +871,19 @@ impl EntityBase for ItemEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // A plugin or another thread may have removed the entity while the event fired.
             if stack.is_empty() || self.entity.removed.load(Ordering::SeqCst) {
+                return;
+            }
+            let server = self.entity.world.load().server.upgrade();
+            // Keep the rule read guard across the actual inventory insert so a
+            // concurrent registration cannot slip between the check and transfer.
+            let rules = if java_in_scope(player) {
+                server.as_ref().map(|server| server.deny_rules_read())
+            } else {
+                None
+            };
+            if rules.as_ref().is_some_and(|rules| {
+                rules.java_action_denied(player, &stack, DenyActions::PLAYER_PICKUP)
+            }) {
                 return;
             }
             let (item_id, count_before) = (stack.item.id, stack.item_count);

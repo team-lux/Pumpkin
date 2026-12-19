@@ -387,11 +387,15 @@ fn entity_type_from_nbt(nbt: &NbtCompound) -> Option<&'static EntityType> {
         debug!("Entity has no ID");
         return None;
     };
-    let entity_type = EntityType::from_name(id.strip_prefix("minecraft:").unwrap_or(id));
+    let entity_type = entity_type_from_nbt_id(id);
     if entity_type.is_none() {
         warn!("Entity has no valid Entity Type {id}");
     }
     entity_type
+}
+
+pub(crate) fn entity_type_from_nbt_id(id: &str) -> Option<&'static EntityType> {
+    EntityType::from_name(id.strip_prefix("minecraft:").unwrap_or(id))
 }
 
 pub fn load_entity(

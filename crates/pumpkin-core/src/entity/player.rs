@@ -311,7 +311,8 @@ use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockState, Enchantment, screen::WindowType, tag, translation};
 use pumpkin_inventory::mount_screen_handler::MountScreenHandler;
 use pumpkin_inventory::player::{
-    player_inventory::PlayerInventory, player_screen_handler::PlayerScreenHandler,
+    player_inventory::{PlayerInventory, SlotSnapshot},
+    player_screen_handler::PlayerScreenHandler,
 };
 use pumpkin_inventory::screen_handler::{
     ClickType, InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenHandlerFactory,
@@ -754,6 +755,9 @@ pub struct Player {
     pub delayed_destroy_pos: Mutex<BlockPos>,
     /// Start tick of the delayed destroy.
     pub delayed_tick_start: AtomicI32,
+    /// Last creative started-digging click cancelled by remove-on-interaction,
+    /// as its world UUID and clicked position; consumed by the next finish.
+    cancelled_creative_dig: AtomicCell<Option<(uuid::Uuid, BlockPos)>>,
     pub last_input: AtomicI8,
     /// A counter for teleport IDs used to track pending teleports.
     pub teleport_id_count: AtomicI32,
@@ -1097,6 +1101,7 @@ impl Player {
             has_delayed_destroy: AtomicBool::new(false),
             delayed_destroy_pos: Mutex::new(BlockPos::ZERO),
             delayed_tick_start: AtomicI32::new(0),
+            cancelled_creative_dig: AtomicCell::new(None),
             abilities: std::sync::Mutex::new(abilities),
             stats: std::sync::Mutex::new(statistics::Statistics::default()),
             gamemode: AtomicCell::new(gamemode),
@@ -2261,7 +2266,7 @@ impl Player {
 
     /// Damages a stack through the player's item events; the caller handles inventory and break updates.
     pub fn damage_item_stack(&self, stack: &mut ItemStack, amount: i32) -> DamageResult {
-        self.damage_item_stack_internal(stack, amount, true)
+        self.damage_item_stack_internal(stack, amount, true, false)
     }
 
     /// Vanilla `hurtAndBreak` on a held stack: also counts the break and plays it for `hand`.
@@ -2290,7 +2295,37 @@ impl Player {
         stack: &mut ItemStack,
         amount: i32,
     ) -> DamageResult {
-        self.damage_item_stack_internal(stack, amount, false)
+        self.damage_item_stack_internal(stack, amount, false, false)
+    }
+
+    fn trigger_item_durability_changed(&self, original_item: &'static pumpkin_data::item::Item) {
+        let vehicle_type = self
+            .living_entity
+            .entity
+            .get_vehicle()
+            .map(|v| format!("minecraft:{}", v.get_entity().entity_type.resource_name));
+        self.trigger_advancement(
+            crate::entity::player::advancement::trigger::AdvancementTrigger::ItemDurabilityChanged {
+                item_id: original_item.registry_key.to_string(),
+                vehicle_type,
+            },
+        );
+    }
+
+    fn fire_player_item_break_event(&self, original_item: &'static pumpkin_data::item::Item) {
+        let world = self.world();
+        if let Some((server, player)) = world
+            .server
+            .upgrade()
+            .zip(world.get_player_by_uuid(self.gameprofile.id))
+        {
+            let event =
+                crate::plugin::api::events::player::player_item_break::PlayerItemBreakEvent::new(
+                    player,
+                    original_item.registry_key.to_string(),
+                );
+            server.plugin_manager.fire_blocking(&server, event);
+        }
     }
 
     fn damage_item_stack_internal(
@@ -2298,6 +2333,7 @@ impl Player {
         stack: &mut ItemStack,
         amount: i32,
         allow_break: bool,
+        defer_slot_effects: bool,
     ) -> DamageResult {
         if matches!(
             self.gamemode.load(),
@@ -2336,20 +2372,11 @@ impl Player {
         } else {
             stack.damage_item_without_breaking(amount)
         };
-        if result != DamageResult::Untouched {
-            let vehicle_type = self
-                .living_entity
-                .entity
-                .get_vehicle()
-                .map(|v| format!("minecraft:{}", v.get_entity().entity_type.resource_name));
-            self.trigger_advancement(
-                crate::entity::player::advancement::trigger::AdvancementTrigger::ItemDurabilityChanged {
-                    item_id: original_item.registry_key.to_string(),
-                    vehicle_type,
-                },
-            );
+        if !defer_slot_effects && result != DamageResult::Untouched {
+            self.trigger_item_durability_changed(original_item);
         }
-        if result == DamageResult::Broken
+        if !defer_slot_effects
+            && result == DamageResult::Broken
             && let Some((server, player)) = player_context
         {
             let event =
@@ -2368,8 +2395,29 @@ impl Player {
         let Some(slot_index) = self.inventory.equipment_slot_index(slot) else {
             return false;
         };
+        self.damage_item_at_slot_index(slot_index, slot, amount)
+    }
 
-        let mut stack = self.inventory.get_slot(slot_index);
+    pub(crate) fn damage_item_in_slot_exact(
+        &self,
+        slot_index: usize,
+        slot: &EquipmentSlot,
+        amount: i32,
+    ) -> bool {
+        self.damage_item_at_slot_index(slot_index, slot, amount)
+    }
+
+    fn damage_item_at_slot_index(
+        &self,
+        slot_index: usize,
+        slot: &EquipmentSlot,
+        amount: i32,
+    ) -> bool {
+        let Some(previous_snapshot) = self.inventory.snapshot_slot(slot_index) else {
+            return false;
+        };
+
+        let mut stack = previous_snapshot.stack().clone();
         let original_item = stack.item;
         let break_sound = stack
             .get_data_component::<pumpkin_data::data_component_impl::BreakSoundImpl>()
@@ -2377,12 +2425,26 @@ impl Player {
                 pumpkin_data::data_component_impl::IdOr::Id(s) => Some(s),
                 pumpkin_data::data_component_impl::IdOr::Value(_) => None,
             });
-        let result = self.damage_item_stack(&mut stack, amount);
+        let result = self.damage_item_stack_internal(&mut stack, amount, true, true);
         let updated = (result != DamageResult::Untouched).then_some((result, stack.clone()));
 
         if let Some((result, updated_stack)) = updated {
-            self.inventory.set_slot(slot_index, updated_stack.clone());
+            if self
+                .living_entity
+                .commit_durability_slot_if_unchanged(
+                    &self.inventory,
+                    &previous_snapshot,
+                    updated_stack,
+                )
+                .is_none()
+            {
+                let current = self.inventory.get_slot(slot_index);
+                self.sync_hand_slot(slot_index, current);
+                return false;
+            }
+            self.trigger_item_durability_changed(original_item);
             if result == DamageResult::Broken {
+                self.fire_player_item_break_event(original_item);
                 self.increment_stat(
                     statistics::StatisticCategory::Broken,
                     original_item.id as i32,
@@ -2402,14 +2464,20 @@ impl Player {
                 );
             }
 
+            let current_slot_stack = self.inventory.get_slot(slot_index);
             self.try_send_slot_set_packet(&CSetPlayerInventory::new(
                 (slot_index as i32).into(),
-                &ItemStackSerializer::from(updated_stack.clone()),
+                &ItemStackSerializer::from(current_slot_stack),
             ));
             self.sync_inventory_to_client();
 
+            let equipment_index = self
+                .inventory
+                .equipment_slot_index(slot)
+                .unwrap_or(slot_index);
+            let current_equipment_stack = self.inventory.get_slot(equipment_index);
             self.living_entity
-                .send_equipment_changes(&[(slot.clone(), updated_stack)]);
+                .send_equipment_changes(&[(slot.clone(), current_equipment_stack)]);
 
             return true;
         }
@@ -4171,6 +4239,37 @@ impl Player {
             .store(-1, Ordering::Relaxed);
         self.current_block_breaking_speed
             .store(0, Ordering::Relaxed);
+        self.clear_cancelled_creative_dig_start();
+    }
+
+    pub(crate) fn mark_cancelled_creative_dig_start(&self, position: BlockPos) {
+        self.cancelled_creative_dig
+            .store(Some((self.world().uuid, position)));
+    }
+
+    pub(crate) fn clear_cancelled_creative_dig_start(&self) {
+        self.cancelled_creative_dig.store(None);
+    }
+
+    /// Consumes the cancelled creative started-digging marker only when it
+    /// matches this world and position, leaving unrelated markers intact.
+    pub(crate) fn take_cancelled_creative_dig_start(&self, position: BlockPos) -> bool {
+        let world_uuid = self.world().uuid;
+        loop {
+            let Some(current) = self.cancelled_creative_dig.load() else {
+                return false;
+            };
+            if current.0 != world_uuid || current.1 != position {
+                return false;
+            }
+            if self
+                .cancelled_creative_dig
+                .compare_exchange(Some(current), None)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     pub(crate) fn stop_mining(&self) {
@@ -4190,6 +4289,47 @@ impl Player {
                 BlockBreakingProgress::Stop,
             );
         }
+    }
+
+    /// Clears normal and delayed mining state and stops their break animations
+    /// without running plugin callbacks. Returns the distinct stopped targets so
+    /// the caller can resynchronize their block state.
+    pub(crate) fn cancel_mining(&self) -> [Option<BlockPos>; 2] {
+        let was_mining = self.mining.swap(false, Ordering::Relaxed);
+        let was_delayed = self.has_delayed_destroy.swap(false, Ordering::Relaxed);
+        let stage = self.current_block_destroy_stage.swap(-1, Ordering::Relaxed);
+        self.current_block_breaking_speed
+            .store(0, Ordering::Relaxed);
+        if !was_mining && !was_delayed && stage < 0 {
+            return [None, None];
+        }
+        let mining_pos = *self
+            .mining_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delayed_pos = *self
+            .delayed_destroy_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = self.world();
+        let mut stopped = [None, None];
+        if was_mining || stage >= 0 {
+            world.set_block_breaking(
+                &self.living_entity.entity,
+                mining_pos,
+                BlockBreakingProgress::Stop,
+            );
+            stopped[0] = Some(mining_pos);
+        }
+        if was_delayed && stopped[0] != Some(delayed_pos) {
+            world.set_block_breaking(
+                &self.living_entity.entity,
+                delayed_pos,
+                BlockBreakingProgress::Stop,
+            );
+            stopped[1] = Some(delayed_pos);
+        }
+        stopped
     }
 
     pub fn jump(&self) {
@@ -5836,6 +5976,31 @@ impl Player {
             < d * d
     }
 
+    /// Starts an active hand use from a hand snapshot validated under the
+    /// active-use lock. A Java player binds the exact source slot; other
+    /// platforms keep the legacy unversioned active use after validation.
+    ///
+    /// A rejected snapshot resynchronizes the captured exact slot and returns
+    /// `Rejected` so callers suppress start-dependent effects.
+    pub(crate) fn start_active_hand_from_snapshot(
+        &self,
+        hand: Hand,
+        snapshot: &SlotSnapshot,
+        duration: i32,
+    ) -> crate::entity::living::ActiveUseStart {
+        let bind_source = matches!(self.client.as_ref(), ClientPlatform::Java(_));
+        self.living_entity
+            .start_active_hand_from_snapshot(self, hand, snapshot, duration, bind_source)
+            .map_or_else(
+                || {
+                    let current = self.inventory.get_slot(snapshot.slot());
+                    self.sync_hand_slot(snapshot.slot(), current);
+                    crate::entity::living::ActiveUseStart::Rejected
+                },
+                crate::entity::living::ActiveUseStart::Started,
+            )
+    }
+
     pub fn update_bedrock_shield_sneaking(&self) {
         if !matches!(self.client.as_ref(), ClientPlatform::Bedrock(_)) {
             return;
@@ -6550,20 +6715,14 @@ impl Player {
             let (main_inv, equipment) = {
                 let inventory = self.inventory();
                 let mut main_inv = inventory
-                    .main_inventory
+                    .main_inventory()
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut equipment = inventory
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (
-                    std::mem::replace(
-                        &mut *main_inv,
-                        std::array::from_fn(|_| ItemStack::EMPTY.clone()),
-                    ),
-                    std::mem::take(&mut equipment.equipment),
-                )
+                (main_inv.take_all(), equipment.take_all())
             };
             for stack in main_inv.into_iter().chain(equipment.into_values()) {
                 if stack.is_empty() || prevents_equipment_drop(&stack) {
@@ -7093,7 +7252,7 @@ impl Player {
         {
             let main = self
                 .inventory
-                .main_inventory
+                .main_inventory()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (slot_idx, stack) in main.iter().enumerate() {
@@ -7576,7 +7735,23 @@ impl Player {
         self.on_handled_screen_closed();
     }
 
+    pub(crate) fn protected_plugin_screen(&self) -> bool {
+        let current = self
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let handler = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::plugin::api::gui::PluginScreenHandler::protected(&*handler)
+    }
+
     pub fn on_handled_screen_closed(&self) {
+        self.close_matching_screen(None);
+    }
+
+    pub(crate) fn close_matching_screen(&self, expected: Option<i32>) {
         let current_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> = self
             .current_screen_handler
             .lock()
@@ -7587,6 +7762,9 @@ impl Player {
             let mut handler = current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected.is_some_and(|id| id != i32::from(handler.sync_id())) {
+                return;
+            }
             let wt = handler.window_type();
             handler.on_closed(self);
             wt
@@ -7612,14 +7790,17 @@ impl Player {
             player_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .copy_shared_slots(current_screen_handler);
+                .copy_shared_slots(current_screen_handler.clone());
         }
 
-        *self
+        let mut current = self
             .current_screen_handler
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            self.player_screen_handler.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&current, &current_screen_handler) {
+            return;
+        }
+        *current = self.player_screen_handler.clone();
         self.open_container_pos.store(None);
         self.bedrock_mount_screen.store(None);
     }
@@ -7965,12 +8146,19 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let screen_handler = screen_handler_arc
+            let mut screen_handler = screen_handler_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
             let b = screen_handler.get_behaviour();
             let sync_id = b.sync_id;
+            if packet.mode == SlotActionType::QuickCraft
+                && crate::plugin::api::gui::PluginScreenHandler::protected(&*screen_handler)
+            {
+                // Quick-craft stages would otherwise be reported as ordinary clicks.
+                screen_handler.cancel();
+                return;
+            }
             let can_use = screen_handler.can_use(self.as_ref());
             let is_slot_valid = screen_handler.is_slot_valid(i32::from(packet.slot));
             let available_slots = b.slots.len();
@@ -8251,6 +8439,12 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        if i32::from(screen_handler.sync_id()) != packet.sync_id.0
+            || crate::plugin::api::gui::PluginScreenHandler::protected(&*screen_handler)
+        {
+            screen_handler.cancel();
+            return;
+        }
         let not_in_sync = packet.revision.0
             != (screen_handler
                 .get_behaviour()
@@ -8550,7 +8744,7 @@ impl Player {
     pub fn has_item_in_inventory(&self, item: &pumpkin_data::item::Item) -> bool {
         let main_inv = self
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stack in main_inv.iter() {
@@ -8563,7 +8757,7 @@ impl Player {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for stack in equipment.equipment.values() {
+        for stack in equipment.items().values() {
             if !stack.is_empty() && stack.item.id == item.id {
                 return true;
             }
@@ -8616,18 +8810,7 @@ impl NBTStorage for PlayerInventory {
 
         // Create inventory list with the correct capacity (inventory size)
         let mut items: Vec<NbtTag> = Vec::with_capacity(41);
-        {
-            let main_inv = self
-                .main_inventory
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (i, stack) in main_inv.iter().enumerate() {
-                if let Some(mut item_compound) = stack.to_nbt() {
-                    item_compound.put_byte("Slot", i as i8);
-                    items.push(NbtTag::Compound(item_compound));
-                }
-            }
-        }
+        self.write_main_slots(nbt, &mut items);
 
         let mut equipment_compound = NbtCompound::new();
         {
@@ -8635,7 +8818,7 @@ impl NBTStorage for PlayerInventory {
                 .entity_equipment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (slot, stack) in &equipment_guard.equipment {
+            for (slot, stack) in equipment_guard.items() {
                 if let Some(item_compound) = stack.to_nbt() {
                     let vanilla_slot = match slot {
                         EquipmentSlot::Feet(_) => {
@@ -8676,13 +8859,10 @@ impl NBTStorage for PlayerInventory {
         // Read selected hotbar slot
         self.set_selected_slot(nbt.get_int("SelectedItemSlot").unwrap_or(0) as u8);
         // Process inventory list
-        let set_stack_sync = |slot: usize, stack: ItemStack| {
+        let mut main = std::array::from_fn(|_| ItemStack::EMPTY.clone());
+        let mut set_stack_sync = |slot: usize, stack: ItemStack| {
             if slot < Self::MAIN_SIZE {
-                let mut inv = self
-                    .main_inventory
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                inv[slot] = stack;
+                main[slot] = stack;
             } else if let Some(slot) = self.equipment_slots.get(&slot) {
                 self.entity_equipment
                     .lock()
@@ -8743,6 +8923,7 @@ impl NBTStorage for PlayerInventory {
                 set_stack_sync(36, item_stack);
             }
         }
+        self.load_main_slots(nbt, main);
     }
 }
 
@@ -9855,7 +10036,7 @@ impl InventoryPlayer for Player {
                     // (container 120), and offhand (container 119) as separate containers.
                     let slots = self
                         .inventory
-                        .main_inventory
+                        .main_inventory()
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .iter()
@@ -10372,6 +10553,38 @@ impl InventoryPlayer for Player {
                 levels,
             },
         );
+    }
+
+    fn denies_crafted_item(&self, stack: &pumpkin_data::item_stack::ItemStack) -> bool {
+        if !crate::plugin::java_in_scope(self) {
+            return false;
+        }
+        let Some(server) = self.world().server.upgrade() else {
+            return false;
+        };
+        let rules = server.deny_rules_read();
+        rules.java_action_denied(self, stack, crate::plugin::DenyActions::CRAFT)
+    }
+
+    fn with_crafted_item_allowed(
+        &self,
+        stack: &pumpkin_data::item_stack::ItemStack,
+        action: &mut dyn FnMut(),
+    ) -> bool {
+        if !crate::plugin::java_in_scope(self) {
+            action();
+            return true;
+        }
+        let Some(server) = self.world().server.upgrade() else {
+            action();
+            return true;
+        };
+        let rules = server.deny_rules_read();
+        if rules.java_action_denied(self, stack, crate::plugin::DenyActions::CRAFT) {
+            return false;
+        }
+        action();
+        true
     }
 
     fn on_recipe_crafted(&self, item: &pumpkin_data::item_stack::ItemStack) {

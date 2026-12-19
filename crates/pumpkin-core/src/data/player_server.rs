@@ -5,31 +5,157 @@ use crate::{
 use crossbeam::atomic::AtomicCell;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
-use std::sync::Arc;
+use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage, SharedSlot};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
+use uuid::Uuid;
+
+mod grants;
+pub use grants::{StorageGrant, StorageGrants};
+
+#[derive(Default)]
+struct SaveQueue {
+    sequence: u64,
+    writers: HashMap<Uuid, (Weak<Mutex<u64>>, u64)>,
+    sessions: HashMap<Uuid, CancellationToken>,
+}
+
+pub(crate) struct PlayerSession<'a> {
+    storage: &'a ServerPlayerData,
+    uuid: Uuid,
+}
+
+impl Drop for PlayerSession<'_> {
+    fn drop(&mut self) {
+        let previous = self.storage.queue().sessions.remove(&self.uuid);
+        if let Some(done) = previous {
+            done.cancel();
+        }
+    }
+}
+
+struct Snapshot {
+    uuid: Uuid,
+    sequence: u64,
+    writer: Arc<Mutex<u64>>,
+    data: NbtCompound,
+}
+
+#[derive(Clone, Copy)]
+pub enum PluginSlot<'a> {
+    Personal(&'a str, u8),
+    Shared(&'a StorageGrant, u32, i64),
+}
+
+impl Snapshot {
+    fn save_shared(
+        self,
+        storage: &PlayerDataStorage,
+        key: SharedSlot<'_>,
+        revision: i64,
+        data: NbtCompound,
+    ) -> Result<bool, PlayerDataError> {
+        let mut latest = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sequence <= *latest {
+            return Ok(false);
+        }
+        let result = storage.save_shared_slot(self.uuid, self.data, key, revision, data);
+        if matches!(result, Ok(true) | Err(PlayerDataError::Published(_))) {
+            *latest = self.sequence;
+        }
+        result
+    }
+
+    fn save(self, storage: &PlayerDataStorage) -> Result<(), PlayerDataError> {
+        let mut latest = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sequence <= *latest {
+            return Ok(());
+        }
+        let result = storage.save_player_data(&self.uuid, self.data);
+        if matches!(result, Ok(()) | Err(PlayerDataError::DirectorySync(_))) {
+            *latest = self.sequence;
+        }
+        result
+    }
+}
 
 /// Helper for managing player data in the server context.
 ///
 /// This struct provides server-wide access to the `PlayerDataStorage` and
 /// convenience methods for player handling.
 pub struct ServerPlayerData {
+    pub grants: StorageGrants,
     storage: Arc<PlayerDataStorage>,
     save_interval: Duration,
     last_save: AtomicCell<Instant>,
+    saves: Mutex<SaveQueue>,
 }
 
 impl ServerPlayerData {
+    #[must_use]
+    pub fn persists(&self, player: &Player) -> bool {
+        self.storage.is_save_enabled() && player.client.should_persist_player_data()
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, SaveQueue> {
+        self.saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_session(&self, uuid: Uuid) -> Result<PlayerSession<'_>, CancellationToken> {
+        let (writer, cutoff) = {
+            let mut queue = self.queue();
+            if let Some(done) = queue.sessions.get(&uuid) {
+                return Err(done.clone());
+            }
+            queue.sessions.insert(uuid, CancellationToken::new());
+            (
+                queue
+                    .writers
+                    .get(&uuid)
+                    .and_then(|(writer, _)| writer.upgrade()),
+                queue.sequence,
+            )
+        };
+        let session = PlayerSession {
+            storage: self,
+            uuid,
+        };
+        // Drain an in-flight replacement and fence queued snapshots before loading.
+        if let Some(writer) = writer {
+            let mut latest = writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *latest = (*latest).max(cutoff);
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn has_session(&self, uuid: Uuid) -> bool {
+        self.queue().sessions.contains_key(&uuid)
+    }
+
     /// Creates a new `ServerPlayerData` with specified configuration.
     pub fn new(data_path: impl Into<PathBuf>, save_interval: Duration, enabled: bool) -> Self {
         Self {
+            grants: StorageGrants::default(),
             storage: Arc::new(PlayerDataStorage::new(data_path, enabled)),
             save_interval,
             last_save: AtomicCell::new(Instant::now()),
+            saves: Mutex::default(),
         }
     }
 
@@ -68,16 +194,18 @@ impl ServerPlayerData {
 
         if should_save && self.storage.is_save_enabled() {
             self.last_save.store(now);
-            // Snapshot all online players periodically across all worlds
+            self.queue()
+                .writers
+                .retain(|_, (writer, _)| writer.strong_count() != 0);
             let mut snapshots = Vec::new();
             for world in server.worlds.load().iter() {
                 for player in world.players.load().iter() {
                     if !player.client.should_persist_player_data() {
                         continue;
                     }
-                    let mut nbt = NbtCompound::new();
-                    player.write_nbt(&mut nbt);
-                    snapshots.push((player.gameprofile.id, nbt));
+                    if let Some(snapshot) = self.snapshot(player, false) {
+                        snapshots.push(snapshot);
+                    }
                 }
             }
 
@@ -89,8 +217,9 @@ impl ServerPlayerData {
             // The tick runs on a simulation thread with no Tokio context, so use the
             // server's runtime handle instead of `tokio::task::spawn_blocking`.
             server.runtime.spawn_blocking(move || {
-                for (uuid, nbt) in snapshots {
-                    if let Err(e) = storage.save_player_data(&uuid, nbt) {
+                for snapshot in snapshots {
+                    let uuid = snapshot.uuid;
+                    if let Err(e) = snapshot.save(&storage) {
                         error!("Failed to save player data for {uuid}: {e}");
                     }
                 }
@@ -105,6 +234,7 @@ impl ServerPlayerData {
     /// Useful for server shutdown or backup operations.
     pub fn save_all_players(&self, server: &Server) -> Result<(), PlayerDataError> {
         let mut total_players = 0;
+        let mut failure = None;
 
         // Save players from all worlds
         for world in server.worlds.load().iter() {
@@ -114,50 +244,222 @@ impl ServerPlayerData {
                 .iter()
                 .filter(|player| player.client.should_persist_player_data())
             {
-                self.extract_data_and_save_player(player)?;
-                total_players += 1;
+                match self.extract_data_and_save_player(player) {
+                    Ok(()) => total_players += 1,
+                    Err(err) => {
+                        error!("Failed to save player {}: {err}", player.gameprofile.id);
+                        failure.get_or_insert(err);
+                    }
+                }
             }
         }
 
         debug!("Saved data for {total_players} online players");
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
-    /// Loads player data and applies it to a player.
-    ///
-    /// This function loads a player's data and applies it to their Player instance.
-    /// For new players, it creates default data without errors.
-    ///
-    /// # Arguments
-    ///
-    /// * `player` - The player to load data for and apply to.
-    ///
-    /// # Returns
-    ///
-    /// A Result indicating success or the error that occurred.
+    /// Missing data permits a new player; read errors must not lead to an empty save.
     pub fn load_data(&self, uuid: &uuid::Uuid) -> Result<Option<NbtCompound>, PlayerDataError> {
-        let result = self.storage.load_player_data(uuid);
+        let (present, data) = self.storage.load_player_data(uuid)?;
+        Ok(present.then_some(data))
+    }
 
-        match result {
-            Ok((should_load, data)) => {
-                if !should_load {
-                    // No data to load, continue with default data
-                    return Ok(None);
-                }
-                Ok(Some(data))
+    fn snapshot(&self, player: &Player, include_closed: bool) -> Option<Snapshot> {
+        let uuid = player.gameprofile.id;
+        // Reserve before extraction without waiting for disk I/O on the tick thread.
+        let (sequence, writer) = {
+            let mut queue = self.queue();
+            if !include_closed && player.client.closed() {
+                return None;
             }
-            Err(e) => {
-                if self.storage.is_save_enabled() {
-                    // Only log as error if player data saving is enabled
-                    error!("Error loading player data for {uuid}: {e}");
-                } else {
-                    // Otherwise just log as info since it's expected
-                    debug!("Not loading player data for {uuid} (saving disabled)");
-                }
-                // Continue with default data even if there's an error
-                Ok(None)
+            queue.sequence += 1;
+            let sequence = queue.sequence;
+            let (entry, reserved) = queue.writers.entry(uuid).or_default();
+            *reserved = sequence;
+            let writer = entry.upgrade().unwrap_or_else(|| {
+                let writer = Arc::new(Mutex::new(0));
+                *entry = Arc::downgrade(&writer);
+                writer
+            });
+            (sequence, writer)
+        };
+        let mut data = NbtCompound::new();
+        player.write_nbt(&mut data);
+        Some(Snapshot {
+            uuid,
+            sequence,
+            writer,
+            data,
+        })
+    }
+
+    pub fn shared_ranges(
+        &self,
+        grant: &StorageGrant,
+        first: u32,
+        width: u8,
+        ordinal: u32,
+    ) -> Result<(u32, Option<u32>), PlayerDataError> {
+        self.storage.shared_ranges(grant.key(first), width, ordinal)
+    }
+
+    pub fn shared_slot(
+        &self,
+        grant: &StorageGrant,
+        slot: u32,
+    ) -> Result<(i64, Option<pumpkin_data::item_stack::ItemStack>), PlayerDataError> {
+        let Some(data) = self.storage.load_shared_slot(grant.key(slot))? else {
+            return Ok((0, None));
+        };
+        let invalid = || PlayerDataError::Nbt("Unreadable shared slot".into());
+        let revision = data.get_long("Revision").ok_or_else(invalid)?;
+        let item = if data.get("Item").is_some() {
+            let raw = data.get_compound("Item").ok_or_else(invalid)?;
+            let item =
+                pumpkin_data::item_stack::ItemStack::read_item_stack(raw).ok_or_else(invalid)?;
+            if item.is_empty() || item.to_nbt().as_ref() != Some(raw) {
+                return Err(invalid());
+            }
+            Some(item)
+        } else {
+            None
+        };
+        Ok((revision, item))
+    }
+
+    fn transfer_source<'a>(
+        &self,
+        player: &Player,
+        target: PluginSlot<'a>,
+    ) -> Result<
+        Option<pumpkin_inventory::player::player_inventory::TransferSlot<'a>>,
+        PlayerDataError,
+    > {
+        use pumpkin_inventory::player::player_inventory::TransferSlot;
+        match target {
+            PluginSlot::Personal(owner, slot) => Ok(Some(TransferSlot::Personal(owner, slot))),
+            PluginSlot::Shared(grant, ..) if !grant.matches_player(player) => Ok(None),
+            PluginSlot::Shared(grant, slot, revision) => {
+                let data = self
+                    .storage
+                    .load_shared_slot(grant.key(slot))?
+                    .unwrap_or_default();
+                Ok((data.get_long("Revision").unwrap_or(0) == revision)
+                    .then_some(TransferSlot::Shared(data)))
             }
         }
+    }
+
+    /// Called on a blocking worker. Acquire the screen only after extracting player data.
+    pub fn transfer_plugin_slot(
+        &self,
+        player: &Player,
+        view: &Arc<dyn pumpkin_inventory::Inventory>,
+        target: PluginSlot<'_>,
+        main_slot: u8,
+        deposit: bool,
+        expected: &pumpkin_data::item_stack::ItemStack,
+    ) -> Result<bool, PlayerDataError> {
+        use crate::plugin::api::gui::PluginScreenHandler;
+        use pumpkin_inventory::player::player_inventory::PlayerInventory;
+        // Tick updates briefly lock the handler. Never wait indefinitely on a
+        // screen that may itself be waiting for a plugin callback.
+        fn acquire<T: ?Sized>(
+            lock: &Mutex<T>,
+            deadline: Instant,
+        ) -> Option<std::sync::MutexGuard<'_, T>> {
+            loop {
+                if let Ok(guard) = lock.try_lock() {
+                    return Some(guard);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        }
+        if !self.persists(player) {
+            return Ok(false);
+        }
+        let Some(source) = self.transfer_source(player, target)? else {
+            return Ok(false);
+        };
+        let Some(mut snapshot) = self.snapshot(player, false) else {
+            return Ok(false);
+        };
+        let deadline = Instant::now() + Duration::from_millis(3);
+        let Some(current) = acquire(&player.current_screen_handler, deadline) else {
+            return Ok(false);
+        };
+        let Some(handler) = acquire(&**current, deadline) else {
+            return Ok(false);
+        };
+        let Some(gui) = handler.as_any().downcast_ref::<PluginScreenHandler>() else {
+            return Ok(false);
+        };
+        let actual: Arc<dyn pumpkin_inventory::Inventory> = gui.inventory.clone();
+        let state = handler.get_behaviour();
+        let Some(cursor) = acquire(&state.cursor_stack, deadline) else {
+            return Ok(false);
+        };
+        if !Arc::ptr_eq(view, &actual)
+            || state.allow_grab_items
+            || state.allow_put_items
+            || !cursor.is_empty()
+        {
+            return Ok(false);
+        }
+        let mut outcome = Ok(());
+        let moved = player.inventory().transfer_plugin_slot(
+            source,
+            usize::from(main_slot),
+            deposit,
+            expected,
+            |main, extra, shared| {
+                // Older queued saves are fenced by the writer sequence. A newer
+                // reservation may already have captured the pre-transfer inventory.
+                {
+                    let queue = self.queue();
+                    if player.client.closed()
+                        || player.living_entity.health.load() <= 0.0
+                        || queue
+                            .writers
+                            .get(&snapshot.uuid)
+                            .is_none_or(|(_, reserved)| *reserved != snapshot.sequence)
+                    {
+                        return false;
+                    }
+                }
+                if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
+                    return false;
+                }
+                let published = match (target, shared) {
+                    (PluginSlot::Personal(..), None) => {
+                        outcome = snapshot.save(&self.storage);
+                        matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
+                    }
+                    (PluginSlot::Shared(grant, slot, revision), Some(data)) => {
+                        let result =
+                            snapshot.save_shared(&self.storage, grant.key(slot), revision, data);
+                        let published =
+                            matches!(result, Ok(true) | Err(PlayerDataError::Published(_)));
+                        outcome = result.map(|_| ());
+                        published
+                    }
+                    _ => false,
+                };
+                // A published move must match recovery, but must not stay playable
+                // while durability is unknown. Close before releasing inventory locks.
+                if published
+                    && outcome.is_err()
+                    && let crate::net::ClientPlatform::Java(client) = player.client.as_ref()
+                {
+                    client.close();
+                }
+                published
+            },
+        );
+        outcome.map(|()| moved)
     }
 
     /// Extracts and saves data from a player.
@@ -172,15 +474,13 @@ impl ServerPlayerData {
     ///
     /// A Result indicating success or the error that occurred.
     pub fn extract_data_and_save_player(&self, player: &Player) -> Result<(), PlayerDataError> {
-        if !self.storage.is_save_enabled() || !player.client.should_persist_player_data() {
+        if !self.persists(player) {
             return Ok(());
         }
 
-        let uuid = player.gameprofile.id;
-        let mut nbt = NbtCompound::new();
-        player.write_nbt(&mut nbt);
-
-        self.storage.save_player_data(&uuid, nbt)?;
+        if let Some(snapshot) = self.snapshot(player, true) {
+            snapshot.save(&self.storage)?;
+        }
         Ok(())
     }
 }

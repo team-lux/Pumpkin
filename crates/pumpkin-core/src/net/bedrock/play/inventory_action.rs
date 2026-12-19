@@ -129,7 +129,7 @@ impl BedrockClient {
         if inventory_updated {
             let slots = player
                 .inventory()
-                .main_inventory
+                .main_inventory()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
@@ -387,34 +387,32 @@ impl BedrockClient {
                                 }
                             }
                             if let Some(equippable) = held.get_data_component::<EquippableImpl>() {
+                                let equip_slot = equippable.slot;
                                 let should_change = {
                                     let inventory = player.inventory();
                                     let equipment_guard = inventory
                                         .entity_equipment
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let current_equipped = equipment_guard.get(equippable.slot);
+                                    let current_equipped = equipment_guard.get(equip_slot);
                                     !current_equipped.are_items_and_components_equal(&held)
                                 };
                                 if should_change {
-                                    player.enqueue_equipment_change(equippable.slot, &held);
+                                    player.enqueue_equipment_change(equip_slot, &held);
 
                                     let inventory = player.inventory();
                                     let mut equipment_guard = inventory
                                         .entity_equipment
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let equip_item = equipment_guard
-                                        .equipment
-                                        .entry(equippable.slot.clone())
-                                        .or_insert_with(|| ItemStack::EMPTY.clone());
+                                    let equip_item = equipment_guard.get(equip_slot);
                                     if equip_item.is_empty() {
-                                        *equip_item = held.clone();
+                                        equipment_guard.put(equip_slot, held.clone());
                                         held.decrement_unless_creative(player.gamemode.load(), 1);
                                     } else {
                                         let old_held = held.clone();
-                                        held = equip_item.clone();
-                                        *equip_item = old_held;
+                                        held = equip_item;
+                                        equipment_guard.put(equip_slot, old_held);
                                     }
                                     drop(equipment_guard);
                                     player.inventory().set_stack_in_hand(hand, held.clone());
@@ -518,19 +516,29 @@ impl BedrockClient {
                 }
             }
             TransactionData::ReleaseItem(_data) => {
-                let item_in_use = player
-                    .living_entity
-                    .item_in_use
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(stack) = item_in_use {
-                    let Some(server) = player.world().server.upgrade() else {
-                        return;
-                    };
-                    server.item_registry.on_stopped_using(&stack, player);
+                match player.living_entity.active_use_for_release(player) {
+                    Some((generation, Some(stack), _)) => {
+                        let Some(server) = player.world().server.upgrade() else {
+                            return;
+                        };
+                        server
+                            .item_registry
+                            .on_stopped_using_with_generation(&stack, player, generation);
+                        player
+                            .living_entity
+                            .clear_active_hand_if_generation(generation);
+                    }
+                    Some((generation, None, slot)) => {
+                        if player
+                            .living_entity
+                            .clear_active_hand_if_generation(generation)
+                            && let Some(slot) = slot
+                        {
+                            crate::net::java::play::use_item::force_inventory_slot(player, slot);
+                        }
+                    }
+                    None => player.living_entity.clear_active_hand(),
                 }
-                player.living_entity.clear_active_hand();
             }
         }
 

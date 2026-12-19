@@ -10,6 +10,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::statistic::StatisticCategory;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_protocol::IdOr;
 use pumpkin_protocol::java::client::play::CSoundEffect;
 use pumpkin_util::{GameMode, Hand};
@@ -23,13 +24,18 @@ impl ItemMetadata for BowItem {
 }
 
 impl ItemBehaviour for BowItem {
-    fn normal_use_with_hand(
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
+        self.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, None);
+    }
+
+    fn normal_use_with_hand_snapshot(
         &self,
-        _item: &Item,
+        item: &Item,
         player: &Player,
         _yaw: f32,
         _pitch: f32,
         hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
     ) {
         // Check if player has arrows (or is in creative mode)
         let has_arrows = Self::has_arrows(player);
@@ -39,17 +45,31 @@ impl ItemBehaviour for BowItem {
             return;
         }
 
-        // Get the held item stack
-        let stack = player.inventory.get_stack_in_hand(hand);
-
-        // Start the bow drawing animation
-        player
-            .living_entity
-            .set_active_hand(hand, stack, Self::USE_DURATION);
+        let snapshot = snapshot
+            .cloned()
+            .or_else(|| player.inventory.snapshot_hand(hand));
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        if snapshot.stack().item.id != item.id {
+            let current = player.inventory.get_slot(snapshot.slot());
+            player.sync_hand_slot(snapshot.slot(), current);
+            return;
+        }
+        let _ = player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
     }
 
     fn on_stopped_using(&self, stack: &ItemStack, player: &Player) {
-        Self::release_bow(player, stack);
+        Self::release_bow_with_generation(player, stack, None);
+    }
+
+    fn on_stopped_using_with_generation(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        active_generation: u64,
+    ) {
+        Self::release_bow_with_generation(player, stack, Some(active_generation));
     }
 
     fn get_use_duration(&self) -> i32 {
@@ -69,6 +89,34 @@ impl BowItem {
 
     /// Called when the player releases the bow
     pub fn release_bow(player: &Player, weapon: &ItemStack) {
+        Self::release_bow_with_generation(player, weapon, None);
+    }
+
+    fn release_bow_with_generation(
+        player: &Player,
+        weapon: &ItemStack,
+        active_generation: Option<u64>,
+    ) {
+        let active_hand = *player
+            .living_entity
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source_slot = if let Some(generation) = active_generation {
+            match player.living_entity.active_release_source_for_generation(
+                player,
+                active_hand,
+                generation,
+                weapon,
+            ) {
+                Some(crate::entity::living::ActiveReleaseSource::Unversioned) => None,
+                Some(crate::entity::living::ActiveReleaseSource::ExactSlot(slot)) => Some(slot),
+                None => return,
+            }
+        } else {
+            None
+        };
+
         // Get the used ticks
         let use_ticks = player.living_entity.item_use_time.load(Ordering::Relaxed);
         let use_ticks = Self::USE_DURATION - use_ticks;
@@ -126,17 +174,20 @@ impl BowItem {
         }
 
         // Damage bow
-        let active_hand = *player
-            .living_entity
-            .active_hand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = if active_hand == Some(Hand::Left) {
             pumpkin_data::data_component_impl::EquipmentSlot::OFF_HAND
         } else {
             pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND
         };
-        player.damage_item_in_slot(&slot, 1);
+        if let Some(source_slot) = source_slot {
+            if active_hand
+                .is_some_and(|hand| player.inventory.slot_is_current_hand(hand, source_slot))
+            {
+                player.damage_item_in_slot_exact(source_slot, &slot, 1);
+            }
+        } else {
+            player.damage_item_in_slot(&slot, 1);
+        }
         player.increment_stat(StatisticCategory::Used, i32::from(weapon.item.id), 1);
     }
 

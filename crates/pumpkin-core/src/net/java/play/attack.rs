@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::net::java::play::use_item::remove_hand_on_interaction;
 
 impl JavaClient {
     pub fn handle_attack(&self, player: &Arc<Player>, attack: &SAttack, server: &Arc<Server>) {
@@ -36,6 +37,9 @@ impl JavaClient {
                 "Player {} tried to attack an invalid entity",
                 player.gameprofile.name
             );
+            return;
+        }
+        if remove_hand_on_interaction(player, server, Hand::Right) {
             return;
         }
         let event = server.plugin_manager.fire_blocking(

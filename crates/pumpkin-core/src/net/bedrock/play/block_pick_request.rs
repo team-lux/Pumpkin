@@ -84,7 +84,7 @@ impl BedrockClient {
         // Sync bedrock inventory updates
         let slots = player
             .inventory()
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()

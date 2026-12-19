@@ -50,6 +50,7 @@ use crate::item::items::spawn_egg::prepare_egg_mob;
 use crate::item::potion::PotionContents;
 use crate::plugin::api::events::block::block_shear_entity::BlockShearEntityEvent;
 use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
+use crate::plugin::{EntitySpawnSources, entity_spawn_denied};
 use crate::world::World;
 
 use crate::block::entities::dispenser::DispenserBlockEntity;
@@ -740,6 +741,9 @@ impl DispenserBlock {
         else {
             return false;
         };
+        if entity_spawn_denied(ctx.world, entity_type, EntitySpawnSources::DISPENSER) {
+            return false;
+        }
 
         let spawn_pos = Self::target_position(ctx).to_f64();
 

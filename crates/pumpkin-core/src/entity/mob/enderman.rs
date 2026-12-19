@@ -361,7 +361,7 @@ impl EndermanEntity {
     pub fn is_player_staring(&self, player: &Player) -> bool {
         let equipment = player.living_entity.entity_equipment.try_lock();
         if let Ok(equipment) = equipment
-            && let Some(head_stack) = equipment.equipment.get(&EquipmentSlot::HEAD)
+            && let Some(head_stack) = equipment.items().get(&EquipmentSlot::HEAD)
             && !head_stack.is_empty()
             && head_stack
                 .item

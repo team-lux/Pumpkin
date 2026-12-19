@@ -6,6 +6,7 @@ use std::sync::{
 
 use crate::block::entities::PropertyDelegate;
 use crate::item::potion::PotionContents;
+use crate::plugin::{DenyActions, DenyRuleReadGuard};
 use pumpkin_data::block_properties::BlockProperties;
 use pumpkin_data::data_component_impl::BrewingFuelImpl;
 use pumpkin_data::item::Item;
@@ -51,7 +52,7 @@ enum BrewOutcome {
 struct SlotScan {
     /// Whether a brew may start or continue.
     brewable: bool,
-    /// Whether the stand has banned outputs and no permitted output, so a fuel refill
+    /// Whether the stand has denied outputs and no permitted output, so a fuel refill
     /// would only fill a tank it cannot use.
     blocked_only: bool,
 }
@@ -131,24 +132,23 @@ impl BrewingStandBlockEntity {
             .is_some_and(|stored| !ingredient.is_empty() && ingredient.get_item().id == stored.id)
     }
 
-    /// Whether a brew may start or continue with the current ingredient.
-    fn is_brewable(&self, ingredient: &ItemStack, world: &Arc<crate::world::World>) -> bool {
-        self.scan_slots(ingredient, world).brewable
-    }
-
     /// Scan the three potion slots once, resolving each slot's actual result, and
     /// report whether a brew may proceed and whether a refill would only fill a tank
     /// that a blocked-only stand cannot use.
-    fn scan_slots(&self, ingredient: &ItemStack, world: &Arc<crate::world::World>) -> SlotScan {
+    ///
+    /// The caller must hold the inventory lock so the ingredient and slots cannot
+    /// change between the scan and the state transition it authorizes.
+    fn scan_slots_in(
+        items: &[ItemStack; Self::INVENTORY_SIZE],
+        ingredient: &ItemStack,
+        world: &Arc<crate::world::World>,
+        rules: Option<&DenyRuleReadGuard<'_>>,
+    ) -> SlotScan {
         if ingredient.is_empty() {
             return SlotScan::default();
         }
 
         let denial = Self::brewing_denied_enabled(world);
-        let Ok(items) = self.items.read() else {
-            return SlotScan::default();
-        };
-
         let mut has_match = false;
         let mut has_permitted = false;
         let mut has_blocked = false;
@@ -165,7 +165,7 @@ impl BrewingStandBlockEntity {
                 BrewOutcome::Unresolved => has_match = true,
                 BrewOutcome::Brewed(output) => {
                     has_match = true;
-                    if denial && PotionContents::is_banned_potion_variant(&output) {
+                    if Self::brew_output_denied(&output, denial, world, rules) {
                         has_blocked = true;
                     } else {
                         has_permitted = true;
@@ -174,13 +174,73 @@ impl BrewingStandBlockEntity {
             }
         }
 
-        // With denial off, any match counts (including an unresolved dynamic output).
-        // With denial on, only a permitted result counts, and an unresolved output is
-        // not permitted.
+        // With the legacy config guard on, only a permitted result counts, and an
+        // unresolved output is not permitted. Otherwise any permitted result counts,
+        // while no permitted result plus a denied output blocks a match that would
+        // only leave slots unchanged. With no active guard or rules this stays the
+        // vanilla any-match behavior, including unresolved dynamic outputs.
+        let brewable = if denial {
+            has_permitted
+        } else {
+            has_permitted || (has_match && !has_blocked)
+        };
         SlotScan {
-            brewable: if denial { has_permitted } else { has_match },
-            blocked_only: denial && has_blocked && !has_permitted,
+            brewable,
+            blocked_only: has_blocked && !has_permitted,
         }
+    }
+
+    /// Whether the legacy config guard or a registered declarative deny rule
+    /// denies brewing `output`.
+    fn brew_output_denied(
+        output: &ItemStack,
+        legacy_denial: bool,
+        world: &Arc<crate::world::World>,
+        rules: Option<&DenyRuleReadGuard<'_>>,
+    ) -> bool {
+        (legacy_denial && PotionContents::is_banned_potion_variant(output))
+            || Self::brew_output_denied_by_rules(output, world, rules)
+    }
+
+    /// Whether an applicable declarative deny rule denies `output` for BREW.
+    fn brew_output_denied_by_rules(
+        output: &ItemStack,
+        world: &Arc<crate::world::World>,
+        rules: Option<&DenyRuleReadGuard<'_>>,
+    ) -> bool {
+        let Some(rules) = rules else {
+            return false;
+        };
+        if output.is_empty() || rules.is_empty() {
+            return false;
+        }
+        rules
+            .actions_for_in_dimension(
+                output.item.registry_key,
+                PotionContents::base_potion_id(output),
+                &world.dimension,
+            )
+            .contains(DenyActions::BREW)
+    }
+
+    /// Whether the current brew guard has an applicable BREW deny rule.
+    fn brew_rules_active(
+        rules: Option<&DenyRuleReadGuard<'_>>,
+        world: &Arc<crate::world::World>,
+    ) -> bool {
+        rules
+            .is_some_and(|rules| rules.has_action_in_dimension(DenyActions::BREW, &world.dimension))
+    }
+
+    /// Whether any guard that can deny a brew output is active in this world.
+    fn brew_denial_active(world: &Arc<crate::world::World>) -> bool {
+        if Self::brewing_denied_enabled(world) {
+            return true;
+        }
+        let Some(server) = world.server.upgrade() else {
+            return false;
+        };
+        server.has_deny_rules()
     }
 
     /// Whether the config asks to deny brewing a prohibited named potion variant.
@@ -197,9 +257,11 @@ impl BrewingStandBlockEntity {
     /// Whether a would-be fuel refill must be suppressed because the stand's outputs
     /// are all blocked while none are permitted.
     fn refill_blocked(&self, world: &Arc<crate::world::World>) -> bool {
-        let Ok(items) = self.items.try_read() else {
-            return false;
-        };
+        let server = world.server.upgrade();
+        let items = self
+            .items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Match `try_refill_fuel`'s preconditions so the scan only runs when a refill,
         // and its fuel event, would otherwise happen.
         let refill_possible = self.fuel.load(Ordering::Relaxed) <= 0
@@ -208,9 +270,8 @@ impl BrewingStandBlockEntity {
         if !refill_possible {
             return false;
         }
-        let ingredient = items[3].clone();
-        drop(items);
-        self.scan_slots(&ingredient, world).blocked_only
+        let rules = server.as_ref().map(|server| server.deny_rules_read());
+        Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).blocked_only
     }
 
     /// Resolve, once, the exact result of brewing `ingredient` in `slot`: the static
@@ -331,9 +392,11 @@ impl BrewingStandBlockEntity {
         let mut ingredient_used = false;
         let mut dropped_remainder = None;
         {
+            let server = world.server.upgrade();
             let Ok(mut items) = self.items.write() else {
                 return;
             };
+            let rules = server.as_ref().map(|server| server.deny_rules_read());
 
             let denial = Self::brewing_denied_enabled(world);
             for slot_idx in 0..3usize {
@@ -346,9 +409,9 @@ impl BrewingStandBlockEntity {
                 let BrewOutcome::Brewed(new_slot) = outcome else {
                     continue;
                 };
-                // A slot whose actual result is a prohibited named form is left
+                // A slot whose actual result is denied by either guard is left
                 // untouched; permitted slots in the same brew still apply.
-                if denial && PotionContents::is_banned_potion_variant(&new_slot) {
+                if Self::brew_output_denied(&new_slot, denial, world, rules.as_ref()) {
                     continue;
                 }
                 *slot = new_slot;
@@ -377,8 +440,13 @@ impl BrewingStandBlockEntity {
             return;
         }
 
-        // Check if remaining ingredient matches or clear it
-        if let Ok(items) = self.items.read() {
+        // Check the remaining ingredient and immediately start the next brew under
+        // one inventory lock and stable deny-rule read guard, so a concurrent change
+        // cannot spend fuel on a stand whose current outputs are denied.
+        let server = world.server.upgrade();
+        if let Ok(items) = self.items.write() {
+            let rules = server.as_ref().map(|server| server.deny_rules_read());
+            let brewable = Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).brewable;
             let remaining = &items[3];
             if remaining.is_empty()
                 || !self
@@ -392,13 +460,8 @@ impl BrewingStandBlockEntity {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
-        }
 
-        // Check if we can immediately start the next brew
-        if let Ok(items) = self.items.read() {
-            let ingredient = items[3].clone();
-            drop(items);
-            if self.fuel.load(Ordering::Relaxed) > 0 && self.is_brewable(&ingredient, world) {
+            if self.fuel.load(Ordering::Relaxed) > 0 && brewable {
                 let next_ticks = self.effective_brew_ticks();
                 self.fuel.fetch_sub(1, Ordering::Relaxed);
                 self.brew_time.store(next_ticks, Ordering::Relaxed);
@@ -406,8 +469,7 @@ impl BrewingStandBlockEntity {
                 *self
                     .ingredient_item
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(ingredient.get_item());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(items[3].get_item());
             } else {
                 self.brew_time.store(0, Ordering::Relaxed);
             }
@@ -426,6 +488,7 @@ impl BrewingStandBlockEntity {
     }
 
     fn try_refill_fuel(&self, world: &Arc<crate::world::World>) -> bool {
+        let server = world.server.upgrade();
         let (expected_fuel, default_uses, speed_multiplier) = if self.fuel.load(Ordering::Relaxed)
             <= 0
             && let Ok(items) = self.items.try_read()
@@ -442,12 +505,12 @@ impl BrewingStandBlockEntity {
         };
 
         let initial_power = u16::try_from(default_uses.max(0)).unwrap_or(u16::MAX);
-        let fuel_power = if let Some(server) = world.server.upgrade() {
+        let fuel_power = if let Some(server) = server.as_ref() {
             let mut fuel_event = crate::plugin::api::events::inventory::brewing_stand_fuel::BrewingStandFuelEvent::new(
                 self.position,
                 initial_power,
             );
-            fuel_event = server.plugin_manager.fire_blocking(&server, fuel_event);
+            fuel_event = server.plugin_manager.fire_blocking(server, fuel_event);
 
             if fuel_event.cancelled {
                 return false;
@@ -462,11 +525,11 @@ impl BrewingStandBlockEntity {
             default_uses
         };
 
-        // The fuel event handler can change the stand's bottles. With denial enabled,
-        // skip the refill if the stand became blocked-only during the event, so no fuel
-        // is committed for a stand that cannot brew a permitted potion. No inventory
-        // guard is held here, so this read cannot recurse into the write below.
-        if Self::brewing_denied_enabled(world) && self.refill_blocked(world) {
+        // The fuel event handler can change the stand's bottles. Skip the refill if
+        // the stand became blocked-only during the event, so no fuel is committed
+        // for a stand that cannot brew a permitted potion. No inventory guard is
+        // held here, so this read cannot recurse into the write below.
+        if Self::brew_denial_active(world) && self.refill_blocked(world) {
             return false;
         }
 
@@ -476,22 +539,31 @@ impl BrewingStandBlockEntity {
             && !items[4].is_empty()
             && items[4].are_equal(&expected_fuel)
         {
-            let remainder = items[4].crafting_remainder();
-            self.fuel.store(fuel_power, Ordering::Relaxed);
-            self.total_fuel.store(fuel_power, Ordering::Relaxed);
-            self.speed_multiplier_bits
-                .store(speed_multiplier.to_bits(), Ordering::Relaxed);
-            items[4].decrement(1);
-            if let Some(remainder) = remainder {
-                if items[4].is_empty() {
-                    items[4] = remainder;
-                } else {
-                    dropped_remainder = Some(remainder);
+            let rules = server.as_ref().map(|server| server.deny_rules_read());
+            let denial_active = Self::brewing_denied_enabled(world)
+                || Self::brew_rules_active(rules.as_ref(), world);
+            if denial_active
+                && Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).blocked_only
+            {
+                false
+            } else {
+                let remainder = items[4].crafting_remainder();
+                self.fuel.store(fuel_power, Ordering::Relaxed);
+                self.total_fuel.store(fuel_power, Ordering::Relaxed);
+                self.speed_multiplier_bits
+                    .store(speed_multiplier.to_bits(), Ordering::Relaxed);
+                items[4].decrement(1);
+                if let Some(remainder) = remainder {
+                    if items[4].is_empty() {
+                        items[4] = remainder;
+                    } else {
+                        dropped_remainder = Some(remainder);
+                    }
                 }
+                // The fuel slot shrank, comparators needs an update.
+                self.comparator_dirty.store(true, Ordering::Relaxed);
+                true
             }
-            // The fuel slot shrank, comparators needs an update.
-            self.comparator_dirty.store(true, Ordering::Relaxed);
-            true
         } else {
             false
         };
@@ -838,10 +910,11 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
     fn tick(&self, world: &Arc<crate::world::World>) {
         let _ = self.world.set(Arc::downgrade(world));
 
-        // Suppress a fuel refill for a blocked-only stand when denial is on. The peek
-        // (and its scan) only runs when a refill could actually fire the fuel event, so
-        // the flag-off and no-refill paths keep the original refill-before-scan order.
-        let fuel_refilled = if Self::brewing_denied_enabled(world) && self.refill_blocked(world) {
+        // Suppress a fuel refill for a blocked-only stand when a brew denial is
+        // active. The peek (and its scan) only runs when a refill could actually
+        // fire the fuel event, so the flag-off and no-refill paths keep the original
+        // refill-before-scan order.
+        let fuel_refilled = if Self::brew_denial_active(world) && self.refill_blocked(world) {
             false
         } else {
             self.try_refill_fuel(world)
@@ -849,12 +922,15 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
 
         // Read the ingredient and scan again after any refill/event, so the state
         // transition sees the slots as they are now rather than before the event.
+        let server = world.server.upgrade();
         let Ok(items) = self.items.try_read() else {
             return;
         };
+        let rules = server.as_ref().map(|server| server.deny_rules_read());
         let ingredient = items[3].clone();
+        let brewable = Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).brewable;
+        drop(rules);
         drop(items);
-        let brewable = self.is_brewable(&ingredient, world);
         let is_brewing = self.brew_time.load(Ordering::Relaxed) > 0;
 
         // Handle brewing state machine
@@ -875,15 +951,16 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 self.mark_timer_dirty();
             }
         } else if brewable && self.fuel.load(Ordering::Relaxed) > 0 {
+            let server = world.server.upgrade();
             let default_ticks = self.effective_brew_ticks();
-            let brew_time = if let Some(server) = world.server.upgrade() {
+            let brew_time = if let Some(server) = server.as_ref() {
                 let mut start_event =
                     crate::plugin::api::events::block::brewing_start::BrewingStartEvent::new(
                         self.position,
                         world.clone(),
                         default_ticks,
                     );
-                start_event = server.plugin_manager.fire_blocking(&server, start_event);
+                start_event = server.plugin_manager.fire_blocking(server, start_event);
                 if start_event.cancelled {
                     return;
                 }
@@ -892,15 +969,42 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 default_ticks
             };
 
-            // Start new brewing cycle
-            self.fuel.fetch_sub(1, Ordering::Relaxed);
-            self.brew_time.store(brew_time, Ordering::Relaxed);
-            self.total_brew_time.store(brew_time, Ordering::Relaxed);
-            *self
-                .ingredient_item
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ingredient.get_item());
-            self.mark_timer_dirty();
+            // The start event runs without the inventory lock and can change the
+            // slots or register a deny rule. Keep a stable deny-rule read guard with
+            // the inventory lock through the scan and fuel deduction. With no BREW
+            // rule, keep the pre-event decision so event mutations preserve the
+            // previous vanilla behavior.
+            let Ok(items) = self.items.write() else {
+                return;
+            };
+            let rules = server.as_ref().map(|server| server.deny_rules_read());
+            let has_brew_rules = Self::brew_rules_active(rules.as_ref(), world);
+            let started = if has_brew_rules {
+                self.fuel.load(Ordering::Relaxed) > 0
+                    && Self::scan_slots_in(&items, &items[3], world, rules.as_ref()).brewable
+            } else {
+                true
+            };
+            if started {
+                // Start new brewing cycle
+                let ingredient_item = if has_brew_rules {
+                    items[3].get_item()
+                } else {
+                    ingredient.get_item()
+                };
+                self.fuel.fetch_sub(1, Ordering::Relaxed);
+                self.brew_time.store(brew_time, Ordering::Relaxed);
+                self.total_brew_time.store(brew_time, Ordering::Relaxed);
+                *self
+                    .ingredient_item
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ingredient_item);
+            }
+            drop(rules);
+            drop(items);
+            if started || fuel_refilled {
+                self.mark_timer_dirty();
+            }
         } else if fuel_refilled {
             // Mark dirty if fuel was refilled to update fuel indicator
             self.mark_timer_dirty();

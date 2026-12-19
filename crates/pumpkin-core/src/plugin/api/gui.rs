@@ -148,6 +148,11 @@ pub struct PluginScreenHandler {
 }
 
 impl PluginScreenHandler {
+    pub(crate) fn protected(handler: &dyn ScreenHandler) -> bool {
+        let state = handler.get_behaviour();
+        !state.allow_grab_items && !state.allow_put_items && handler.as_any().is::<Self>()
+    }
+
     #[must_use]
     pub fn new(
         sync_id: u8,
@@ -280,7 +285,6 @@ impl ScreenHandler for PluginScreenHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use pumpkin_data::{
         data_component_impl::{BundleContentsImpl, EquipmentSlot},
@@ -353,7 +357,7 @@ mod tests {
 
     fn handler(screen: WindowType, grab: bool, put: bool) -> (TestPlayer, PluginScreenHandler) {
         let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(rustc_hash::FxHashMap::default()),
         ));
         let plugin_inventory = Arc::new(PluginInventory::new(PluginGui::inventory_size(screen)));

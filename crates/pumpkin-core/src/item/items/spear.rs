@@ -22,6 +22,7 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::SoundCategory;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Enchantment, tag};
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
@@ -37,13 +38,18 @@ impl ItemMetadata for SpearItem {
 }
 
 impl ItemBehaviour for SpearItem {
-    fn normal_use_with_hand(
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
+        self.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, None);
+    }
+
+    fn normal_use_with_hand_snapshot(
         &self,
-        _item: &Item,
+        item: &Item,
         player: &Player,
         _yaw: f32,
         _pitch: f32,
         hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
     ) {
         if player
             .living_entity
@@ -55,14 +61,27 @@ impl ItemBehaviour for SpearItem {
             return;
         }
 
-        let inventory = player.inventory();
-        let stack = inventory.get_stack_in_hand(hand);
-        let sound = stack
+        let snapshot = snapshot
+            .cloned()
+            .or_else(|| player.inventory().snapshot_hand(hand));
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        if snapshot.stack().item.id != item.id {
+            let current = player.inventory().get_slot(snapshot.slot());
+            player.sync_hand_slot(snapshot.slot(), current);
+            return;
+        }
+        let sound = snapshot
+            .stack()
             .get_data_component::<KineticWeaponImpl>()
             .and_then(|weapon| weapon.sound.clone());
-        player
-            .living_entity
-            .set_active_hand(hand, stack, Self::USE_DURATION);
+        if matches!(
+            player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION),
+            crate::entity::living::ActiveUseStart::Rejected
+        ) {
+            return;
+        }
         if let Some(sound) = sound {
             player.world().play_sound_event_expect(
                 player,
@@ -132,28 +151,35 @@ impl ItemBehaviour for SpearItem {
         let Some(living) = user.get_living_entity() else {
             return;
         };
+        let active_generation = living.active_use_generation().unwrap_or(0);
         let active_hand = *living
             .active_hand
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(hand) = active_hand else {
-            return;
-        };
-        let held = user.get_player().map_or_else(
-            || {
-                living
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&Self::slot_of(hand))
-            },
-            |player| player.inventory().get_stack_in_hand(hand),
+        Self::on_use_tick_inner(
+            stack,
+            user,
+            remaining_use_ticks,
+            active_hand,
+            active_generation,
         );
-        if held.item.id != stack.item.id {
-            living.clear_active_hand();
-            return;
-        }
-        Self::kinetic_attack(&held, user, hand, remaining_use_ticks);
+    }
+
+    fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        Self::on_use_tick_inner(
+            stack,
+            user,
+            remaining_use_ticks,
+            active_hand,
+            active_generation,
+        );
     }
 
     fn get_use_duration(&self) -> i32 {
@@ -174,6 +200,43 @@ struct StabEffects {
 
 impl SpearItem {
     const USE_DURATION: i32 = 72_000;
+
+    fn on_use_tick_inner(
+        stack: &ItemStack,
+        user: &dyn EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        let Some(living) = user.get_living_entity() else {
+            return;
+        };
+        if active_generation != 0 && living.active_use_generation() != Some(active_generation) {
+            return;
+        }
+        let Some(hand) = active_hand else {
+            return;
+        };
+        let held = user.get_player().map_or_else(
+            || {
+                living
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&Self::slot_of(hand))
+            },
+            |player| player.inventory().get_stack_in_hand(hand),
+        );
+        if held.item.id != stack.item.id {
+            if active_generation != 0 {
+                living.clear_active_hand_if_generation(active_generation);
+            } else {
+                living.clear_active_hand();
+            }
+            return;
+        }
+        Self::kinetic_attack(&held, user, hand, remaining_use_ticks);
+    }
 
     fn stab_attack(
         player: &Player,

@@ -212,41 +212,10 @@ impl ServerPlayerData {
         Ok(())
     }
 
-    /// Loads player data and applies it to a player.
-    ///
-    /// This function loads a player's data and applies it to their Player instance.
-    /// For new players, it creates default data without errors.
-    ///
-    /// # Arguments
-    ///
-    /// * `player` - The player to load data for and apply to.
-    ///
-    /// # Returns
-    ///
-    /// A Result indicating success or the error that occurred.
+    /// Missing data permits a new player; read errors must not lead to an empty save.
     pub fn load_data(&self, uuid: &uuid::Uuid) -> Result<Option<NbtCompound>, PlayerDataError> {
-        let result = self.storage.load_player_data(uuid);
-
-        match result {
-            Ok((should_load, data)) => {
-                if !should_load {
-                    // No data to load, continue with default data
-                    return Ok(None);
-                }
-                Ok(Some(data))
-            }
-            Err(e) => {
-                if self.storage.is_save_enabled() {
-                    // Only log as error if player data saving is enabled
-                    error!("Error loading player data for {uuid}: {e}");
-                } else {
-                    // Otherwise just log as info since it's expected
-                    debug!("Not loading player data for {uuid} (saving disabled)");
-                }
-                // Continue with default data even if there's an error
-                Ok(None)
-            }
-        }
+        let (present, data) = self.storage.load_player_data(uuid)?;
+        Ok(present.then_some(data))
     }
 
     fn snapshot(&self, player: &Player, include_closed: bool) -> Option<Snapshot> {

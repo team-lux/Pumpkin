@@ -85,13 +85,12 @@ impl PlayerDataStorage {
 
         // If not in cache, load from disk
         let path = self.get_player_data_path(uuid);
-        if !path.exists() {
-            debug!("No player data file found for {uuid}");
-            return Ok((false, NbtCompound::new()));
-        }
-
         let file = match File::open(&path) {
             Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                debug!("No player data file found for {uuid}");
+                return Ok((false, NbtCompound::new()));
+            }
             Err(e) => {
                 error!("Failed to open player data file for {uuid}: {e}");
                 return Err(PlayerDataError::Io(e));

@@ -98,31 +98,6 @@ impl AntiXray {
         let replacement_blocks = resolve_blocks(&config.replacement_blocks);
         let state_count = BlockStateId::COUNT as usize;
 
-        let mut obfuscate_global = vec![false; state_count].into_boxed_slice();
-        let mut preset_block_states_full = Vec::new();
-        match engine_mode {
-            EngineMode::Hide => {
-                for block in &hidden_blocks {
-                    mark_states(block, &mut obfuscate_global);
-                }
-            }
-            EngineMode::Obfuscate | EngineMode::ObfuscateLayer => {
-                for block in &replacement_blocks {
-                    mark_states(block, &mut obfuscate_global);
-                }
-                for block in hidden_blocks
-                    .iter()
-                    .filter(|block| !block.default_state.has_block_entity())
-                {
-                    mark_states(block, &mut obfuscate_global);
-                    preset_block_states_full.push(block.default_state.id);
-                }
-                if preset_block_states_full.is_empty() {
-                    preset_block_states_full.push(Block::DIAMOND_ORE.default_state.id);
-                }
-            }
-        }
-
         let mut solid_global = vec![false; state_count].into_boxed_slice();
         for index in 0..state_count {
             let id = BlockStateId::new_or_air(index as u16);
@@ -135,6 +110,33 @@ impl AntiXray {
                 && block != &Block::SLIME_BLOCK
                 && block != &Block::MANGROVE_ROOTS)
                 || (config.lava_obscures && id == Block::LAVA.default_state.id);
+        }
+
+        let mut obfuscate_global = vec![false; state_count].into_boxed_slice();
+        let mut preset_block_states_full = Vec::new();
+        match engine_mode {
+            EngineMode::Hide => {
+                for block in &hidden_blocks {
+                    mark_states(block, &solid_global, &mut obfuscate_global);
+                }
+            }
+            EngineMode::Obfuscate | EngineMode::ObfuscateLayer => {
+                for block in &replacement_blocks {
+                    mark_states(block, &solid_global, &mut obfuscate_global);
+                }
+                for block in hidden_blocks
+                    .iter()
+                    .filter(|block| !block.default_state.has_block_entity())
+                {
+                    mark_states(block, &solid_global, &mut obfuscate_global);
+                    if solid_global[block.default_state.id.as_u16() as usize] {
+                        preset_block_states_full.push(block.default_state.id);
+                    }
+                }
+                if preset_block_states_full.is_empty() {
+                    preset_block_states_full.push(Block::DIAMOND_ORE.default_state.id);
+                }
+            }
         }
 
         let max_block_height = (config.max_block_height >> 4) << 4;
@@ -220,7 +222,18 @@ impl AntiXray {
             .unwrap_or(false)
     }
 
-    /// Reveals real blocks around a block that turned from solid into non-solid.
+    /// Whether a state is eligible for obfuscation: solid and configured as a hidden target.
+    #[inline]
+    #[must_use]
+    fn is_hidden_eligible(&self, state: BlockStateId) -> bool {
+        self.is_obfuscated(state) && self.is_solid(state)
+    }
+
+    /// Reveals real states for adjacent blocks that a server-side change newly exposed.
+    ///
+    /// Only face neighbours of a block that turned from solid into non-solid become visible
+    /// through the new space; the configured update radius controls whether these updates
+    /// are sent at all.
     pub fn on_block_change(
         &self,
         world: &World,
@@ -228,74 +241,72 @@ impl AntiXray {
         old_state: BlockStateId,
         new_state: BlockStateId,
     ) {
-        if position.0.y <= self.max_block_height_update_position
-            && self.is_solid(old_state)
-            && !self.is_solid(new_state)
+        if self.update_radius == 0
+            || position.0.y > self.max_block_height_update_position
+            || !self.is_solid(old_state)
+            || self.is_solid(new_state)
         {
-            self.update_nearby_blocks(world, position);
+            return;
         }
-    }
-
-    /// Reveals real blocks around a block a player started digging.
-    pub fn on_player_left_click_block(&self, world: &World, position: BlockPos) {
-        if position.0.y <= self.max_block_height_update_position {
-            self.update_nearby_blocks(world, position);
-        }
-    }
-
-    fn update_nearby_blocks(&self, world: &World, position: BlockPos) {
-        let update = |dx: i32, dy: i32, dz: i32| {
+        for (dx, dy, dz) in [
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
             let pos = BlockPos::new(position.0.x + dx, position.0.y + dy, position.0.z + dz);
+            if pos.0.y >= self.max_block_height {
+                continue;
+            }
             let state = world.level.get_block_state(&pos);
-            if self.is_obfuscated(state) {
+            if self.is_hidden_eligible(state) {
                 world.register_block_change(pos, state);
             }
-        };
-        match self.update_radius {
-            0 => {}
-            1 => {
-                for (dx, dy, dz) in [
-                    (-1, 0, 0),
-                    (1, 0, 0),
-                    (0, -1, 0),
-                    (0, 1, 0),
-                    (0, 0, -1),
-                    (0, 0, 1),
-                ] {
-                    update(dx, dy, dz);
-                }
-            }
-            _ => {
-                for (dx, dy, dz) in [
-                    (-1, 0, 0),
-                    (-2, 0, 0),
-                    (-1, -1, 0),
-                    (-1, 1, 0),
-                    (-1, 0, -1),
-                    (-1, 0, 1),
-                    (1, 0, 0),
-                    (2, 0, 0),
-                    (1, -1, 0),
-                    (1, 1, 0),
-                    (1, 0, -1),
-                    (1, 0, 1),
-                    (0, -1, 0),
-                    (0, -2, 0),
-                    (0, -1, -1),
-                    (0, -1, 1),
-                    (0, 1, 0),
-                    (0, 2, 0),
-                    (0, 1, -1),
-                    (0, 1, 1),
-                    (0, 0, -1),
-                    (0, 0, -2),
-                    (0, 0, 1),
-                    (0, 0, 2),
-                ] {
-                    update(dx, dy, dz);
-                }
-            }
         }
+    }
+
+    /// Whether an anti-xray viewer receives a filler instead of `state` at `position`.
+    ///
+    /// Matches the chunk serializer: only a solid obfuscated state below `max_block_height`
+    /// is hidden, and only unless it touches a non-solid block on any face. Unloaded chunk
+    /// edges count as transparent here just as they do in the serializer's neighbour planes.
+    #[must_use]
+    pub fn is_hidden_at(&self, level: &Level, position: BlockPos, state: BlockStateId) -> bool {
+        if position.0.y >= self.max_block_height || !self.is_hidden_eligible(state) {
+            return false;
+        }
+        let BlockPos(vector) = position;
+        [
+            (vector.x + 1, vector.y, vector.z),
+            (vector.x - 1, vector.y, vector.z),
+            (vector.x, vector.y + 1, vector.z),
+            (vector.x, vector.y - 1, vector.z),
+            (vector.x, vector.y, vector.z + 1),
+            (vector.x, vector.y, vector.z - 1),
+        ]
+        .into_iter()
+        .all(|(x, y, z)| self.is_solid(level.get_block_state(&BlockPos::new(x, y, z))))
+    }
+
+    /// Returns the filler state for a hidden position.
+    ///
+    /// The choice depends only on the position and configured preset, never on the real
+    /// state being hidden.
+    #[must_use]
+    pub fn client_state_for(&self, position: BlockPos) -> BlockStateId {
+        self.get_preset_block_states(position.0.y >> 4)
+            .and_then(|presets| presets.first().copied())
+            .unwrap_or_else(|| {
+                if self.dimension == Dimension::THE_NETHER {
+                    Block::NETHERRACK.default_state.id
+                } else if self.dimension == Dimension::THE_END {
+                    Block::END_STONE.default_state.id
+                } else {
+                    Block::STONE.default_state.id
+                }
+            })
     }
 
     /// Rewrites hidden blocks in one section buffer and returns the positions it replaced, so
@@ -540,10 +551,11 @@ fn resolve_blocks(names: &[String]) -> Vec<&'static Block> {
         .collect()
 }
 
-fn mark_states(block: &Block, obfuscate: &mut [bool]) {
+fn mark_states(block: &Block, solid_global: &[bool], obfuscate: &mut [bool]) {
     for state in block.states {
-        if !state.is_air() {
-            obfuscate[state.id.as_u16() as usize] = true;
+        let index = state.id.as_u16() as usize;
+        if !state.is_air() && solid_global.get(index).copied().unwrap_or(false) {
+            obfuscate[index] = true;
         }
     }
 }
@@ -638,13 +650,16 @@ mod tests {
         };
         let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
 
+        let biomes = crate::net::java::chunk_data::section_biomes(&chunk, &world.level);
+        let online = CChunkData::new(&chunk, &biomes, world.dimension.has_skylight);
+
         let mut plain = Vec::new();
-        CChunkData(&chunk)
+        online
             .write_packet_data(&mut plain, &CURRENT_MC_VERSION)
             .unwrap();
 
         let mut obfuscated = Vec::new();
-        CChunkData(&chunk)
+        online
             .write_packet_data_anti_xray(
                 &mut obfuscated,
                 &CURRENT_MC_VERSION,

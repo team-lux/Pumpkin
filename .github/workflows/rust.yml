@@ -129,10 +129,12 @@ jobs:
           sparse-checkout: "crates/pumpkin-plugin-wit"
       - uses: bytecodealliance/actions/wit-bindgen/setup@v1
       - uses: bytecodealliance/actions/wasm-tools/setup@v1
-      - name: Generate bindings and validate both WIT packages
+      - name: Generate bindings and validate WIT packages
         run: |
-          for version in v0.1 v0.2; do
-            wit-bindgen rust "crates/pumpkin-plugin-wit/$version" --world plugin --out-dir "$RUNNER_TEMP/bindings-$version"
+          for version in v0.2; do
+            for world in plugin plugin-with-damage-admission; do
+              wit-bindgen rust "crates/pumpkin-plugin-wit/$version" --world "$world" --out-dir "$RUNNER_TEMP/bindings-$version-$world"
+            done
             wasm-tools component wit "crates/pumpkin-plugin-wit/$version" --wasm -o "$RUNNER_TEMP/pumpkin-$version.wasm"
             wasm-tools validate "$RUNNER_TEMP/pumpkin-$version.wasm"
           done
@@ -160,7 +162,7 @@ jobs:
         with:
           python-version: "3.x"
       - run: rustup update ${{ env.CI_RUST_TOOLCHAIN_VER }} && rustup default ${{ env.CI_RUST_TOOLCHAIN_VER }}
-      # The guest SDK and mailbox ABI tests build fixtures for this target.
+      # The guest SDK tests build a fixture component for this target
       - run: rustup target add wasm32-wasip3
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
@@ -170,12 +172,6 @@ jobs:
         run: >-
           python .github/scripts/ci_packages.py run --
           cargo nextest run --verbose --no-tests=pass
-      - name: Test v0.2 mailbox ABI
-        if: >-
-          runner.os == 'Linux' &&
-          (contains(fromJSON(env.CI_AFFECTED_PACKAGES), 'pumpkin-wasm-host') ||
-          contains(fromJSON(env.CI_AFFECTED_PACKAGES), 'pumpkin-plugin-api-v0_2'))
-        run: cargo test --locked -p pumpkin-wasm-host --features v0_2 --test mailbox_abi
       - name: Test affected package documentation
         run: >-
           python .github/scripts/ci_packages.py run --

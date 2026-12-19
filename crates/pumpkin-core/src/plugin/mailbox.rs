@@ -58,7 +58,7 @@ pub(super) struct Mailbox {
 }
 
 impl Mailbox {
-    fn next_sequence(&mut self) -> u64 {
+    const fn next_sequence(&mut self) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         sequence

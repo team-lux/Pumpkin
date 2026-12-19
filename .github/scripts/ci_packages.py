@@ -6,12 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
-
 
 PACKAGE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -81,12 +80,14 @@ RUST_CI_IGNORED_FILES = {
 }
 
 WIT_ROOT = Path("crates/pumpkin-plugin-wit")
+WIT_VALIDATION_PATHS = {
+    Path(".github/scripts/ci_packages.py"),
+    Path(".github/workflows/rust.yml"),
+}
 # Crates that generate Rust bindings from the WIT files; their dependents follow from the closure.
 WIT_CONSUMER_PACKAGES = {
     "pumpkin-plugin-api",
-    "pumpkin-plugin-api-v0_2",
-    "pumpkin-wasm-host-v0_1",
-    "pumpkin-wasm-host-v0_2",
+    "pumpkin-wasm-host",
 }
 
 
@@ -171,7 +172,10 @@ def changed_paths(base: str, head: str) -> list[Path]:
 
 
 def has_wit_changes(changed: list[Path]) -> bool:
-    return any(path == WIT_ROOT or WIT_ROOT in path.parents for path in changed)
+    return any(
+        path == WIT_ROOT or WIT_ROOT in path.parents or path in WIT_VALIDATION_PATHS
+        for path in changed
+    )
 
 
 def reverse_dependency_closure(

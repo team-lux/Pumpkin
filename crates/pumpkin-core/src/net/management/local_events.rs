@@ -506,7 +506,7 @@ where
     let admission = tokio::select! {
         biased;
         () = stop.cancelled() => return None,
-        _ = wait_for_console_peer_close(stream) => return None,
+        () = wait_for_console_peer_close(stream) => return None,
         admission = admission => admission,
     };
     Some(process(admission).await)
@@ -661,7 +661,7 @@ fn snapshot_players(server: &crate::server::Server) -> Result<Vec<SnapshotPlayer
     Ok(players)
 }
 
-fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
+const fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
     if name.len() > MAX_SNAPSHOT_NAME_BYTES {
         Err("player_name_too_long")
     } else {
@@ -685,8 +685,7 @@ fn snapshot_entry_bytes(name: &str) -> usize {
     let escaped_name_bytes = name
         .chars()
         .map(|character| match character {
-            '"' | '\\' => 2,
-            '\u{0008}' | '\u{0009}' | '\u{000a}' | '\u{000c}' | '\u{000d}' => 2,
+            '"' | '\\' | '\u{0008}' | '\u{0009}' | '\u{000a}' | '\u{000c}' | '\u{000d}' => 2,
             '\u{0000}'..='\u{001f}' => 6,
             _ => character.len_utf8(),
         })
@@ -1091,7 +1090,7 @@ fn private_directory(path: &Path, uid: u32) -> io::Result<File> {
         ));
     }
     let mut directory = open_path(Path::new("/"), libc::O_DIRECTORY)?;
-    while let Some(component) = components.next() {
+    for component in components {
         let metadata = directory.metadata()?;
         // Sticky directories protect the next component once its trusted owner is verified.
         if (metadata.uid() != 0 && metadata.uid() != uid)
@@ -1248,7 +1247,7 @@ mod tests {
                 &mut server,
                 &task_stop,
                 std::future::pending::<()>(),
-                |_| process,
+                |()| process,
             )
             .await
         });
@@ -1271,7 +1270,7 @@ mod tests {
                 &mut server,
                 &task_stop,
                 std::future::ready(()),
-                |_| async move {
+                |()| async move {
                     let _ = started_tx.send(());
                     let _ = finish_rx.await;
                     true
@@ -1538,6 +1537,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn inbound_chat_accepts_only_bounded_literal_chat_fields() {
         use pumpkin_util::text::TextContent;
 
@@ -1550,7 +1550,7 @@ mod tests {
         assert!(matches!(*prefix.content, TextContent::Text { ref text } if text == "Discord"));
         assert_eq!(discord_prefix("ko_kr"), "디스코드");
         let role = &component.0.extra[2];
-        assert!(matches!(*role.content, TextContent::Text { ref text } if text == ""));
+        assert!(matches!(*role.content, TextContent::Text { ref text } if text.is_empty()));
         assert!(matches!(*role.extra[0].content, TextContent::Text { ref text } if text == "["));
         assert!(matches!(*role.extra[1].content, TextContent::Text { ref text } if text == "M"));
         assert_eq!(
@@ -1684,7 +1684,7 @@ mod tests {
             panic!("valid nation chat must produce a notification");
         };
         let encoded = serde_json::to_vec(&event).unwrap();
-        assert!(encoded.len() + 1 <= MAX_FRAME_BYTES);
+        assert!(encoded.len() < MAX_FRAME_BYTES);
         let first_invalid = first_invalid.unwrap();
         assert_eq!(
             LocalEvent::nation_chat(42, "Alex", &first_invalid).err(),
@@ -1787,7 +1787,7 @@ mod tests {
 
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
         writer
-            .write_all(&vec![b'x'; MAX_SNAPSHOT_FRAME_BYTES + 1])
+            .write_all(&[b'x'; MAX_SNAPSHOT_FRAME_BYTES + 1])
             .await
             .unwrap();
         assert!(read_snapshot_frame(&mut reader).await.unwrap().is_none());

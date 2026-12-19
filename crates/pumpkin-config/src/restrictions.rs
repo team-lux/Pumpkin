@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// These settings are opt-in. Every setting is disabled by default so a server
 /// without explicit restriction configuration behaves like vanilla.
-#[derive(Deserialize, Serialize, toml_spanner::Toml)]
+#[derive(Default, Deserialize, Serialize, toml_spanner::Toml)]
 #[serde(default)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct RestrictionsConfig {
@@ -108,18 +108,4 @@ pub struct RestrictionsConfig {
     /// off always works. `/nc <message>` and chat reports are unaffected.
     #[toml(default = Self::default().enable_nation_chat_toggle)]
     pub enable_nation_chat_toggle: bool,
-}
-
-impl Default for RestrictionsConfig {
-    fn default() -> Self {
-        Self {
-            remove_banned_potions_on_login: false,
-            deny_banned_potion_use: false,
-            deny_banned_potion_brewing: false,
-            deny_banned_potion_pickup: false,
-            deny_banned_potion_creative_slot: false,
-            deny_banned_potion_container_take: false,
-            enable_nation_chat_toggle: false,
-        }
-    }
 }

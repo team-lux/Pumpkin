@@ -265,6 +265,12 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
             };
             let mut java_client =
                 JavaClient::from_pending(pending, profile.clone(), config.clone());
+            java_client.configure_waypoint_lease_limit(
+                server
+                    .advanced_config
+                    .plugins
+                    .waypoint_leases_per_connection,
+            );
             java_client.start_outgoing_packet_task();
 
             if let Some((player, world)) = server.add_player(
@@ -287,12 +293,9 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                     client.await_tasks().await;
                 }
                 player.remove().await;
-                if let Err(e) = server.player_data_storage.handle_player_leave(&player) {
-                    error!("Failed to save player data on disconnect: {e}");
-                }
-                if let Err(e) = server.advancement_manager.save_player(&player).await {
-                    error!("Failed to save player advancement on disconnect: {e}");
-                }
+                player.save_on_disconnect(&server).await;
+                // Unregister last: a login that waits for this player to disappear (see
+                // `receive_velocity_plugin_response`) must then read the final saved data.
                 server.remove_player(&player);
             }
         }
@@ -782,10 +785,7 @@ impl PumpkinServer {
                         client.close().await;
                         client.await_tasks().await;
                         player.remove().await;
-                        if let Err(error) = server.player_data_storage.handle_player_leave(&player)
-                        {
-                            error!("Failed to save player data on disconnect: {error}");
-                        }
+                        player.save_on_disconnect(&server).await;
                         server.remove_player(&player);
                     }
                 }

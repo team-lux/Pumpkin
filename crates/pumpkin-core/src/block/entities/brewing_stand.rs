@@ -310,7 +310,6 @@ impl BrewingStandBlockEntity {
     }
 
     /// Perform the brewing process on all valid potion slots
-    #[expect(clippy::too_many_lines)]
     fn do_brew(&self, world: &Arc<crate::world::World>, ingredient: &ItemStack) {
         if ingredient.is_empty() {
             return;

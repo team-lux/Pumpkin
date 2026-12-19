@@ -5,6 +5,9 @@
 //! `admit-damage` function. The canonical plugin world is unchanged; guests
 //! built without the feature do not export it.
 //!
+//! The v0.2 host detects this export only for Wasm guests in this increment.
+//! Native guests stay on the canonical world.
+//!
 //! Returning `false` refuses the hit, like a cancelled damage event. Returning
 //! `true` reports success to the caller while skipping the native target effects;
 //! caller-side success effects still run.

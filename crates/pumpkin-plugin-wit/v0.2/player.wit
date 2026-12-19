@@ -472,6 +472,7 @@ interface player {
         v-26-1,
         v-26-2,
         v-26-3,
+        v-26-4,
         unknown,
     }
 
@@ -1490,12 +1491,18 @@ interface player {
         get-settings: func() -> java-player-settings;
 
         /// Sends a Java-specific clientbound packet to the player.
+        ///
+        /// Tracked-waypoint packets targeting a host-reserved waypoint identifier are dropped.
         send-packet: async func(packet: java-packet);
 
         /// Sends an already-encoded clientbound packet directly to the player without re-observing it.
+        ///
+        /// Tracked-waypoint packets targeting a host-reserved waypoint identifier are dropped.
         send-raw-packet: func(packet-id: s32, payload: list<u8>);
 
         /// Enqueues already-framed clientbound packet bytes directly without firing `PacketSentEvent`.
+        ///
+        /// Tracked-waypoint packets targeting a host-reserved waypoint identifier are dropped.
         send-raw-packet-data-unobserved: func(data: list<u8>);
 
         /// Sends a custom payload packet (plugin message) to the player.

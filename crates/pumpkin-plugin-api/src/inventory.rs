@@ -2,6 +2,9 @@
 //!
 //! This module provides a unified API for inspecting, modifying, and interacting
 //! with player inventories, ender chests, custom GUIs, and container block entities.
+//! `PlayerInventory::plugin_slot` returns a copy scoped to this plugin and player.
+//! `PlayerInventory::transfer_plugin_slot` consumes a comparison stack, not a
+//! replacement item. A save error after a move must not trigger an automatic retry.
 //!
 //! # Examples
 //!
@@ -9,13 +12,13 @@
 //! ```rust,ignore
 //! use pumpkin_plugin_api::{Player, ItemStack};
 //!
-//! fn equip_player(player: &Player) {
+//! async fn equip_player(player: &Player) {
 //!     let inv = player.get_inventory();
-//!     inv.set_helmet(Some(ItemStack::new("minecraft:diamond_helmet", 1)));
-//!     inv.set_boots(Some(ItemStack::new("minecraft:diamond_boots", 1)));
-//!     
+//!     inv.set_helmet(Some(ItemStack::new("minecraft:diamond_helmet", 1))).await;
+//!     inv.set_boots(Some(ItemStack::new("minecraft:diamond_boots", 1))).await;
+//!
 //!     let storage = inv.as_inventory();
-//!     storage.set_item(0, Some(ItemStack::new("minecraft:diamond_sword", 1)));
+//!     storage.set_item(0, Some(ItemStack::new("minecraft:diamond_sword", 1))).await;
 //! }
 //! ```
 //!
@@ -23,10 +26,12 @@
 //! ```rust,ignore
 //! use pumpkin_plugin_api::gui::Gui;
 //!
-//! fn setup_gui(gui: &Gui) {
-//!     let inv = gui.get_inventory();
-//!     inv.clear();
+//! async fn setup_gui(gui: &Gui) {
+//!     let inv = gui.get_inventory().await;
+//!     inv.clear().await;
 //! }
 //! ```
 
-pub use crate::wit::pumpkin::plugin::inventory::{Inventory, PlayerInventory};
+pub use crate::wit::pumpkin::plugin::inventory::{
+    Inventory, PlayerInventory, revoke_shared_storage,
+};

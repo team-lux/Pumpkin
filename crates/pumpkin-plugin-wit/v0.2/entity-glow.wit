@@ -1,0 +1,47 @@
+package pumpkin:plugin@0.2.0;
+
+/// Host-owned transient glowing for players and entities.
+///
+/// A lease marks one entity as glowing for as long as the handle is held. It is
+/// independent of the entity's persistent `Glowing` NBT flag and of the Glowing
+/// status effect: acquiring or releasing a lease never changes either source, and
+/// the entity stays glowing while any other source remains active.
+///
+/// Leases can overlap on the same entity, including across plugin stores. The host
+/// tracks each lease separately and keeps the entity glowing until the last active
+/// lease is released. Entity NBT does not include lease state; saving an entity
+/// while it is glowing only through a lease does not write `Glowing`, and loading
+/// an entity starts with no leases.
+///
+/// Entity removal clears that entity's transient leases. This covers player
+/// disconnects and chunk or world unloads, so a lease held across one of those
+/// events does not keep a removed or reloaded entity glowing. Tearing down the
+/// plugin store drops its retained lease resources and releases their leases too.
+/// Each plugin store has a bounded lease quota (256 retained lease resources by
+/// default). A trusted operator can increase it globally with
+/// `plugins.glow_leases_per_store` or override it per plugin with
+/// `plugins.overrides.<name>.glow_leases_per_store`; omitted or 0 uses the global
+/// value or default, and a positive per-plugin value takes precedence. The store
+/// reserves one quota slot before acquiring a lease or allocating its handle, and
+/// holds that slot until the handle is dropped or the store is torn down, so
+/// retained handles cannot exceed the bound. Acquiring a lease is synchronous, so
+/// cancellation cannot leave a partially acquired lease; a failed attempt leaves
+/// the entity unchanged.
+interface entity-glow {
+    use %world.{entity};
+
+    /// A transient glow lease on one entity.
+    resource glow-lease;
+
+    /// Acquires a transient glow lease for `target`.
+    ///
+    /// Returns an error when `target` is already removed or when this plugin
+    /// store has reached its retained-lease quota; neither error changes the
+    /// entity or creates a lease. The quota error reports the active limit.
+    /// Otherwise the entity glows through the normal entity glowing metadata flag
+    /// until this lease is released or the entity is removed. Dropping the handle
+    /// releases only this lease and its quota slot; other overlapping leases and
+    /// the persistent or potion sources keep their own effect. The host does not
+    /// persist any lease state.
+    acquire-glow-lease: func(target: borrow<entity>) -> result<glow-lease, string>;
+}

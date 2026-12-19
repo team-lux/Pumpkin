@@ -147,7 +147,7 @@ impl ProtectedRegions {
 }
 
 /// Keeps a break reserved until its side effects have finished.
-pub(crate) struct BreakPermit<'a> {
+pub struct BreakPermit<'a> {
     regions: &'a ProtectedRegions,
     position: BlockPos,
 }

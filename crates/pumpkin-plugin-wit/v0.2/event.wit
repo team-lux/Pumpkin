@@ -1090,6 +1090,11 @@ interface event {
         cancelled: bool
     }
 
+    /// Fired after the chat message is formatted and before broadcast.
+    /// `message` is read-only: handlers must return it unchanged, and a
+    /// changed value makes `set-async-player-chat` fail. `format` is the
+    /// replaceable displayed component; cancelling drops the broadcast and
+    /// chat log line.
     record async-player-chat-event {
         player: player,
         message: string,

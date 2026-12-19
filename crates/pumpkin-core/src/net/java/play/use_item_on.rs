@@ -53,7 +53,9 @@ impl JavaClient {
                 server;
                 event;
                 'cancelled: {
-                    let state_id = world.get_block_state_id(&position);
+                    let real_state_id = world.get_block_state_id(&position);
+                    let state_id =
+                        world.visible_block_state_for_player(player, position, real_state_id);
                     player.try_send_client_packet(&CBlockUpdate::new(
                         position,
                         VarInt(i32::from(state_id.as_u16())),
@@ -99,7 +101,9 @@ impl JavaClient {
             server;
             event;
             'cancelled: {
-                let state_id = world.get_block_state_id(&position);
+                let real_state_id = world.get_block_state_id(&position);
+                let state_id =
+                    world.visible_block_state_for_player(player, position, real_state_id);
                 player.try_send_client_packet(&CBlockUpdate::new(
                     position,
                     VarInt(i32::from(state_id.as_u16())),

@@ -48,6 +48,9 @@ pub trait FlowingFluid: Send + Sync {
 
     fn can_convert_to_source(&self, world: &Arc<World>) -> bool;
 
+    /// Runs before a spreading fluid breaks a block.
+    fn before_destroying_block(&self, _world: &Arc<World>, _pos: &BlockPos) {}
+
     /// Returns true if `state_id` represents the given fluid — either as a direct fluid state
     /// or as a waterlogged block (when the fluid is water-type).
     fn has_fluid_at(&self, fluid: &'static Fluid, state_id: BlockStateId) -> bool {
@@ -162,11 +165,11 @@ pub trait FlowingFluid: Send + Sync {
         props: &FlowingFluidProperties,
     ) {
         let below_pos = block_pos.down();
-        let below_state = world.get_block_state(&below_pos);
-        let below_block = Block::from_state_id(below_state.id);
-        if physics::can_be_replaced(below_state, below_block, fluid)
-            && let Some(permit) = world.acquire_break_permit(&below_pos)
-        {
+        let is_hole = physics::can_be_replaced(world.get_block(&below_pos))
+            && !world.is_in_protected_region(&below_pos);
+
+        // Try to flow down first
+        if is_hole && let Some(permit) = world.acquire_break_permit(&below_pos) {
             let falling_props = self.get_flowing(Level::L8, true);
             self.spread_to(world, fluid, &below_pos, falling_props);
             drop(permit);
@@ -360,6 +363,7 @@ pub trait FlowingFluid: Send + Sync {
         if self.get_effective_props(fluid, current_state_id).is_none() {
             let block = world.get_block(pos);
             if block.id != Block::AIR.id {
+                self.before_destroying_block(world, pos);
                 world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
             }
         }

@@ -73,6 +73,7 @@ pub mod recipe;
 pub mod remove_on_interaction_rules;
 mod runtime;
 pub mod scheduler;
+mod scoped_item_rule_bindings;
 pub mod scoreboard;
 pub mod server;
 pub mod signature;
@@ -1125,6 +1126,14 @@ impl pumpkin::plugin::entity_statuses::Host for PluginHostState {}
 
 pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
     bindings::Plugin::add_to_linker::<_, HasSelf<_>>(linker, |state: &mut PluginHostState| state)?;
+    scoped_item_rule_bindings::pumpkin::plugin::deny_rules_with_dimension_scope::add_to_linker::<
+        _,
+        HasSelf<_>,
+    >(linker, |state: &mut PluginHostState| state)?;
+    scoped_item_rule_bindings::pumpkin::plugin::remove_on_interaction_rules_with_dimension_scope::add_to_linker::<
+        _,
+        HasSelf<_>,
+    >(linker, |state: &mut PluginHostState| state)?;
     // Keep the generated native trait but replace Wasm's eager list lifts for this import.
     linker.allow_shadowing(true);
     let result = ipc::add_post_to_linker(linker);

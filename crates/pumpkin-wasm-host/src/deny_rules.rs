@@ -27,10 +27,17 @@
 //! or selection interactions. Dispensers, creative slots, and continuous
 //! inventory scanning are not covered. The returned host resource owns one
 //! registration; dropping the guest handle deletes the resource and drops its
-//! lease, and plugin store teardown drops retained handles too.
+//! lease, and plugin store teardown drops retained handles too. The separate
+//! `deny-rules-with-dimension-scope` interface in the opt-in
+//! `plugin-with-rule-dimension-scope` world accepts an explicit `overworld` or
+//! `all-dimensions` scope and shares this registry, owner, limits, and canonical
+//! handle; existing gameplay guards remain Java Overworld scoped and match
+//! rules whose dimension scope includes the Overworld, so no other dimension is
+//! enforced in this increment.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,
+    RuleDimensionScope,
 };
 use pumpkin_data::item::Item;
 use pumpkin_data::potion::Potion;
@@ -45,6 +52,9 @@ use crate::{
         },
         potions::PotionType as WitPotionType,
     },
+    scoped_item_rule_bindings::pumpkin::plugin::deny_rules_with_dimension_scope::{
+        Host as ScopedHost, RuleDimensionScope as WitRuleDimensionScope,
+    },
     state::PluginHostState,
 };
 
@@ -52,12 +62,13 @@ struct DenyRuleHandle {
     _lease: DenyRuleLease,
 }
 
-impl Host for PluginHostState {
-    fn register_rule(
+impl PluginHostState {
+    fn register_deny_rule(
         &mut self,
         rule: WitDenyRule,
+        dimension_scope: RuleDimensionScope,
     ) -> wasmtime::Result<Result<Resource<WitDenyRuleRegistration>, String>> {
-        let rule = match parse_rule(&rule) {
+        let rule = match parse_rule(&rule, dimension_scope) {
             Ok(rule) => rule,
             Err(error) => return Ok(Err(error)),
         };
@@ -71,6 +82,25 @@ impl Host for PluginHostState {
     }
 }
 
+impl Host for PluginHostState {
+    fn register_rule(
+        &mut self,
+        rule: WitDenyRule,
+    ) -> wasmtime::Result<Result<Resource<WitDenyRuleRegistration>, String>> {
+        self.register_deny_rule(rule, RuleDimensionScope::OVERWORLD)
+    }
+}
+
+impl ScopedHost for PluginHostState {
+    fn register_rule(
+        &mut self,
+        rule: WitDenyRule,
+        dimension_scope: WitRuleDimensionScope,
+    ) -> wasmtime::Result<Result<Resource<WitDenyRuleRegistration>, String>> {
+        self.register_deny_rule(rule, dimension_scope_from_wit(dimension_scope))
+    }
+}
+
 impl HostDenyRuleRegistration for PluginHostState {
     fn drop(&mut self, resource: Resource<WitDenyRuleRegistration>) -> wasmtime::Result<()> {
         self.resource_table
@@ -79,7 +109,7 @@ impl HostDenyRuleRegistration for PluginHostState {
     }
 }
 
-fn parse_rule(rule: &WitDenyRule) -> Result<DenyRule, String> {
+fn parse_rule(rule: &WitDenyRule, dimension_scope: RuleDimensionScope) -> Result<DenyRule, String> {
     if rule.item_key.is_empty() || rule.item_key.len() > MAX_DENY_RULE_ITEM_KEY_LEN {
         return Err(format!(
             "a deny rule item key must be 1 to {MAX_DENY_RULE_ITEM_KEY_LEN} UTF-8 bytes"
@@ -110,7 +140,15 @@ fn parse_rule(rule: &WitDenyRule) -> Result<DenyRule, String> {
         .base_potion
         .as_ref()
         .map(|potion| potion_from_wit(*potion));
-    DenyRule::new(item, base_potion, actions).map_err(|error| error.to_string())
+    DenyRule::new_with_dimension_scope(item, base_potion, actions, dimension_scope)
+        .map_err(|error| error.to_string())
+}
+
+const fn dimension_scope_from_wit(scope: WitRuleDimensionScope) -> RuleDimensionScope {
+    match scope {
+        WitRuleDimensionScope::Overworld => RuleDimensionScope::OVERWORLD,
+        WitRuleDimensionScope::AllDimensions => RuleDimensionScope::AllDimensions,
+    }
 }
 
 const fn action_flag(action: WitDenyAction) -> DenyActions {

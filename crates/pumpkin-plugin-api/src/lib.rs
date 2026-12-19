@@ -38,6 +38,8 @@ pub mod damage_admission;
 pub mod damage_target;
 pub mod datapack;
 pub mod deny_rules;
+#[cfg(feature = "rule-dimension-scope")]
+pub mod deny_rules_with_dimension_scope;
 pub mod enchantment;
 pub mod entity_glow;
 pub mod entity_spawn_deny_rules;
@@ -54,6 +56,8 @@ pub mod persistent_data;
 pub mod player_waypoint;
 pub mod recipe;
 pub mod remove_on_interaction_rules;
+#[cfg(feature = "rule-dimension-scope")]
+pub mod remove_on_interaction_rules_with_dimension_scope;
 pub mod team;
 
 pub mod ai;
@@ -75,7 +79,10 @@ pub mod worldgen;
     missing_docs
 )]
 pub mod wit {
-    #[cfg(not(feature = "damage-admission"))]
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope")
+    ))]
     wit_bindgen::generate!({
         path: "../pumpkin-plugin-wit/v0.2",
         world: "plugin",
@@ -87,10 +94,34 @@ pub mod wit {
         ]
     });
 
-    #[cfg(feature = "damage-admission")]
+    #[cfg(all(feature = "damage-admission", not(feature = "rule-dimension-scope")))]
     wit_bindgen::generate!({
         path: "../pumpkin-plugin-wit/v0.2",
         world: "plugin-with-damage-admission",
+        pub_export_macro: true,
+        chainable_methods: [
+            "pumpkin:plugin/command@0.2.0#command",
+            "pumpkin:plugin/command@0.2.0#command-node",
+            "pumpkin:plugin/text@0.2.0#text-component"
+        ]
+    });
+
+    #[cfg(all(not(feature = "damage-admission"), feature = "rule-dimension-scope"))]
+    wit_bindgen::generate!({
+        path: "../pumpkin-plugin-wit/v0.2",
+        world: "plugin-with-rule-dimension-scope",
+        pub_export_macro: true,
+        chainable_methods: [
+            "pumpkin:plugin/command@0.2.0#command",
+            "pumpkin:plugin/command@0.2.0#command-node",
+            "pumpkin:plugin/text@0.2.0#text-component"
+        ]
+    });
+
+    #[cfg(all(feature = "damage-admission", feature = "rule-dimension-scope"))]
+    wit_bindgen::generate!({
+        path: "../pumpkin-plugin-wit/v0.2",
+        world: "plugin-with-damage-admission-and-rule-dimension-scope",
         pub_export_macro: true,
         chainable_methods: [
             "pumpkin:plugin/command@0.2.0#command",

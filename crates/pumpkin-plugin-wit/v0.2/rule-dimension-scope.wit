@@ -1,0 +1,148 @@
+package pumpkin:plugin@0.2.0;
+
+/// Runtime-only registration of declarative item deny rules with an explicit
+/// dimension scope.
+///
+/// This is a separate interface from `deny-rules`; the canonical `plugin` world
+/// and the existing `deny-rules` interface are unchanged, and canonical
+/// `deny-rules::register-rule` keeps its Overworld-only default. A plugin that
+/// wants an explicit scope must use the opt-in `plugin-with-rule-dimension-scope`
+/// world and its host. A scoped plugin requires a host that provides this
+/// interface; older hosts that only provide `plugin` reject the opt-in world.
+/// In this increment the v0.2 host supports the opt-in world for Wasm guests
+/// only; native WIT guests stay on the canonical `plugin` world.
+///
+/// The rule, action, item-key, base-potion, validation, and limit semantics are
+/// the same as `deny-rules`. A scoped registration shares the canonical
+/// `deny-rules` registry, the plugin store's owner identity, and the 256 live
+/// registration per-store and 4096 live registration server limits with
+/// canonical registrations. The returned `deny-rule-registration` is the
+/// canonical resource handle: dropping it removes only that registration, and
+/// plugin store teardown removes retained registrations. Registration is
+/// synchronous, validates the whole rule before changing the registry, and runs
+/// no guest callback.
+///
+/// The dimension scope is either `overworld` or `all-dimensions`. The existing
+/// gameplay guards remain Java Overworld scoped and match rules whose dimension
+/// scope includes the Overworld, so an `all-dimensions` rule applies at those
+/// guards too, but no other dimension is enforced in this increment. All other
+/// canonical `deny-rules` coverage and uncovered routes remain as documented on
+/// `deny-rules`; no gameplay routing changes are introduced here.
+interface deny-rules-with-dimension-scope {
+    use deny-rules.{deny-rule, deny-rule-registration};
+
+    /// The dimension scope a deny rule registration applies to.
+    enum rule-dimension-scope {
+        /// Applies only in the Overworld.
+        overworld,
+        /// Applies in every dimension. Existing gameplay guards remain Java
+        /// Overworld scoped in this increment.
+        all-dimensions,
+    }
+
+    /// Registers one declarative deny rule with an explicit dimension scope and
+    /// returns its canonical lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule remains
+    /// until the handle is dropped or the plugin store or server is torn down.
+    /// Dropping a handle cannot remove another store's registration. The call is
+    /// synchronous and runs no guest callback. The registered rule is consulted
+    /// by the canonical Java Overworld deny-rule guards for actions their
+    /// dimension scope includes; other actions, routes, and dimensions remain
+    /// unchanged.
+    register-rule: func(
+        rule: deny-rule,
+        dimension-scope: rule-dimension-scope,
+    ) -> result<deny-rule-registration, string>;
+}
+
+/// Runtime-only registration of declarative remove-on-interaction rules with an
+/// explicit dimension scope.
+///
+/// This is a separate interface from `remove-on-interaction-rules`; the
+/// canonical `plugin` world and the existing `remove-on-interaction-rules`
+/// interface are unchanged, and canonical
+/// `remove-on-interaction-rules::register-rule` keeps its Overworld-only
+/// default. A plugin that wants an explicit scope must use the opt-in
+/// `plugin-with-rule-dimension-scope` world and its host. A scoped plugin
+/// requires a host that provides this interface; older hosts that only provide
+/// `plugin` reject the opt-in world. In this increment the v0.2 host supports
+/// the opt-in world for Wasm guests only; native WIT guests stay on the
+/// canonical `plugin` world.
+///
+/// Matching, validation, and limit semantics are the same as
+/// `remove-on-interaction-rules`. A scoped registration shares the canonical
+/// `remove-on-interaction-rules` registry, the plugin store's owner identity,
+/// and the 256 live registration per-store and 4096 live registration server
+/// limits with canonical registrations. The returned
+/// `remove-on-interaction-rule-registration` is the canonical resource handle:
+/// dropping it removes only that registration, and plugin store teardown
+/// removes retained registrations. Registration is synchronous, validates the
+/// whole rule before changing the registry, and runs no guest callback.
+///
+/// The dimension scope is either `overworld` or `all-dimensions`. The existing
+/// gameplay route remains Java Overworld scoped and matches rules whose
+/// dimension scope includes the Overworld, so an `all-dimensions` rule applies
+/// there too, but no other dimension is enforced in this increment. All other
+/// canonical `remove-on-interaction-rules` coverage and uncovered routes remain
+/// as documented on `remove-on-interaction-rules`; no gameplay routing changes
+/// are introduced here.
+interface remove-on-interaction-rules-with-dimension-scope {
+    use remove-on-interaction-rules.{
+        remove-on-interaction-rule,
+        remove-on-interaction-rule-registration
+    };
+
+    /// The dimension scope a remove-on-interaction rule registration applies to.
+    enum rule-dimension-scope {
+        /// Applies only in the Overworld.
+        overworld,
+        /// Applies in every dimension. Existing gameplay guards remain Java
+        /// Overworld scoped in this increment.
+        all-dimensions,
+    }
+
+    /// Registers one declarative remove-on-interaction rule with an explicit
+    /// dimension scope and returns its canonical lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule remains
+    /// until the handle is dropped or the plugin store or server is torn down.
+    /// Dropping a handle cannot remove another store's registration. The call is
+    /// synchronous and runs no guest callback. The registered rule is consulted
+    /// by the canonical Java Overworld guards for actions their dimension scope
+    /// includes; other actions, routes, and dimensions remain unchanged.
+    register-rule: func(
+        rule: remove-on-interaction-rule,
+        dimension-scope: rule-dimension-scope,
+    ) -> result<remove-on-interaction-rule-registration, string>;
+}
+
+/// Opt-in guest world that keeps the canonical `plugin` world unchanged and
+/// adds the separate dimension-scoped item-rule registration interfaces.
+///
+/// The canonical world does not import either scoped interface, so canonical
+/// guests and their WIT metadata stay unchanged and do not require these host
+/// interfaces. A guest using this world requires a host that provides both
+/// scoped interfaces; older hosts that only provide `plugin` reject it. In this
+/// increment the v0.2 host supports this world for Wasm guests only; native WIT
+/// guests stay on the canonical `plugin` world.
+world plugin-with-rule-dimension-scope {
+    include plugin;
+    import deny-rules-with-dimension-scope;
+    import remove-on-interaction-rules-with-dimension-scope;
+}
+
+/// Opt-in guest world combining the damage-admission export world with the
+/// separate dimension-scoped item-rule registration interfaces.
+///
+/// It keeps every canonical `plugin` import and export and has the same host
+/// requirement boundary as `plugin-with-rule-dimension-scope`: a guest using it
+/// requires a host that provides both scoped interfaces, and this increment
+/// supports it for Wasm guests only.
+world plugin-with-damage-admission-and-rule-dimension-scope {
+    include plugin-with-damage-admission;
+    import deny-rules-with-dimension-scope;
+    import remove-on-interaction-rules-with-dimension-scope;
+}

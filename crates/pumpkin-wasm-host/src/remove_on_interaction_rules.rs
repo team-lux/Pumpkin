@@ -29,12 +29,18 @@
 //! overwritten. Other interaction routes are not covered, and no inventory scan
 //! or host-side item list is used. The returned host resource owns one
 //! registration; dropping the guest handle deletes the resource and drops its
-//! lease, and plugin store teardown drops retained handles too. Existing item
-//! deny-rule and entity spawn deny-rule registries are separate and unchanged.
+//! lease, and plugin store teardown drops retained handles too. The separate
+//! `remove-on-interaction-rules-with-dimension-scope` interface in the opt-in
+//! `plugin-with-rule-dimension-scope` world accepts an explicit `overworld` or
+//! `all-dimensions` scope and shares this registry, owner, limits, and canonical
+//! handle; existing gameplay guards remain Java Overworld scoped and match
+//! rules whose dimension scope includes the Overworld, so no other dimension is
+//! enforced in this increment. Existing item deny-rule and entity spawn
+//! deny-rule registries are separate and unchanged.
 
 use pumpkin_core::plugin::{
     MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN, RemoveOnInteractionRule,
-    RemoveOnInteractionRuleLease,
+    RemoveOnInteractionRuleLease, RuleDimensionScope,
 };
 use pumpkin_data::item::Item;
 use wasmtime::component::Resource;
@@ -47,6 +53,9 @@ use crate::{
         RemoveOnInteractionRule as WitRemoveOnInteractionRule,
         RemoveOnInteractionRuleRegistration as WitRemoveOnInteractionRuleRegistration,
     },
+    scoped_item_rule_bindings::pumpkin::plugin::remove_on_interaction_rules_with_dimension_scope::{
+        Host as ScopedHost, RuleDimensionScope as WitRuleDimensionScope,
+    },
     state::PluginHostState,
 };
 
@@ -54,12 +63,13 @@ struct RemoveOnInteractionRuleHandle {
     _lease: RemoveOnInteractionRuleLease,
 }
 
-impl Host for PluginHostState {
-    fn register_rule(
+impl PluginHostState {
+    fn register_remove_on_interaction_rule(
         &mut self,
         rule: WitRemoveOnInteractionRule,
+        dimension_scope: RuleDimensionScope,
     ) -> wasmtime::Result<Result<Resource<WitRemoveOnInteractionRuleRegistration>, String>> {
-        let rule = match parse_rule(&rule) {
+        let rule = match parse_rule(&rule, dimension_scope) {
             Ok(rule) => rule,
             Err(error) => return Ok(Err(error)),
         };
@@ -77,6 +87,25 @@ impl Host for PluginHostState {
     }
 }
 
+impl Host for PluginHostState {
+    fn register_rule(
+        &mut self,
+        rule: WitRemoveOnInteractionRule,
+    ) -> wasmtime::Result<Result<Resource<WitRemoveOnInteractionRuleRegistration>, String>> {
+        self.register_remove_on_interaction_rule(rule, RuleDimensionScope::OVERWORLD)
+    }
+}
+
+impl ScopedHost for PluginHostState {
+    fn register_rule(
+        &mut self,
+        rule: WitRemoveOnInteractionRule,
+        dimension_scope: WitRuleDimensionScope,
+    ) -> wasmtime::Result<Result<Resource<WitRemoveOnInteractionRuleRegistration>, String>> {
+        self.register_remove_on_interaction_rule(rule, dimension_scope_from_wit(dimension_scope))
+    }
+}
+
 impl HostRemoveOnInteractionRuleRegistration for PluginHostState {
     fn drop(
         &mut self,
@@ -88,7 +117,10 @@ impl HostRemoveOnInteractionRuleRegistration for PluginHostState {
     }
 }
 
-fn parse_rule(rule: &WitRemoveOnInteractionRule) -> Result<RemoveOnInteractionRule, String> {
+fn parse_rule(
+    rule: &WitRemoveOnInteractionRule,
+    dimension_scope: RuleDimensionScope,
+) -> Result<RemoveOnInteractionRule, String> {
     if rule.item_key.is_empty() || rule.item_key.len() > MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN
     {
         return Err(format!(
@@ -102,5 +134,13 @@ fn parse_rule(rule: &WitRemoveOnInteractionRule) -> Result<RemoveOnInteractionRu
         .base_potion
         .as_ref()
         .map(|potion| potion_from_wit(*potion));
-    RemoveOnInteractionRule::new(item, base_potion).map_err(|error| error.to_string())
+    RemoveOnInteractionRule::new_with_dimension_scope(item, base_potion, dimension_scope)
+        .map_err(|error| error.to_string())
+}
+
+const fn dimension_scope_from_wit(scope: WitRuleDimensionScope) -> RuleDimensionScope {
+    match scope {
+        WitRuleDimensionScope::Overworld => RuleDimensionScope::OVERWORLD,
+        WitRuleDimensionScope::AllDimensions => RuleDimensionScope::AllDimensions,
+    }
 }

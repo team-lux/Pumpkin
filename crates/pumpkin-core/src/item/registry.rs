@@ -7,6 +7,7 @@ use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -46,6 +47,18 @@ impl ItemRegistry {
         pitch: f32,
         hand: Hand,
     ) {
+        self.on_use_with_rotation_with_snapshot(stack, player, yaw, pitch, hand, None);
+    }
+
+    pub fn on_use_with_rotation_with_snapshot(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        yaw: f32,
+        pitch: f32,
+        hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
+    ) {
         let item = stack.item;
         let cooldown = stack.get_use_cooldown();
         let cooldown_group = cooldown
@@ -57,25 +70,25 @@ impl ItemRegistry {
         }
 
         if let Some(pumpkin_item) = self.get_pumpkin_item(item.id) {
-            pumpkin_item.normal_use_with_hand(item, player, yaw, pitch, hand);
+            pumpkin_item.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         } else if stack
             .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
             .is_some()
         {
             crate::item::items::spear::SpearItem
-                .normal_use_with_hand(item, player, yaw, pitch, hand);
+                .normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         } else if stack
             .get_data_component::<pumpkin_data::data_component_impl::InstrumentImpl>()
             .is_some()
         {
             crate::item::items::goat_horn::GoatHornItem
-                .normal_use_with_hand(item, player, yaw, pitch, hand);
+                .normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         } else if stack
             .get_data_component::<pumpkin_data::data_component_impl::RecipesImpl>()
             .is_some()
         {
             crate::item::items::knowledge_book::KnowledgeBookItem
-                .normal_use_with_hand(item, player, yaw, pitch, hand);
+                .normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         }
 
         if let Some(cooldown) = cooldown

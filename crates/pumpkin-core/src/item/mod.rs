@@ -14,6 +14,7 @@ use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -48,6 +49,20 @@ pub trait ItemBehaviour: Send + Sync {
         _hand: Hand,
     ) {
         self.normal_use_with_rotation(item, player, yaw, pitch);
+    }
+
+    /// Same as [`Self::normal_use_with_hand`], carrying the original exact
+    /// hand snapshot captured by the dispatching packet when available.
+    fn normal_use_with_hand_snapshot(
+        &self,
+        item: &Item,
+        player: &Player,
+        yaw: f32,
+        pitch: f32,
+        hand: Hand,
+        _snapshot: Option<&SlotSnapshot>,
+    ) {
+        self.normal_use_with_hand(item, player, yaw, pitch, hand);
     }
 
     #[expect(clippy::too_many_arguments)]

@@ -175,9 +175,14 @@ impl JavaClient {
                     }
                     return;
                 }
-                server
-                    .item_registry
-                    .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
+                server.item_registry.on_use_with_rotation_with_snapshot(
+                    &stack_for_use,
+                    player,
+                    use_yaw,
+                    use_pitch,
+                    hand,
+                    hand_snapshot.as_ref(),
+                );
             }
         }}
     }

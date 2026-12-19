@@ -358,7 +358,7 @@ pub struct PlayerInventory {
     /// Used to identify which slots correspond to armor and off-hand equipment.
     pub equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     /// The currently selected hotbar slot index (0-8).
-    pub selected_slot: AtomicU8,
+    selected_slot: AtomicU8,
     selection_lock: std::sync::Mutex<()>,
     /// The entity equipment storage for armor and off-hand items.
     ///
@@ -456,6 +456,21 @@ impl PlayerInventory {
                     .unwrap_or_else(PoisonError::into_inner);
                 let slot = self.selected_slot.load(Ordering::Relaxed) as usize;
                 self.snapshot_slot(slot)
+            }
+        }
+    }
+
+    /// Returns whether `slot` is the current slot for `hand`.
+    #[must_use]
+    pub fn slot_is_current_hand(&self, hand: Hand, slot: usize) -> bool {
+        match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => {
+                let _selection = self
+                    .selection_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
             }
         }
     }

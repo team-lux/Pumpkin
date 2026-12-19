@@ -8,6 +8,7 @@ use pumpkin_data::instrument::Instrument;
 use pumpkin_data::item::Item;
 use pumpkin_data::sound::SoundCategory;
 use pumpkin_data::statistic::StatisticCategory;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::Hand;
 
 pub struct GoatHornItem;
@@ -24,17 +25,30 @@ impl ItemBehaviour for GoatHornItem {
         self.normal_use_with_hand(item, player, yaw, pitch, Hand::Right);
     }
 
-    fn normal_use_with_hand(
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
+        self.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, None);
+    }
+
+    fn normal_use_with_hand_snapshot(
         &self,
         item: &Item,
         player: &Player,
         _yaw: f32,
         _pitch: f32,
         hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
     ) {
-        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
+        let snapshot = snapshot
+            .cloned()
+            .or_else(|| player.inventory().snapshot_hand(hand));
+        let Some(snapshot) = snapshot else {
             return;
         };
+        if snapshot.stack().item.id != item.id {
+            let current = player.inventory().get_slot(snapshot.slot());
+            player.sync_hand_slot(snapshot.slot(), current);
+            return;
+        }
         let stack = snapshot.stack();
         let Some(instrument) = stack
             .get_data_component::<InstrumentImpl>()

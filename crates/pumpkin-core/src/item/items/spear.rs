@@ -22,6 +22,7 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::SoundCategory;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Enchantment, tag};
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
@@ -37,13 +38,18 @@ impl ItemMetadata for SpearItem {
 }
 
 impl ItemBehaviour for SpearItem {
-    fn normal_use_with_hand(
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
+        self.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, None);
+    }
+
+    fn normal_use_with_hand_snapshot(
         &self,
-        _item: &Item,
+        item: &Item,
         player: &Player,
         _yaw: f32,
         _pitch: f32,
         hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
     ) {
         if player
             .living_entity
@@ -55,9 +61,17 @@ impl ItemBehaviour for SpearItem {
             return;
         }
 
-        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
+        let snapshot = snapshot
+            .cloned()
+            .or_else(|| player.inventory().snapshot_hand(hand));
+        let Some(snapshot) = snapshot else {
             return;
         };
+        if snapshot.stack().item.id != item.id {
+            let current = player.inventory().get_slot(snapshot.slot());
+            player.sync_hand_slot(snapshot.slot(), current);
+            return;
+        }
         let sound = snapshot
             .stack()
             .get_data_component::<KineticWeaponImpl>()

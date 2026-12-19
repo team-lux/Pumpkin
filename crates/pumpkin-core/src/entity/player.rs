@@ -2391,6 +2391,24 @@ impl Player {
         let Some(slot_index) = self.inventory.equipment_slot_index(slot) else {
             return false;
         };
+        self.damage_item_at_slot_index(slot_index, slot, amount)
+    }
+
+    pub(crate) fn damage_item_in_slot_exact(
+        &self,
+        slot_index: usize,
+        slot: &EquipmentSlot,
+        amount: i32,
+    ) -> bool {
+        self.damage_item_at_slot_index(slot_index, slot, amount)
+    }
+
+    fn damage_item_at_slot_index(
+        &self,
+        slot_index: usize,
+        slot: &EquipmentSlot,
+        amount: i32,
+    ) -> bool {
         let Some(previous_snapshot) = self.inventory.snapshot_slot(slot_index) else {
             return false;
         };

@@ -1335,15 +1335,20 @@ impl LivingEntity {
 
     fn active_use_source_current(
         caller: &dyn EntityBase,
+        hand: Option<Hand>,
         source: &ActiveUseSource,
         item: &ItemStack,
     ) -> bool {
         match source {
             ActiveUseSource::PlayerSlot(snapshot) => {
+                let Some(player) = caller.get_player() else {
+                    return false;
+                };
                 snapshot.stack().are_equal(item)
-                    && caller
-                        .get_player()
-                        .is_some_and(|player| player.inventory.slot_matches_snapshot(snapshot))
+                    && hand.is_some_and(|hand| {
+                        player.inventory.slot_is_current_hand(hand, snapshot.slot())
+                    })
+                    && player.inventory.slot_matches_snapshot(snapshot)
             }
         }
     }
@@ -1498,11 +1503,18 @@ impl LivingEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
+        let hand = *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut source_slot = None;
         let source_current = state.source.as_ref().is_none_or(|source| match source {
             ActiveUseSource::PlayerSlot(snapshot) => {
                 source_slot = Some(snapshot.slot());
                 snapshot.stack().are_equal(&item)
+                    && hand.is_some_and(|hand| {
+                        player.inventory.slot_is_current_hand(hand, snapshot.slot())
+                    })
                     && player.inventory.slot_matches_snapshot(snapshot)
             }
         });
@@ -1511,6 +1523,32 @@ impl LivingEntity {
             source_current.then_some(item),
             source_slot,
         ))
+    }
+
+    /// Returns the exact player source slot while `generation` is current and
+    /// its bound source still matches the selected hand and slot state.
+    pub(crate) fn active_source_slot_if_current(
+        &self,
+        player: &crate::entity::player::Player,
+        hand: Option<Hand>,
+        generation: u64,
+        item: &ItemStack,
+    ) -> Option<usize> {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation {
+            return None;
+        }
+        let Some(ActiveUseSource::PlayerSlot(snapshot)) = state.source.as_ref() else {
+            return None;
+        };
+        (snapshot.stack().are_equal(item)
+            && hand
+                .is_some_and(|hand| player.inventory.slot_is_current_hand(hand, snapshot.slot()))
+            && player.inventory.slot_matches_snapshot(snapshot))
+        .then_some(snapshot.slot())
     }
 
     /// Commits durability damage against the captured slot snapshot and
@@ -1811,6 +1849,9 @@ impl LivingEntity {
                     slot: snapshot.slot(),
                 };
                 if let Some(player) = caller.get_player()
+                    && expired.hand.is_some_and(|hand| {
+                        player.inventory.slot_is_current_hand(hand, snapshot.slot())
+                    })
                     && snapshot.stack().are_equal(&item)
                 {
                     let mut extras = Vec::new();
@@ -5905,10 +5946,9 @@ impl EntityBase for LivingEntity {
             let source_slot = active.source.as_ref().map(|source| match source {
                 ActiveUseSource::PlayerSlot(snapshot) => snapshot.slot(),
             });
-            let source_current = active
-                .source
-                .as_ref()
-                .is_none_or(|source| Self::active_use_source_current(caller, source, &active.item));
+            let source_current = active.source.as_ref().is_none_or(|source| {
+                Self::active_use_source_current(caller, active.hand, source, &active.item)
+            });
             if source_current {
                 let denied_hand = {
                     let rules = crate::item::potion::PotionContents::is_potion_item(&active.item)

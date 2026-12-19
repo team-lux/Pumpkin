@@ -5,6 +5,7 @@ use crate::item::{ItemBehaviour, ItemMetadata};
 use pumpkin_data::item::Item;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::statistic::StatisticCategory;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::Hand;
 
 pub struct SpyglassItem;
@@ -20,17 +21,30 @@ impl ItemBehaviour for SpyglassItem {
         self.normal_use_with_hand(item, player, 0.0, 0.0, Hand::Right);
     }
 
-    fn normal_use_with_hand(
+    fn normal_use_with_hand(&self, item: &Item, player: &Player, yaw: f32, pitch: f32, hand: Hand) {
+        self.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, None);
+    }
+
+    fn normal_use_with_hand_snapshot(
         &self,
         item: &Item,
         player: &Player,
         _yaw: f32,
         _pitch: f32,
         hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
     ) {
-        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
+        let snapshot = snapshot
+            .cloned()
+            .or_else(|| player.inventory().snapshot_hand(hand));
+        let Some(snapshot) = snapshot else {
             return;
         };
+        if snapshot.stack().item.id != item.id {
+            let current = player.inventory().get_slot(snapshot.slot());
+            player.sync_hand_slot(snapshot.slot(), current);
+            return;
+        }
         if matches!(
             player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION),
             crate::entity::living::ActiveUseStart::Rejected

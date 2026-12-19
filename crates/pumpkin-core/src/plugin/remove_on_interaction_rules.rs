@@ -49,11 +49,16 @@
 //!
 //! Active-use coverage in this increment: Java player uses started from exact
 //! hand snapshots (consume/shield/kinetic item-use preparation and bow, shield,
-//! goat horn, spyglass, and spear item starts) validate that snapshot under the
-//! active-use lock before binding it and the active-use generation. Durability
-//! changes commit through the captured slot snapshot and refresh a matching
-//! bound source in the same active-use -> inventory transition; postcommit
-//! break effects run only after that transition succeeds. Bundle extraction,
+//! goat horn, spyglass, and spear item starts) validate the selected hand and
+//! exact slot snapshot under the active-use lock, holding selection and slot
+//! locks through activation. Item dispatch passes the original packet snapshot
+//! to those starts and verifies captured item identity, failing and resyncing
+//! the captured slot when rejected. Selecting another hotbar slot invalidates
+//! bound tick, completion, and release validation; bow release damages only its
+//! exact source slot. Durability changes commit through the captured slot
+//! snapshot and refresh a matching bound source in the same active-use ->
+//! inventory transition; postcommit break effects and authoritative equipment
+//! sync run only after that transition succeeds. Bundle extraction,
 //! crossbow loading, brush, and trident active uses still start through the
 //! legacy source-less path, so snapshot-validated removal does not cancel them
 //! and they are not claimed as covered until safely bound. Full source-bound

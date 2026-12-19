@@ -137,21 +137,14 @@ impl PlayerDataStorage {
             return Err(PlayerDataError::Io(e));
         }
 
-        // Create the file and write directly with GZip compression
-        match File::create(&path) {
-            Ok(file) => {
-                if let Err(e) = pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, file) {
-                    error!("Failed to write compressed player data for {uuid}: {e}");
-                    Err(PlayerDataError::Nbt(e.to_string()))
-                } else {
-                    debug!("Saved player data for {uuid} to disk");
-                    Ok(())
-                }
-            }
-            Err(e) => {
-                error!("Failed to create player data file for {uuid}: {e}");
-                Err(PlayerDataError::Io(e))
-            }
-        }
+        let mut pending = tempfile::NamedTempFile::new_in(&self.data_path)?;
+        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, &mut pending)
+            .map_err(|e| PlayerDataError::Nbt(e.to_string()))?;
+        pending.as_file().sync_all()?;
+        pending.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.data_path)?.sync_all()?;
+        debug!("Saved player data for {uuid} to disk");
+        Ok(())
     }
 }

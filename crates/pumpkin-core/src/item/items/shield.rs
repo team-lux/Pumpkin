@@ -25,7 +25,7 @@ impl ItemBehaviour for ShieldItem {
         let Some(snapshot) = player.inventory.snapshot_hand(hand) else {
             return;
         };
-        player.start_active_hand_from_snapshot(hand, &snapshot, self.get_use_duration());
+        let _ = player.start_active_hand_from_snapshot(hand, &snapshot, self.get_use_duration());
     }
 
     fn get_use_duration(&self) -> i32 {

@@ -460,6 +460,21 @@ impl PlayerInventory {
         }
     }
 
+    /// Returns whether `slot` is the current slot for `hand`.
+    #[must_use]
+    pub fn slot_is_current_hand(&self, hand: Hand, slot: usize) -> bool {
+        match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => {
+                let _selection = self
+                    .selection_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+            }
+        }
+    }
+
     /// Returns whether the exact slot of `snapshot` still belongs to the same
     /// storage instance, has the same mutation generation, and holds the same
     /// stack contents.

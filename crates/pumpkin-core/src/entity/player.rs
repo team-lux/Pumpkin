@@ -2262,7 +2262,7 @@ impl Player {
 
     /// Damages a stack through the player's item events; the caller handles inventory and break updates.
     pub fn damage_item_stack(&self, stack: &mut ItemStack, amount: i32) -> DamageResult {
-        self.damage_item_stack_internal(stack, amount, true)
+        self.damage_item_stack_internal(stack, amount, true, false)
     }
 
     /// Vanilla `hurtAndBreak` on a held stack: also counts the break and plays it for `hand`.
@@ -2291,7 +2291,37 @@ impl Player {
         stack: &mut ItemStack,
         amount: i32,
     ) -> DamageResult {
-        self.damage_item_stack_internal(stack, amount, false)
+        self.damage_item_stack_internal(stack, amount, false, false)
+    }
+
+    fn trigger_item_durability_changed(&self, original_item: &'static pumpkin_data::item::Item) {
+        let vehicle_type = self
+            .living_entity
+            .entity
+            .get_vehicle()
+            .map(|v| format!("minecraft:{}", v.get_entity().entity_type.resource_name));
+        self.trigger_advancement(
+            crate::entity::player::advancement::trigger::AdvancementTrigger::ItemDurabilityChanged {
+                item_id: original_item.registry_key.to_string(),
+                vehicle_type,
+            },
+        );
+    }
+
+    fn fire_player_item_break_event(&self, original_item: &'static pumpkin_data::item::Item) {
+        let world = self.world();
+        if let Some((server, player)) = world
+            .server
+            .upgrade()
+            .zip(world.get_player_by_uuid(self.gameprofile.id))
+        {
+            let event =
+                crate::plugin::api::events::player::player_item_break::PlayerItemBreakEvent::new(
+                    player,
+                    original_item.registry_key.to_string(),
+                );
+            server.plugin_manager.fire_blocking(&server, event);
+        }
     }
 
     fn damage_item_stack_internal(
@@ -2299,6 +2329,7 @@ impl Player {
         stack: &mut ItemStack,
         amount: i32,
         allow_break: bool,
+        defer_slot_effects: bool,
     ) -> DamageResult {
         if matches!(
             self.gamemode.load(),
@@ -2337,20 +2368,11 @@ impl Player {
         } else {
             stack.damage_item_without_breaking(amount)
         };
-        if result != DamageResult::Untouched {
-            let vehicle_type = self
-                .living_entity
-                .entity
-                .get_vehicle()
-                .map(|v| format!("minecraft:{}", v.get_entity().entity_type.resource_name));
-            self.trigger_advancement(
-                crate::entity::player::advancement::trigger::AdvancementTrigger::ItemDurabilityChanged {
-                    item_id: original_item.registry_key.to_string(),
-                    vehicle_type,
-                },
-            );
+        if !defer_slot_effects && result != DamageResult::Untouched {
+            self.trigger_item_durability_changed(original_item);
         }
-        if result == DamageResult::Broken
+        if !defer_slot_effects
+            && result == DamageResult::Broken
             && let Some((server, player)) = player_context
         {
             let event =
@@ -2381,24 +2403,23 @@ impl Player {
                 pumpkin_data::data_component_impl::IdOr::Id(s) => Some(s),
                 pumpkin_data::data_component_impl::IdOr::Value(_) => None,
             });
-        let result = self.damage_item_stack(&mut stack, amount);
+        let result = self.damage_item_stack_internal(&mut stack, amount, true, true);
         let updated = (result != DamageResult::Untouched).then_some((result, stack.clone()));
 
         if let Some((result, updated_stack)) = updated {
-            let Some(committed_snapshot) = self
-                .inventory
-                .commit_slot_if_unchanged_with_snapshot(&previous_snapshot, updated_stack.clone())
-            else {
+            let Some(committed_snapshot) = self.living_entity.commit_durability_slot_if_unchanged(
+                &self.inventory,
+                &previous_snapshot,
+                updated_stack,
+            ) else {
                 let current = self.inventory.get_slot(slot_index);
                 self.sync_hand_slot(slot_index, current);
                 return false;
             };
-            self.living_entity.refresh_active_use_source_after_commit(
-                &previous_snapshot,
-                &committed_snapshot,
-                &updated_stack,
-            );
+            let committed_stack = committed_snapshot.stack().clone();
+            self.trigger_item_durability_changed(original_item);
             if result == DamageResult::Broken {
+                self.fire_player_item_break_event(original_item);
                 self.increment_stat(
                     statistics::StatisticCategory::Broken,
                     original_item.id as i32,
@@ -2420,12 +2441,12 @@ impl Player {
 
             self.try_send_slot_set_packet(&CSetPlayerInventory::new(
                 (slot_index as i32).into(),
-                &ItemStackSerializer::from(updated_stack.clone()),
+                &ItemStackSerializer::from(committed_stack.clone()),
             ));
             self.sync_inventory_to_client();
 
             self.living_entity
-                .send_equipment_changes(&[(slot.clone(), updated_stack)]);
+                .send_equipment_changes(&[(slot.clone(), committed_stack)]);
 
             return true;
         }
@@ -5852,21 +5873,22 @@ impl Player {
             < d * d
     }
 
-    /// Starts an active hand use bound to the exact source slot snapshot for a
-    /// Java player. Other platforms keep the legacy unversioned active use.
+    /// Starts an active hand use from a hand snapshot validated under the
+    /// active-use lock. A Java player binds the exact source slot; other
+    /// platforms keep the legacy unversioned active use after validation.
     pub(crate) fn start_active_hand_from_snapshot(
         &self,
         hand: Hand,
         snapshot: &SlotSnapshot,
         duration: i32,
-    ) -> u64 {
-        let source = matches!(self.client.as_ref(), ClientPlatform::Java(_))
-            .then(|| crate::entity::living::ActiveUseSource::PlayerSlot(snapshot.clone()));
-        self.living_entity.set_active_hand_with_source(
+    ) -> Option<u64> {
+        let bind_source = matches!(self.client.as_ref(), ClientPlatform::Java(_));
+        self.living_entity.start_active_hand_from_snapshot(
+            self,
             hand,
-            snapshot.stack().clone(),
+            snapshot,
             duration,
-            source,
+            bind_source,
         )
     }
 

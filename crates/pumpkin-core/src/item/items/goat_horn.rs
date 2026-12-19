@@ -67,7 +67,7 @@ impl ItemBehaviour for GoatHornItem {
             return;
         }
 
-        player.start_active_hand_from_snapshot(hand, &snapshot, duration);
+        let _ = player.start_active_hand_from_snapshot(hand, &snapshot, duration);
         world.play_sound_raw(
             instrument.sound() as u16,
             SoundCategory::Records,

@@ -48,7 +48,7 @@ impl ItemBehaviour for SpyglassItem {
         let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
             return;
         };
-        player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
+        let _ = player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
     }
 
     fn on_stopped_using(&self, _stack: &pumpkin_data::item_stack::ItemStack, player: &Player) {

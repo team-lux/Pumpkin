@@ -62,7 +62,7 @@ impl ItemBehaviour for SpearItem {
             .stack()
             .get_data_component::<KineticWeaponImpl>()
             .and_then(|weapon| weapon.sound.clone());
-        player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
+        let _ = player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
         if let Some(sound) = sound {
             player.world().play_sound_event_expect(
                 player,

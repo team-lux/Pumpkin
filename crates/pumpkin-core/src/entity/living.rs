@@ -1215,31 +1215,93 @@ impl LivingEntity {
                 .active_use
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let generation = Self::next_active_generation(&mut state);
-            state.source = source;
-            self.item_use_time.store(duration, Ordering::Relaxed);
-            *self
-                .item_in_use
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stack);
-            *self
-                .active_hand
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hand);
-            self.recent_kinetic_enemies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            self.write_living_flag_state(Self::USING_ITEM_FLAG, true);
-            self.write_living_flag_state(Self::OFF_HAND_ACTIVE_FLAG, hand == Hand::Left);
-            if is_blocking {
-                self.write_bedrock_blocking_state(true);
-            }
-            generation
+            self.activate_hand_state_locked(&mut state, hand, stack, duration, source, is_blocking)
         };
+        self.finish_active_start(generation, &stack_for_vibration, is_blocking);
+        generation
+    }
+
+    /// Starts an active hand use from a hand snapshot, validating that the
+    /// snapshot still names the current hand slot state while holding the
+    /// active-use lock. A stale snapshot starts nothing.
+    pub(crate) fn start_active_hand_from_snapshot(
+        &self,
+        player: &crate::entity::player::Player,
+        hand: Hand,
+        snapshot: &SlotSnapshot,
+        duration: i32,
+        bind_source: bool,
+    ) -> Option<u64> {
+        let is_blocking = snapshot
+            .stack()
+            .get_data_component::<BlocksAttacksImpl>()
+            .is_some();
+        let stack_for_vibration = snapshot.stack().clone();
+        let generation = {
+            let mut state = self
+                .active_use
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !player.inventory.slot_is_current_hand(hand, snapshot.slot())
+                || !player.inventory.slot_matches_snapshot(snapshot)
+            {
+                return None;
+            }
+            let source = bind_source.then(|| ActiveUseSource::PlayerSlot(snapshot.clone()));
+            self.activate_hand_state_locked(
+                &mut state,
+                hand,
+                snapshot.stack().clone(),
+                duration,
+                source,
+                is_blocking,
+            )
+        };
+        self.finish_active_start(generation, &stack_for_vibration, is_blocking);
+        Some(generation)
+    }
+
+    fn activate_hand_state_locked(
+        &self,
+        state: &mut ActiveUseState,
+        hand: Hand,
+        stack: ItemStack,
+        duration: i32,
+        source: Option<ActiveUseSource>,
+        is_blocking: bool,
+    ) -> u64 {
+        let generation = Self::next_active_generation(state);
+        state.source = source;
+        self.item_use_time.store(duration, Ordering::Relaxed);
+        *self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stack);
+        *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hand);
+        self.recent_kinetic_enemies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.write_living_flag_state(Self::USING_ITEM_FLAG, true);
+        self.write_living_flag_state(Self::OFF_HAND_ACTIVE_FLAG, hand == Hand::Left);
+        if is_blocking {
+            self.write_bedrock_blocking_state(true);
+        }
+        generation
+    }
+
+    fn finish_active_start(
+        &self,
+        generation: u64,
+        stack_for_vibration: &ItemStack,
+        is_blocking: bool,
+    ) {
         if self.is_active_generation_current(generation) {
             self.cause_use_vibration(
-                &stack_for_vibration,
+                stack_for_vibration,
                 pumpkin_data::game_event::GameEvent::ItemInteractStart,
             );
         }
@@ -1247,7 +1309,6 @@ impl LivingEntity {
         if is_blocking {
             self.send_bedrock_blocking_meta_versioned();
         }
-        generation
     }
 
     fn next_active_generation(state: &mut ActiveUseState) -> u64 {
@@ -1446,44 +1507,42 @@ impl LivingEntity {
         ))
     }
 
-    /// Refreshes the active Java source snapshot after a CAS durability commit
-    /// of its exact source slot.
-    pub(crate) fn refresh_active_use_source_after_commit(
+    /// Commits durability damage against the captured slot snapshot and
+    /// refreshes a matching bound active source in one active-use -> inventory
+    /// transition. Callers run postcommit break effects only after this returns.
+    pub(crate) fn commit_durability_slot_if_unchanged(
         &self,
+        inventory: &PlayerInventory,
         previous: &SlotSnapshot,
-        committed: &SlotSnapshot,
-        replacement: &ItemStack,
-    ) -> bool {
+        replacement: ItemStack,
+    ) -> Option<SlotSnapshot> {
         let mut state = self
             .active_use
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(item) = self
+        let committed =
+            inventory.commit_slot_if_unchanged_with_snapshot(previous, replacement.clone())?;
+        let item = self
             .item_in_use
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
-            return false;
-        };
-        let Some(ActiveUseSource::PlayerSlot(active)) = state.source.as_ref() else {
-            return false;
-        };
-        if !active.is_same_slot_state(previous)
-            || !active.stack().are_equal(&item)
-            || !previous.stack().are_equal(&item)
-            || replacement.is_empty()
-            || !committed.is_same_storage_slot(previous)
-            || !committed.stack().are_equal(replacement)
+            .clone();
+        if !replacement.is_empty()
+            && let Some(ActiveUseSource::PlayerSlot(active)) = state.source.as_ref()
+            && active.is_same_slot_state(previous)
+            && committed.is_same_storage_slot(previous)
+            && committed.stack().are_equal(&replacement)
+            && item
+                .as_ref()
+                .is_some_and(|item| previous.stack().are_equal(item))
         {
-            return false;
+            state.source = Some(ActiveUseSource::PlayerSlot(committed.clone()));
+            *self
+                .item_in_use
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replacement);
         }
-        state.source = Some(ActiveUseSource::PlayerSlot(committed.clone()));
-        *self
-            .item_in_use
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replacement.clone());
-        true
+        Some(committed)
     }
 
     fn write_living_flag_state(&self, flag: u8, value: bool) -> bool {

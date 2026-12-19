@@ -157,8 +157,6 @@ impl JavaClient {
                         player
                             .living_entity
                             .clear_active_hand_if_generation(generation);
-                    } else {
-                        player.living_entity.clear_active_hand();
                     }
                     if let Some(slot) = hand_slot {
                         force_inventory_slot(player, slot);
@@ -231,17 +229,18 @@ impl JavaClient {
                 .is_none_or(|food| player.can_eat(food.can_always_eat));
             if can_use {
                 if let Some(snapshot) = hand_snapshot {
-                    active_generation = Some(player.start_active_hand_from_snapshot(
+                    active_generation = player.start_active_hand_from_snapshot(
                         hand,
                         snapshot,
                         held.get_max_use_time(),
-                    ));
+                    );
                 } else {
-                    player.living_entity.set_active_hand(
+                    active_generation = Some(player.living_entity.set_active_hand_with_source(
                         hand,
                         held.clone(),
                         held.get_max_use_time(),
-                    );
+                        None,
+                    ));
                 }
             }
         }

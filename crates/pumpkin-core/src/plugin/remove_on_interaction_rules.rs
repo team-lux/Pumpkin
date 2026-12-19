@@ -49,16 +49,21 @@
 //!
 //! Active-use coverage in this increment: Java player uses started from exact
 //! hand snapshots (consume/shield/kinetic item-use preparation and bow, shield,
-//! goat horn, spyglass, and spear item starts) are bound to that source slot
-//! snapshot and active-use generation. Durability changes to a bound source
-//! commit through the captured slot snapshot and refresh only after that CAS
-//! commit. Bundle extraction, crossbow loading, brush, and trident active uses
-//! still start through the legacy source-less path, so snapshot-validated
-//! removal does not cancel them and they are not claimed as covered until
-//! safely bound; their direct active-item writes and clears are generation
-//! checked. Guest callbacks already in flight during a tick, release, or
-//! completion can still finish the current item callback after a concurrent
-//! removal; no lock is held across a guest callback.
+//! goat horn, spyglass, and spear item starts) validate that snapshot under the
+//! active-use lock before binding it and the active-use generation. Durability
+//! changes commit through the captured slot snapshot and refresh a matching
+//! bound source in the same active-use -> inventory transition; postcommit
+//! break effects run only after that transition succeeds. Bundle extraction,
+//! crossbow loading, brush, and trident active uses still start through the
+//! legacy source-less path, so snapshot-validated removal does not cancel them
+//! and they are not claimed as covered until safely bound. Full source-bound
+//! CAS for bundle extraction and drop, atomic weapon+ammo commits for crossbow
+//! loading, and source-bound cancellation-safe trident release/spawn are
+//! blocked on broad item transaction and world entity-publication reservation
+//! changes and are not implemented; only defensive generation checks exist for
+//! their callback writes and clears. Guest callbacks already in flight during a
+//! tick, release, or completion can still finish the current item callback
+//! after a concurrent removal; no lock is held across a guest callback.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128

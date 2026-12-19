@@ -229,13 +229,9 @@ impl WolfEntity {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(armor) = equipment
-            .equipment
-            .get_mut(&EquipmentSlot::BODY)
-            .filter(|armor| {
-                !armor.is_empty() && self.is_equippable_in_slot(armor, &EquipmentSlot::BODY)
-            })
-        else {
+        let Some(armor) = equipment.get_mut(&EquipmentSlot::BODY).filter(|armor| {
+            !armor.is_empty() && self.is_equippable_in_slot(armor, &EquipmentSlot::BODY)
+        }) else {
             drop(equipment);
             if !self.is_baby() && self.is_equippable_in_slot(stack, &EquipmentSlot::BODY) {
                 self.equip_body_armor(player, stack);

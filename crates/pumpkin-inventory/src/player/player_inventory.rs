@@ -9,6 +9,7 @@
 
 use crate::entity_equipment::EntityEquipment;
 use crate::screen_handler::InventoryPlayer;
+use crate::storage_identity::{StorageIdentity, next_generation};
 
 use crate::inventory::{Clearable, Inventory};
 use pumpkin_data::data_component_impl::EquipmentSlot;
@@ -19,14 +20,335 @@ use pumpkin_protocol::java::client::play::CSetPlayerInventory;
 use pumpkin_util::Hand;
 use rustc_hash::FxHashMap;
 use std::any::Any;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::ops::{Deref, DerefMut, Index, IndexMut};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{
+    Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    TryLockResult,
+};
 
 use tracing::warn;
 
 pub enum TransferSlot<'a> {
     Personal(&'a str, u8),
     Shared(NbtCompound),
+}
+
+#[derive(Clone)]
+struct MainInventoryState {
+    stacks: [ItemStack; PlayerInventory::MAIN_SIZE],
+    generations: [u64; PlayerInventory::MAIN_SIZE],
+}
+
+impl MainInventoryState {
+    fn new() -> Self {
+        Self {
+            stacks: std::array::from_fn(|_| ItemStack::EMPTY.clone()),
+            generations: [0; PlayerInventory::MAIN_SIZE],
+        }
+    }
+
+    fn snapshot(&self, slot: usize) -> Option<(ItemStack, u64)> {
+        Some((self.stacks.get(slot)?.clone(), *self.generations.get(slot)?))
+    }
+
+    fn replace_if_generation(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        replacement: ItemStack,
+    ) -> bool {
+        if slot >= self.stacks.len() || self.generations[slot] != generation {
+            return false;
+        }
+        self.stacks[slot] = replacement;
+        self.bump(slot);
+        true
+    }
+
+    fn swap(&mut self, first: usize, second: usize) {
+        self.stacks.swap(first, second);
+        self.bump(first);
+        self.bump(second);
+    }
+
+    fn clear_all(&mut self) {
+        self.bump_all();
+        self.stacks.fill_with(|| ItemStack::EMPTY.clone());
+    }
+
+    fn take_all(&mut self) -> [ItemStack; PlayerInventory::MAIN_SIZE] {
+        self.bump_all();
+        std::mem::replace(
+            &mut self.stacks,
+            std::array::from_fn(|_| ItemStack::EMPTY.clone()),
+        )
+    }
+
+    fn bump(&mut self, slot: usize) {
+        self.generations[slot] = next_generation(self.generations[slot]);
+    }
+
+    fn bump_all(&mut self) {
+        for generation in &mut self.generations {
+            *generation = next_generation(*generation);
+        }
+    }
+}
+
+/// Tracked player main inventory storage.
+///
+/// Each instance has a process-unique identity; clones and defaults create a
+/// new identity. Lock guards expose the stack slice and tracked writes but not
+/// mutable access to the whole state, so the storage cannot be replaced as a
+/// unit without replacing this value.
+pub struct MainInventory {
+    identity: StorageIdentity,
+    state: RwLock<MainInventoryState>,
+}
+
+impl MainInventory {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires read access to the main inventory stacks.
+    pub fn read(&self) -> LockResult<MainInventoryReadGuard<'_>> {
+        match self.state.read() {
+            Ok(guard) => Ok(MainInventoryReadGuard { guard }),
+            Err(error) => Err(PoisonError::new(MainInventoryReadGuard {
+                guard: error.into_inner(),
+            })),
+        }
+    }
+
+    /// Tries to acquire read access without blocking.
+    pub fn try_read(&self) -> TryLockResult<MainInventoryReadGuard<'_>> {
+        match self.state.try_read() {
+            Ok(guard) => Ok(MainInventoryReadGuard { guard }),
+            Err(TryLockError::Poisoned(error)) => Err(TryLockError::Poisoned(PoisonError::new(
+                MainInventoryReadGuard {
+                    guard: error.into_inner(),
+                },
+            ))),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    /// Acquires write access to the main inventory stacks.
+    pub fn write(&self) -> LockResult<MainInventoryWriteGuard<'_>> {
+        match self.state.write() {
+            Ok(guard) => Ok(MainInventoryWriteGuard { guard }),
+            Err(error) => Err(PoisonError::new(MainInventoryWriteGuard {
+                guard: error.into_inner(),
+            })),
+        }
+    }
+
+    /// Tries to acquire write access without blocking.
+    pub fn try_write(&self) -> TryLockResult<MainInventoryWriteGuard<'_>> {
+        match self.state.try_write() {
+            Ok(guard) => Ok(MainInventoryWriteGuard { guard }),
+            Err(TryLockError::Poisoned(error)) => Err(TryLockError::Poisoned(PoisonError::new(
+                MainInventoryWriteGuard {
+                    guard: error.into_inner(),
+                },
+            ))),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    pub(crate) const fn identity(&self) -> StorageIdentity {
+        self.identity
+    }
+}
+
+impl Default for MainInventory {
+    fn default() -> Self {
+        Self {
+            identity: StorageIdentity::next(),
+            state: RwLock::new(MainInventoryState::new()),
+        }
+    }
+}
+
+impl Clone for MainInventory {
+    fn clone(&self) -> Self {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Self {
+            identity: StorageIdentity::next(),
+            state: RwLock::new(state),
+        }
+    }
+}
+
+/// Read guard for [`MainInventory`].
+pub struct MainInventoryReadGuard<'a> {
+    guard: RwLockReadGuard<'a, MainInventoryState>,
+}
+
+impl Deref for MainInventoryReadGuard<'_> {
+    type Target = [ItemStack];
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard.stacks
+    }
+}
+
+impl MainInventoryReadGuard<'_> {
+    pub(crate) fn snapshot(&self, slot: usize) -> Option<(ItemStack, u64)> {
+        self.guard.snapshot(slot)
+    }
+}
+
+/// Write guard for [`MainInventory`].
+///
+/// Indexed writes and [`Self::swap`] bump only the affected slots. Mutable
+/// access through [`DerefMut`] (such as `iter_mut` or `fill`) cannot identify
+/// the touched slots and bumps every slot conservatively, so existing direct
+/// writes through the lock still invalidate snapshots.
+pub struct MainInventoryWriteGuard<'a> {
+    guard: RwLockWriteGuard<'a, MainInventoryState>,
+}
+
+impl Deref for MainInventoryWriteGuard<'_> {
+    type Target = [ItemStack];
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard.stacks
+    }
+}
+
+impl DerefMut for MainInventoryWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.bump_all();
+        &mut self.guard.stacks
+    }
+}
+
+impl Index<usize> for MainInventoryWriteGuard<'_> {
+    type Output = ItemStack;
+
+    fn index(&self, slot: usize) -> &Self::Output {
+        &self.guard.stacks[slot]
+    }
+}
+
+impl IndexMut<usize> for MainInventoryWriteGuard<'_> {
+    fn index_mut(&mut self, slot: usize) -> &mut Self::Output {
+        self.guard.bump(slot);
+        &mut self.guard.stacks[slot]
+    }
+}
+
+impl MainInventoryWriteGuard<'_> {
+    #[must_use]
+    pub(crate) fn generation(&self, slot: usize) -> Option<u64> {
+        self.guard.generations.get(slot).copied()
+    }
+
+    pub(crate) fn replace_if_generation(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        replacement: ItemStack,
+    ) -> bool {
+        self.guard
+            .replace_if_generation(slot, generation, replacement)
+    }
+
+    /// Swaps two slots and bumps both slots' mutation generations.
+    pub fn swap(&mut self, first: usize, second: usize) {
+        self.guard.swap(first, second);
+    }
+
+    /// Replaces every stack with an empty stack and bumps every generation.
+    pub fn clear_all(&mut self) {
+        self.guard.clear_all();
+    }
+
+    /// Takes every stack, replacing the inventory with empty stacks and bumping
+    /// every generation.
+    #[must_use]
+    pub fn take_all(&mut self) -> [ItemStack; PlayerInventory::MAIN_SIZE] {
+        self.guard.take_all()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SlotSnapshotTarget {
+    Main,
+    Equipment(EquipmentSlot),
+}
+
+/// Snapshot of one exact player inventory slot, its storage identity, and its
+/// mutation generation.
+///
+/// The snapshot is taken under the slot's existing lock. Committing replaces
+/// the slot only in the same storage instance and while its generation is
+/// unchanged, so a different storage, a replaced storage, or a slot that
+/// changed and changed back cannot be overwritten by a stale snapshot.
+#[derive(Clone)]
+pub struct SlotSnapshot {
+    slot: usize,
+    target: SlotSnapshotTarget,
+    storage_identity: StorageIdentity,
+    stack: ItemStack,
+    generation: u64,
+    selection_generation: Option<u64>,
+}
+
+/// Result of conditionally removing a slot through a [`SlotSnapshot`].
+pub enum SnapshotSlotRemoval {
+    /// The slot still matched the snapshot and the predicate accepted its stack,
+    /// so that stack was removed and returned.
+    Removed(ItemStack),
+    /// The snapshot no longer matches the slot's storage instance, equipment
+    /// mapping, mutation generation, or stack contents, so nothing was removed.
+    Conflict,
+    /// The slot still matched the snapshot, but it was empty or the predicate
+    /// rejected its stack, so nothing was removed.
+    NotMatched,
+}
+
+impl SlotSnapshot {
+    /// Returns the exact player inventory slot index this snapshot was taken from.
+    #[must_use]
+    pub const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Returns whether both snapshots identify the same storage slot.
+    #[must_use]
+    pub fn is_same_storage_slot(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && self.target == other.target
+            && self.storage_identity == other.storage_identity
+    }
+
+    /// Returns whether both snapshots identify the same exact slot state.
+    #[must_use]
+    pub fn is_same_slot_state(&self, other: &Self) -> bool {
+        self.is_same_storage_slot(other)
+            && self.generation == other.generation
+            && self.stack.are_equal(other.stack())
+    }
+
+    /// Returns the stack in the slot when the snapshot was taken.
+    #[must_use]
+    pub const fn stack(&self) -> &ItemStack {
+        &self.stack
+    }
+
+    /// Returns the slot's mutation generation when the snapshot was taken.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// The player's inventory.
@@ -37,7 +359,7 @@ pub struct PlayerInventory {
     /// The 36 main inventory slots (slots 0-35).
     ///
     /// The first 9 slots (0-8) are the hotbar, the remaining 27 (9-35) are the main storage.
-    pub main_inventory: RwLock<[ItemStack; Self::MAIN_SIZE]>,
+    main_inventory: MainInventory,
     // Lock after main_inventory. Keep undecodable entries intact across saves.
     plugin_slots: Mutex<Option<NbtTag>>,
     /// Mapping of slot indices to equipment slot types.
@@ -45,11 +367,13 @@ pub struct PlayerInventory {
     /// Used to identify which slots correspond to armor and off-hand equipment.
     pub equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     /// The currently selected hotbar slot index (0-8).
-    pub selected_slot: AtomicU8,
+    selected_slot: AtomicU8,
+    selection_generation: AtomicU64,
+    selection_lock: std::sync::Mutex<()>,
     /// The entity equipment storage for armor and off-hand items.
     ///
     /// This is separate from the main inventory and is rendered on the player model.
-    pub entity_equipment: Arc<Mutex<EntityEquipment>>,
+    pub entity_equipment: Arc<EntityEquipment>,
 }
 
 impl PlayerInventory {
@@ -67,16 +391,24 @@ impl PlayerInventory {
     /// - `equipment_slots` - Mapping of slot indices to equipment slots
     // TODO: Add inventory load from nbt
     pub fn new(
-        entity_equipment: Arc<Mutex<EntityEquipment>>,
+        entity_equipment: Arc<EntityEquipment>,
         equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     ) -> Self {
         Self {
-            main_inventory: RwLock::new(std::array::from_fn(|_| ItemStack::EMPTY.clone())),
+            main_inventory: MainInventory::new(),
             plugin_slots: Mutex::default(),
             equipment_slots,
             selected_slot: AtomicU8::new(0),
+            selection_generation: AtomicU64::new(0),
+            selection_lock: std::sync::Mutex::new(()),
             entity_equipment,
         }
+    }
+
+    /// Returns the tracked main inventory storage.
+    #[must_use]
+    pub const fn main_inventory(&self) -> &MainInventory {
+        &self.main_inventory
     }
 
     const PLUGIN_SLOTS: &str = "PumpkinPluginSlots";
@@ -85,25 +417,24 @@ impl PlayerInventory {
         let mut main = self
             .main_inventory
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *main = items;
+            .unwrap_or_else(PoisonError::into_inner);
+        main.clone_from_slice(&items);
         *self
             .plugin_slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get(Self::PLUGIN_SLOTS).cloned();
+            .unwrap_or_else(PoisonError::into_inner) = nbt.get(Self::PLUGIN_SLOTS).cloned();
     }
 
     pub fn write_main_slots(&self, nbt: &mut NbtCompound, items: &mut Vec<NbtTag>) {
         let main = self
             .main_inventory
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::append_main(&*main, items);
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::append_main(&main, items);
         if let Some(slots) = self
             .plugin_slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
             nbt.put(Self::PLUGIN_SLOTS, slots.clone());
@@ -125,7 +456,7 @@ impl PlayerInventory {
         let slots = self
             .plugin_slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let key = format!("{owner}:{slot}");
         match slots.as_ref() {
             None => Some(ItemStack::EMPTY.clone()),
@@ -166,11 +497,11 @@ impl PlayerInventory {
         let mut main = self
             .main_inventory
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let mut slots = self
             .plugin_slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let (key, mut next, shared) = match target {
             TransferSlot::Personal(owner, slot) => (
                 format!("{owner}:{slot}"),
@@ -202,8 +533,8 @@ impl PlayerInventory {
             map.child_tags.remove(key.as_str());
             decoded
         };
-        let mut proposed = main.clone();
-        proposed[main_slot] = replacement;
+        let mut proposed = main.to_vec();
+        proposed[main_slot] = replacement.clone();
         if shared {
             if !commit(&proposed, slots.as_ref(), Some(std::mem::take(map))) {
                 return false;
@@ -214,7 +545,7 @@ impl PlayerInventory {
             }
             *slots = Some(next);
         }
-        *main = proposed;
+        main[main_slot] = replacement;
         true
     }
 
@@ -239,6 +570,376 @@ impl PlayerInventory {
             nbt.child_tags.remove(Self::PLUGIN_SLOTS);
         }
         true
+    }
+
+    /// Captures one exact slot's stack and mutation generation, bound to the
+    /// storage instance that owns the slot.
+    ///
+    /// Slot indices map to the main inventory first and then to the equipment
+    /// slot mapping. This never reads `selected_slot`, takes only the
+    /// target slot's existing lock, and runs no callbacks. Returns `None` for an
+    /// unknown slot index.
+    #[must_use]
+    pub fn snapshot_slot(&self, slot: usize) -> Option<SlotSnapshot> {
+        if slot < Self::MAIN_SIZE {
+            let inventory = self
+                .main_inventory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (stack, generation) = inventory.snapshot(slot)?;
+            Some(SlotSnapshot {
+                slot,
+                target: SlotSnapshotTarget::Main,
+                storage_identity: self.main_inventory.identity(),
+                stack,
+                generation,
+                selection_generation: None,
+            })
+        } else if let Some(equipment_slot) = self.equipment_slots.get(&slot) {
+            let equipment = self
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let equipment_snapshot = equipment.snapshot_slot(equipment_slot);
+            Some(SlotSnapshot {
+                slot,
+                target: SlotSnapshotTarget::Equipment(equipment_slot.clone()),
+                storage_identity: equipment_snapshot.storage_identity(),
+                stack: equipment_snapshot.stack().clone(),
+                generation: equipment_snapshot.generation(),
+                selection_generation: None,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Captures one hand's exact slot, stack, and mutation generation together.
+    ///
+    /// A right-hand snapshot holds the selection lock across reading
+    /// `selected_slot` and snapshotting that exact slot, so selecting another
+    /// hotbar slot cannot split the pair. A left-hand snapshot uses the fixed
+    /// off-hand slot.
+    #[must_use]
+    pub fn snapshot_hand(&self, hand: Hand) -> Option<SlotSnapshot> {
+        match hand {
+            Hand::Left => self.snapshot_slot(Self::OFF_HAND_SLOT),
+            Hand::Right => {
+                let _selection = self
+                    .selection_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let slot = self.selected_slot.load(Ordering::Relaxed) as usize;
+                let selection_generation = self.selection_generation.load(Ordering::Relaxed);
+                let mut snapshot = self.snapshot_slot(slot)?;
+                snapshot.selection_generation = Some(selection_generation);
+                Some(snapshot)
+            }
+        }
+    }
+
+    /// Returns whether `slot` is the current slot for `hand`.
+    #[must_use]
+    pub fn slot_is_current_hand(&self, hand: Hand, slot: usize) -> bool {
+        match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => {
+                let _selection = self
+                    .selection_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+            }
+        }
+    }
+
+    /// Returns whether `hand` still selects `slot` without any intervening
+    /// selection change since `expected_generation` was captured.
+    #[must_use]
+    pub fn hand_selection_matches(
+        &self,
+        hand: Hand,
+        slot: usize,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => {
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+                    && expected_generation.is_some_and(|expected| {
+                        self.selection_generation.load(Ordering::Relaxed) == expected
+                    })
+            }
+        }
+    }
+
+    /// Runs `action` while holding the selection lock only if `slot` is the
+    /// currently selected hotbar slot, passing the stable selection generation.
+    ///
+    /// `set_selected_slot` shares the selection lock and bumps the generation on
+    /// each change, so neither the selected slot nor its version can change
+    /// while `action` runs. Callers use this to serialize selected-hand
+    /// equipment synchronization with selection changes without reading the
+    /// selected slot again afterwards. The caller must hold the active-use lock
+    /// first when used from active-use transitions; `action` must not run guest
+    /// callbacks or acquire locks in the opposite order.
+    pub fn with_selected_hotbar_slot<R>(
+        &self,
+        slot: usize,
+        action: impl FnOnce(u64) -> R,
+    ) -> Option<R> {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.selected_slot.load(Ordering::Relaxed) as usize != slot {
+            return None;
+        }
+        Some(action(self.selection_generation.load(Ordering::Relaxed)))
+    }
+
+    /// Runs `action` while holding the selection lock only if `hand` still
+    /// selects `slot` with the same selection generation.
+    ///
+    /// The caller must hold the active-use lock first when used from active-use
+    /// transitions; `action` must not run guest callbacks or acquire locks in
+    /// the opposite order.
+    pub fn with_validated_hand_selection<R>(
+        &self,
+        hand: Hand,
+        slot: usize,
+        expected_generation: Option<u64>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let selected_matches = match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => {
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+                    && expected_generation.is_some_and(|expected| {
+                        self.selection_generation.load(Ordering::Relaxed) == expected
+                    })
+            }
+        };
+        if !selected_matches {
+            return None;
+        }
+        Some(action())
+    }
+
+    /// Runs `action` while holding the selection lock and the captured slot's
+    /// storage lock, only if `snapshot` still names the current hand slot and
+    /// that exact slot state. The captured selection generation is passed to
+    /// `action` so later transitions can reject away-and-back selection ABA.
+    ///
+    /// The caller must hold the active-use lock first, giving the consistent
+    /// active-use -> selection -> slot lock order. `action` must not run guest
+    /// callbacks or acquire locks in the opposite order.
+    pub fn with_validated_hand_snapshot<R>(
+        &self,
+        hand: Hand,
+        snapshot: &SlotSnapshot,
+        action: impl FnOnce(Option<u64>) -> R,
+    ) -> Option<R> {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let selection_generation = match hand {
+            Hand::Left => {
+                if snapshot.slot != Self::OFF_HAND_SLOT {
+                    return None;
+                }
+                None
+            }
+            Hand::Right => {
+                if self.selected_slot.load(Ordering::Relaxed) as usize != snapshot.slot {
+                    return None;
+                }
+                let generation = self.selection_generation.load(Ordering::Relaxed);
+                if snapshot.selection_generation != Some(generation) {
+                    return None;
+                }
+                Some(generation)
+            }
+        };
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return None;
+                }
+                let inventory = self
+                    .main_inventory
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let (stack, generation) = inventory.snapshot(snapshot.slot)?;
+                if self.main_inventory.identity() != snapshot.storage_identity
+                    || generation != snapshot.generation
+                    || !stack.are_equal(snapshot.stack())
+                {
+                    return None;
+                }
+                Some(action(selection_generation))
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return None;
+                }
+                let equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if equipment.storage_identity() != snapshot.storage_identity
+                    || equipment.generation(equipment_slot) != snapshot.generation
+                    || !equipment.get(equipment_slot).are_equal(snapshot.stack())
+                {
+                    return None;
+                }
+                Some(action(selection_generation))
+            }
+        }
+    }
+
+    /// Returns whether the exact slot of `snapshot` still belongs to the same
+    /// storage instance, has the same mutation generation, and holds the same
+    /// stack contents.
+    #[must_use]
+    pub fn slot_matches_snapshot(&self, snapshot: &SlotSnapshot) -> bool {
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return false;
+                }
+                let inventory = self
+                    .main_inventory
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some((stack, generation)) = inventory.snapshot(snapshot.slot) else {
+                    return false;
+                };
+                self.main_inventory.identity() == snapshot.storage_identity
+                    && generation == snapshot.generation
+                    && stack.are_equal(snapshot.stack())
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return false;
+                }
+                let equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                equipment.storage_identity() == snapshot.storage_identity
+                    && equipment.generation(equipment_slot) == snapshot.generation
+                    && equipment.get(equipment_slot).are_equal(snapshot.stack())
+            }
+        }
+    }
+
+    /// Replaces a snapshot's exact slot only while its storage identity,
+    /// generation, and stack still match, returning the post-commit snapshot
+    /// built under the same slot lock.
+    ///
+    /// The storage identity, generation, and stack equality are all compared
+    /// under the target slot's existing lock as part of the replacement, so a
+    /// slot that changed and changed back cannot be overwritten by a stale
+    /// snapshot. A failed comparison writes nothing and leaves the generation
+    /// unchanged. A successful commit bumps that slot's generation once. This
+    /// takes only the target slot's existing lock and runs no callbacks.
+    #[must_use]
+    pub fn commit_slot_if_unchanged_with_snapshot(
+        &self,
+        snapshot: &SlotSnapshot,
+        replacement: ItemStack,
+    ) -> Option<SlotSnapshot> {
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return None;
+                }
+                let mut inventory = self
+                    .main_inventory
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.main_inventory.identity() != snapshot.storage_identity
+                    || inventory.generation(snapshot.slot) != Some(snapshot.generation)
+                    || !inventory[snapshot.slot].are_equal(snapshot.stack())
+                {
+                    return None;
+                }
+                if !inventory.replace_if_generation(
+                    snapshot.slot,
+                    snapshot.generation,
+                    replacement.clone(),
+                ) {
+                    return None;
+                }
+                let generation = inventory.generation(snapshot.slot)?;
+                Some(SlotSnapshot {
+                    slot: snapshot.slot,
+                    target: SlotSnapshotTarget::Main,
+                    storage_identity: self.main_inventory.identity(),
+                    stack: replacement,
+                    generation,
+                    selection_generation: snapshot.selection_generation,
+                })
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return None;
+                }
+                let mut equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if equipment.storage_identity() != snapshot.storage_identity
+                    || equipment.generation(equipment_slot) != snapshot.generation
+                {
+                    return None;
+                }
+                let current = equipment.get(equipment_slot);
+                if !current.are_equal(snapshot.stack()) {
+                    return None;
+                }
+                if !equipment.replace_if_generation(
+                    equipment_slot,
+                    snapshot.generation,
+                    replacement.clone(),
+                ) {
+                    return None;
+                }
+                let generation = equipment.generation(equipment_slot);
+                Some(SlotSnapshot {
+                    slot: snapshot.slot,
+                    target: SlotSnapshotTarget::Equipment(equipment_slot.clone()),
+                    storage_identity: snapshot.storage_identity,
+                    stack: replacement,
+                    generation,
+                    selection_generation: snapshot.selection_generation,
+                })
+            }
+        }
+    }
+
+    /// Replaces a snapshot's exact slot only while it still belongs to the same
+    /// storage instance, its mutation generation is unchanged, and its stack
+    /// still equals the snapshot stack, returning whether the replacement was
+    /// committed.
+    #[must_use]
+    pub fn commit_slot_if_unchanged(
+        &self,
+        snapshot: &SlotSnapshot,
+        replacement: ItemStack,
+    ) -> bool {
+        self.commit_slot_if_unchanged_with_snapshot(snapshot, replacement)
+            .is_some()
     }
 
     /// Fast non-blocking count of an item across all main inventory slots.
@@ -633,6 +1334,115 @@ impl PlayerInventory {
         }
     }
 
+    /// Removes and returns the stack in `slot` when `predicate` accepts it.
+    ///
+    /// The check and removal happen under the same slot lock, so the inspected
+    /// stack is exactly the stack removed. `predicate` must be pure and
+    /// side-effect-free and runs synchronously while that lock is held; it must
+    /// not run plugin callbacks or client sync. This takes an exact inventory
+    /// slot index and never reads `selected_slot`, so a concurrent selected-slot
+    /// change cannot redirect the removal. A removed slot is replaced with an
+    /// empty stack, discarding all of its data. Returns
+    /// `None` for an empty slot, a rejected stack, or an unknown slot index.
+    #[must_use]
+    pub fn take_slot_if(
+        &self,
+        slot: usize,
+        predicate: impl FnOnce(&ItemStack) -> bool,
+    ) -> Option<ItemStack> {
+        if slot < Self::MAIN_SIZE {
+            let mut inv = self
+                .main_inventory
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inv[slot].is_empty() || !predicate(&inv[slot]) {
+                return None;
+            }
+            Some(std::mem::replace(&mut inv[slot], ItemStack::EMPTY.clone()))
+        } else if let Some(slot_type) = self.equipment_slots.get(&slot) {
+            let mut equipment = self
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = equipment.get(slot_type);
+            if current.is_empty() || !predicate(&current) {
+                return None;
+            }
+            Some(equipment.put(slot_type, ItemStack::EMPTY.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Removes and returns the exact slot of `snapshot` only while the slot
+    /// still matches that snapshot and `predicate` accepts its stack.
+    ///
+    /// The storage identity, equipment slot mapping, mutation generation, and
+    /// stack equality are checked under the same slot lock as the predicate and
+    /// replacement, so only the validated snapshot's stack can be removed and a
+    /// slot that changed and changed back is reported as a conflict instead of
+    /// being deleted. On [`SnapshotSlotRemoval::Removed`] the slot is replaced
+    /// with an empty stack, discarding all stack data; no other slot is touched.
+    /// [`SnapshotSlotRemoval::Conflict`] and [`SnapshotSlotRemoval::NotMatched`]
+    /// write nothing. `predicate` must be pure and side-effect-free and runs
+    /// synchronously under the slot lock; it must not run plugin callbacks or
+    /// client synchronization. This takes only the target slot's existing lock,
+    /// never reads `selected_slot`, and runs no callbacks; the caller
+    /// synchronizes the exact slot afterwards.
+    #[must_use]
+    pub fn take_slot_if_snapshot(
+        &self,
+        snapshot: &SlotSnapshot,
+        predicate: impl FnOnce(&ItemStack) -> bool,
+    ) -> SnapshotSlotRemoval {
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                let mut inventory = self
+                    .main_inventory
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.main_inventory.identity() != snapshot.storage_identity
+                    || inventory.generation(snapshot.slot) != Some(snapshot.generation)
+                    || !inventory[snapshot.slot].are_equal(snapshot.stack())
+                {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                if inventory[snapshot.slot].is_empty() || !predicate(&inventory[snapshot.slot]) {
+                    return SnapshotSlotRemoval::NotMatched;
+                }
+                let removed =
+                    std::mem::replace(&mut inventory[snapshot.slot], ItemStack::EMPTY.clone());
+                SnapshotSlotRemoval::Removed(removed)
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                let mut equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if equipment.storage_identity() != snapshot.storage_identity
+                    || equipment.generation(equipment_slot) != snapshot.generation
+                {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                let current = equipment.get(equipment_slot);
+                if !current.are_equal(snapshot.stack()) {
+                    return SnapshotSlotRemoval::Conflict;
+                }
+                if current.is_empty() || !predicate(&current) {
+                    return SnapshotSlotRemoval::NotMatched;
+                }
+                let removed = equipment.put(equipment_slot, ItemStack::EMPTY.clone());
+                SnapshotSlotRemoval::Removed(removed)
+            }
+        }
+    }
+
     /// Gives a stack to the player or drops it if inventory is full.
     pub fn offer_or_drop_stack(&self, stack: ItemStack, player: &dyn InventoryPlayer) {
         self.offer(stack, true, player);
@@ -675,7 +1485,7 @@ impl Clearable for PlayerInventory {
             .main_inventory
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inv.fill_with(|| ItemStack::EMPTY.clone());
+        inv.clear_all();
         self.entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -806,7 +1616,20 @@ impl PlayerInventory {
     /// Panics if the slot index is not a valid hotbar index.
     pub fn set_selected_slot(&self, slot: u8) {
         if Self::is_valid_hotbar_index(slot as usize) {
-            self.selected_slot.store(slot, Ordering::Relaxed);
+            let _selection = self
+                .selection_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.selected_slot.load(Ordering::Relaxed) != slot {
+                let generation = self
+                    .selection_generation
+                    .load(Ordering::Relaxed)
+                    .checked_add(1)
+                    .unwrap_or_else(|| std::process::abort());
+                self.selection_generation
+                    .store(generation, Ordering::Relaxed);
+                self.selected_slot.store(slot, Ordering::Relaxed);
+            }
         }
     }
 
@@ -834,7 +1657,7 @@ mod tests {
 
     fn create_test_inventory() -> PlayerInventory {
         let equipment_slots = Arc::new(build_equipment_slots());
-        let entity_equipment = Arc::new(Mutex::new(EntityEquipment::new()));
+        let entity_equipment = Arc::new(EntityEquipment::new());
         PlayerInventory::new(entity_equipment, equipment_slots)
     }
 

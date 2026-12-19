@@ -285,7 +285,6 @@ impl ScreenHandler for PluginScreenHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use pumpkin_data::{
         data_component_impl::{BundleContentsImpl, EquipmentSlot},
@@ -358,7 +357,7 @@ mod tests {
 
     fn handler(screen: WindowType, grab: bool, put: bool) -> (TestPlayer, PluginScreenHandler) {
         let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(rustc_hash::FxHashMap::default()),
         ));
         let plugin_inventory = Arc::new(PluginInventory::new(PluginGui::inventory_size(screen)));

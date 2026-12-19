@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::net::java::play::use_item::remove_hand_on_interaction;
 
 /// Vanilla `ServerPlayerGameMode.handleBlockBreakAction` accepts a finished dig once the
 /// break progress reaches 0.7, so a client finish that arrives a little early still counts.
@@ -36,6 +37,13 @@ impl JavaClient {
                     let position = player_action.position;
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
+                        player.mark_cancelled_creative_dig_start(position);
+                        self.cancel_mining_and_resync(player, &world, position);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
+                    player.clear_cancelled_creative_dig_start();
                     let (block, state) = world.get_block_and_state(&position);
 
                     if let Some(server_arc) = world.server.upgrade() {
@@ -212,6 +220,7 @@ impl JavaClient {
                 Status::FinishedDigging => {
                     let location = player_action.position;
                     if !player.can_interact_with_block_at(&location, 1.0) {
+                        let _ = player.take_cancelled_creative_dig_start(location);
                         warn!(
                             "Player {0} tried to interact with block out of reach at {1}",
                             player.gameprofile.name, player_action.position
@@ -219,9 +228,13 @@ impl JavaClient {
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
-
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
+                    if player.take_cancelled_creative_dig_start(location) {
+                        self.cancel_mining_and_resync(player, &world, location);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
                     let gamemode = player.gamemode.load();
                     // Vanilla STOP_DESTROY_BLOCK only applies to the current destroy target.
                     let is_mining_target = player.mining.load(Ordering::Relaxed)
@@ -248,6 +261,12 @@ impl JavaClient {
                     {
                         player.stop_mining();
                         self.sync_block_state_to_client(&world, location);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
+
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
+                        self.cancel_mining_and_resync(player, &world, location);
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
@@ -283,17 +302,28 @@ impl JavaClient {
                     player.drop_held_item(true);
                 }
                 Status::ReleaseItemInUse => {
-                    let item_in_use = player
-                        .living_entity
-                        .item_in_use
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    if let Some(stack) = item_in_use {
-                        server.item_registry.on_stopped_using(&stack, player);
+                    match player.living_entity.active_use_for_release(player) {
+                        Some((generation, Some(stack), _)) => {
+                            server
+                                .item_registry
+                                .on_stopped_using_with_generation(&stack, player, generation);
+                            player
+                                .living_entity
+                                .clear_active_hand_if_generation(generation);
+                        }
+                        Some((generation, None, slot)) => {
+                            if player
+                                .living_entity
+                                .clear_active_hand_if_generation(generation)
+                                && let Some(slot) = slot
+                            {
+                                crate::net::java::play::use_item::force_inventory_slot(
+                                    player, slot,
+                                );
+                            }
+                        }
+                        None => player.living_entity.clear_active_hand(),
                     }
-
-                    player.living_entity.clear_active_hand();
                 }
                 Status::CancelUseItem => {
                     player.living_entity.clear_active_hand();
@@ -303,6 +333,9 @@ impl JavaClient {
                 }
                 Status::SpearJab => {
                     if player.gamemode.load() == GameMode::Spectator {
+                        return;
+                    }
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
                         return;
                     }
 
@@ -330,7 +363,16 @@ impl JavaClient {
         );
     }
 
-    fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {
+    fn cancel_mining_and_resync(&self, player: &Player, world: &World, clicked: BlockPos) {
+        for target in player.cancel_mining().into_iter().flatten() {
+            if target != clicked {
+                self.sync_block_state_to_client(world, target);
+            }
+        }
+        self.sync_block_state_to_client(world, clicked);
+    }
+
+    pub(super) fn sync_block_state_to_client(&self, world: &World, position: BlockPos) {
         let real_state_id = world.get_block_state_id(&position);
         let player = self.player.load_full();
         let player = player.as_ref().as_ref();

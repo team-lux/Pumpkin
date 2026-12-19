@@ -1,0 +1,156 @@
+package pumpkin:plugin@0.2.0;
+
+/// Runtime-only registration of declarative item deny rules.
+///
+/// A rule names a vanilla item registry key, an optional named vanilla base
+/// potion, and one or more action labels. Rules are additive: registrations from
+/// one plugin store do not replace another plugin store's rules. The host indexes
+/// them by item key and optional base potion. Registration does not deny, remove,
+/// scan, mutate, or cancel anything, and it runs no callback. Rules registered
+/// through this canonical interface keep the Overworld-only default dimension
+/// scope; explicit dimension scopes are available only through the opt-in
+/// `deny-rules-with-dimension-scope` interface.
+///
+/// The host consults the registry locally, with no guest callback, for five
+/// action labels only:
+///
+/// - `use` for Java players in each dimension the rule's dimension scope includes
+///   (canonical rules default to the Overworld scope) at right-click item-use
+///   entry and after `PlayerItemConsumeEvent` before item preparation, for any
+///   item type: entry checks the held stack, and the post-consume boundary checks
+///   captured and current hand stacks and resyncs the hand when denied. For the
+///   three vanilla potion item types (`potion`, `splash_potion`,
+///   `lingering_potion`) it is also enforced in the same dimension scope at the
+///   post-`PlayerInteractEvent` boundary before item use (clearing the active
+///   hand and resyncing the hand), at active-use ticks and authoritative
+///   active-drink completion before effects or consumption (a rule change that
+///   denies an active drink cancels it and resyncs the hand), on splash and
+///   lingering projectile throws before spawning or decrementing the hand (with
+///   hand resync), and for the potion-specific water-to-mud use-on-block behavior
+///   after ordinary block interaction (so ordinary block use such as opening
+///   chests is not blocked); a denied conversion resyncs the target block and
+///   using hand. Generic `use` is partial: for non-potion items, rule changes or
+///   hand mutations during `PlayerFishEvent` or `PlayerInteractEvent` are not
+///   rechecked before item use. Other item-use routes are not covered by `use`:
+///   use-on-block for other items, use-on-entity, active-use ticks and completion
+///   for non-potion items, attacks, book editing, and bundle active-use or
+///   selection interactions. Right-click entry denial stops server-side item use
+///   handling; client-local effects such as a writable book UI and edit-book
+///   packets are not covered. It never runs for Bedrock or simulated players.
+/// - `login-cleanup` on Java player login carried-item cleanup in each dimension
+///   the rule's scope includes. Canonical rules default to the Overworld scope;
+///   an explicit dimension scope registered through
+///   `deny-rules-with-dimension-scope` can apply in another dimension. That
+///   cleanup covers the main inventory, armor, off-hand, and containers nested
+///   inside those stacks, excludes ender chests, preserves nonmatching stacks and
+///   embedded items, and reports incomplete scans. It never runs for Bedrock or
+///   simulated players, and it does not scan inventories continuously.
+/// - `craft` on Java player crafting outputs in each dimension the rule's scope
+///   includes. Canonical rules default to the Overworld scope; an explicit
+///   dimension scope registered through `deny-rules-with-dimension-scope` can
+///   apply in another dimension. It never runs for Bedrock or simulated players.
+/// - `brew` on brewing stand outputs in each dimension the rule's scope
+///   includes. Canonical rules default to the Overworld scope; an explicit
+///   dimension scope registered through `deny-rules-with-dimension-scope` can
+///   apply in another dimension. It does not cover other brewing routes.
+/// - `player-pickup` on direct Java player item pickup in each dimension the
+///   rule's scope includes. Canonical rules default to the Overworld scope; an
+///   explicit dimension scope registered through
+///   `deny-rules-with-dimension-scope` can apply in another dimension. It
+///   matches only the item entity's top-level stack and does not scan nested
+///   containers. It never runs for Bedrock or simulated players, and it does not
+///   continuously scan inventories.
+///
+/// The `use`, `login-cleanup`, `craft`, `brew`, and `player-pickup` guards all
+/// honor an explicit dimension scope outside the Overworld. Other action labels
+/// are data only.
+/// Dispensers,
+/// creative slots, and routes such as continuous inventory scanning are not
+/// covered. The existing opt-in banned-potion login and brewing guards and the
+/// legacy hardcoded banned-potion use guard remain separate and unchanged. Each
+/// action decision is evaluated at one point in time; a rule registered after
+/// that decision may apply to a later check or the next action, and a registry
+/// read guard is not held across plugin callbacks.
+///
+/// Registration itself is synchronous and validates the whole rule before
+/// changing the registry, so a malformed rule registers nothing. The item key
+/// must be a non-empty vanilla item registry key of at most 128 UTF-8 bytes, with
+/// an optional `minecraft:` prefix; unknown items are rejected. The action list
+/// must be non-empty, contain no duplicates, and have at most five entries. Each
+/// plugin store may hold at most 256 live registrations, and the server registry
+/// holds at most 4096 live registrations.
+///
+/// Registrations are in memory only and are not persisted. Dropping the returned
+/// handle removes only that registration; tearing down the plugin store removes
+/// every registration still retained by that store, including after a trap.
+interface deny-rules {
+    use potions.{potion-type};
+
+    /// The action label a deny rule declares.
+    enum deny-action {
+        /// Item-use action. Enforced for Java players at right-click item-use
+        /// entry and after `PlayerItemConsumeEvent` before preparation for any
+        /// item type, with hand resync on denial, in each dimension the rule's
+        /// dimension scope includes; canonical rules default to the Overworld
+        /// scope. For the three vanilla potion item types (`potion`,
+        /// `splash_potion`, `lingering_potion`), also enforced at the
+        /// post-interact boundary, active-use ticks and active-drink completion,
+        /// splash/lingering throws, and water-to-mud use-on-block behavior after
+        /// ordinary block interaction in the same dimension scope. Generic
+        /// non-potion coverage is partial; rule or hand changes during fish or
+        /// interact events are not rechecked. Other item-use routes, including
+        /// use-on-block for other items, use-on-entity, active-use ticks and
+        /// completion for non-potion items, attacks, book editing, and bundle
+        /// active-use or selection interactions, are not covered.
+        %use,
+        /// Player item-pickup action. Enforced for direct Java player item pickup
+        /// in each dimension the rule's scope includes; canonical rules default to
+        /// the Overworld scope. Only the item entity's top-level stack is matched.
+        player-pickup,
+        /// Crafting action label. Enforced for Java player crafting outputs in
+        /// each dimension the rule's scope includes; canonical rules default to
+        /// the Overworld scope.
+        craft,
+        /// Brewing action label. Enforced for brewing stand outputs in each
+        /// dimension the rule's scope includes; canonical rules default to the
+        /// Overworld scope.
+        brew,
+        /// Login carried-item cleanup action. Enforced for Java player login
+        /// carried-item cleanup in each dimension the rule's scope includes;
+        /// canonical rules default to the Overworld scope.
+        login-cleanup,
+    }
+
+    /// A declarative deny rule for one vanilla item key.
+    record deny-rule {
+        /// Vanilla item registry key, plain or prefixed with `minecraft:`. The
+        /// host canonicalizes it to the item registry's key.
+        item-key: string,
+        /// Named vanilla base potion to match, or `none` to leave the base
+        /// potion unconstrained for this item key. Only named `potion-type`
+        /// variants are representable; custom potion effects are not matched.
+        base-potion: option<potion-type>,
+        /// Non-empty list of action labels without duplicates.
+        actions: list<deny-action>,
+    }
+
+    /// A live rule registration owned by the plugin store that created it.
+    resource deny-rule-registration;
+
+    /// Registers one declarative deny rule and returns its lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule remains
+    /// until the handle is dropped or the plugin store or server is torn down.
+    /// Dropping a handle cannot remove another store's registration. The call is
+    /// synchronous and runs no guest callback. The registered rule is consulted
+    /// by the Java item-use guard for `use` (any item type at entry and after
+    /// `PlayerItemConsumeEvent`, plus the potion-only post-interact, active-drink,
+    /// throw, and water-to-mud routes), the crafting output guard for `craft`,
+    /// the brewing stand output guard for `brew`, the direct Java player pickup
+    /// guard for `player-pickup`, and the Java login carried-item cleanup guard
+    /// for `login-cleanup` in each dimension its scope includes; other action
+    /// labels and uncovered routes remain data only. Rules registered here keep
+    /// the Overworld-only default scope.
+    register-rule: func(rule: deny-rule) -> result<deny-rule-registration, string>;
+}

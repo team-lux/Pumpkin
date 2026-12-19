@@ -12,6 +12,7 @@ use crate::entity::experience_orb::ExperienceOrbEntity;
 use crate::entity::passive::animal::Animal;
 use crate::entity::player::advancement::trigger::AdvancementTrigger;
 use crate::entity::{EntityBase, ai::pathfinder::NavigatorGoal, mob::Mob, r#type::from_type};
+use crate::plugin::breeding_denied_in;
 
 use super::{Controls, Goal, GoalReach};
 
@@ -107,6 +108,14 @@ impl BreedGoal {
             .as_ref()
             .is_some_and(|baby| !baby.get_mob().is_some_and(Mob::spawn_as_baby))
         {
+            return;
+        }
+        let offspring_type = baby
+            .as_ref()
+            .map_or(entity.entity_type, |baby| baby.get_entity().entity_type);
+        if world.server.upgrade().is_some_and(|server| {
+            breeding_denied_in(server.as_ref(), offspring_type, &world.dimension)
+        }) {
             return;
         }
         let experience = mob.get_random().random_range(1..8);

@@ -29,7 +29,7 @@ pub fn take_n_ingredient(
     let mut result: Option<ItemStack> = None;
 
     let mut main_inventory = inventory
-        .main_inventory
+        .main_inventory()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for stack in main_inventory.iter_mut() {
@@ -69,7 +69,7 @@ pub fn compute_biggest_craftable(
 ) -> u8 {
     let mut available: Vec<(&'static Item, u8, u32)> = Vec::new();
     let main_inventory = inventory
-        .main_inventory
+        .main_inventory()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for stack in main_inventory.iter() {

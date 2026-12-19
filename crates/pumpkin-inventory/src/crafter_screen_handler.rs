@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn crafter_menu_updates_noninteractive_preview_and_skips_disabled_slots() {
         let player_inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(rustc_hash::FxHashMap::default()),
         ));
         let player = DummyPlayer {

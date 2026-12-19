@@ -47,7 +47,7 @@ fn clear_player(target: &Player, item: &ItemPredicate, max: i32) -> i32 {
 
     {
         let mut main_inv = inventory
-            .main_inventory
+            .main_inventory()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for slot in main_inv.iter_mut() {
@@ -63,7 +63,7 @@ fn clear_player(target: &Player, item: &ItemPredicate, max: i32) -> i32 {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for slot in entity_equipment_lock.equipment.values_mut() {
+        for slot in entity_equipment_lock.values_mut() {
             test_and_clear(&mut count, &mut max, item, slot, &mut is_done);
             if is_done {
                 break;

@@ -1,0 +1,120 @@
+package pumpkin:plugin@0.2.0;
+
+/// Runtime-only registration of declarative remove-on-interaction rules.
+///
+/// A rule names a vanilla item registry key and an optional named vanilla base
+/// potion. Rules are additive: registrations from one plugin store do not
+/// replace another plugin store's rules. The host indexes them by exact item
+/// key and optional base potion. Registration itself is synchronous and runs no
+/// guest callback; it does not remove, scan, mutate, or cancel anything. In
+/// this increment Java packet routes consult registered rules in the Java
+/// player's current dimension: the writable-book edit/sign route, the use-item
+/// packet route (right-click air/item use), the use-item-on packet route
+/// (right-click block use with the packet hand), the interact packet route
+/// (entity Interact/InteractAt with the packet hand, Attack with the selected
+/// main hand), the attack packet route (selected main hand), started and
+/// finished digging (selected main hand), and spear jab (selected main hand).
+/// The writable-book
+/// route validates the packet's exact source slot (hotbar or off-hand),
+/// snapshots that slot, and atomically removes only that validated snapshot's
+/// writable-book stack when a rule matches. Removal runs before firing the edit
+/// event and cancels the edit. The use-item packet route resolves the exact
+/// entry hand slot once (selected hotbar slot or fixed off-hand slot), snapshots
+/// it, and atomically removes only that validated snapshot's whole stack when a
+/// rule matches; removal runs before the existing banned-potion and deny guards,
+/// consume/interact callbacks, statistics, active-hand preparation, and item
+/// effects, cancels any active hand use owned by that exact removed snapshot
+/// state, synchronizes only that exact slot, and stops the interaction. The
+/// other routes take an exact hand snapshot, validate target reach and hand
+/// where the packet carries them, remove before their interaction callbacks,
+/// statistics, or effects, synchronize only that exact slot, and cancel the
+/// click; use-item-on also resynchronizes the clicked and adjacent blocks, and
+/// started and finished digging resynchronize the clicked block, acknowledge the
+/// sequence, and clear active normal and delayed mining with stop break
+/// animations and resynchronized stopped target blocks; finished digging
+/// validates its block, break speed, and mining rules, and the current target
+/// outside creative, before removal, so creative finished digging cannot break
+/// while holding a matched stack. A one-shot cancelled-position marker also
+/// rejects the next matching creative finish for the cancelled world position
+/// without changing ordinary creative digging. Guards add no game-mode gate,
+/// so creative and
+/// spectator paths that
+/// reach the interaction are covered; existing spectator menu and camera paths
+/// are guarded before they run, while handlers that already return early for
+/// spectators before validation (attack packet and spear jab) keep that no-op.
+/// Cancelling does not swing the hand, open a screen, or transfer items;
+/// arm-swing animation packets, inventory and container clicks or transfers,
+/// creative slot changes, dropping, pickup, crafting, sign editing, bundle
+/// selection, and mid-active-use transitions remain uncovered. Rules
+/// registered through this canonical interface keep the Overworld-only default
+/// scope and so apply only in the Overworld; an explicit dimension scope
+/// registered through `remove-on-interaction-rules-with-dimension-scope` can
+/// apply in another dimension the player is in. Only Java players are matched;
+/// Bedrock and simulated players are never matched. In every route the
+/// snapshot's storage identity, equipment mapping, mutation generation, and
+/// stack contents are verified under the same slot lock as the rule match and
+/// removal; a changed slot is a conflict that removes nothing, stops that
+/// interaction, and resynchronizes the exact slot instead of deleting a
+/// replacement stack, and a later selected-slot change cannot redirect removal
+/// or synchronization. Removed stacks are replaced with an empty stack
+/// (discarding all stack data, including bundle contents), with no guest
+/// callback or client synchronization under the registry, active-use, or
+/// inventory locks; only that exact slot is synchronized afterwards. No
+/// inventory scan or host-side item list is involved. When no rule matches,
+/// existing behavior proceeds as before, with the edit/sign replacement
+/// committed only while the pre-event slot snapshot's storage identity,
+/// generation, and stack remain unchanged under the slot lock so callback
+/// changes are never overwritten. Existing item deny-rule, entity spawn
+/// deny-rule, event, and banned-potion guards remain separate and unchanged.
+///
+/// Matching semantics mirror item deny-rule item/potion matching. A rule without
+/// a base potion (`none`) matches any stack with that exact item key. A rule
+/// naming a vanilla base potion matches only a stack whose effective named
+/// vanilla base potion is that potion; custom-effect contents without a named
+/// potion id do not match a named rule. If a named-potion rule that applies in
+/// the player's current dimension could apply to a stack whose stored
+/// `PotionContents` type cannot be inspected, the stack is preserved rather
+/// than guessed at or deleted, and the covered routes proceed with the
+/// interaction as if no rule matched. Empty stacks never match.
+///
+/// Registration validates the whole rule before changing the registry, so a
+/// malformed rule registers nothing. The item key must be a non-empty vanilla
+/// item registry key of at most 128 UTF-8 bytes, with an optional `minecraft:`
+/// prefix; unknown items are rejected. Only named `potion-type` variants are
+/// representable as the optional base potion; custom potion effects are not
+/// matched by a named rule. Each plugin store may hold at most 256 live
+/// registrations, and the server registry holds at most 4096 live registrations.
+///
+/// Registrations are in memory only and are not persisted. Dropping the returned
+/// handle removes only that registration; tearing down the plugin store removes
+/// every registration still retained by that store, including after a trap.
+interface remove-on-interaction-rules {
+    use potions.{potion-type};
+
+    /// A declarative remove-on-interaction rule for one vanilla item key.
+    record remove-on-interaction-rule {
+        /// Vanilla item registry key, plain or prefixed with `minecraft:`. The
+        /// host canonicalizes it to the item registry's key.
+        item-key: string,
+        /// Named vanilla base potion to match, or `none` to leave the base
+        /// potion unconstrained for this item key. Only named `potion-type`
+        /// variants are representable; custom potion effects are not matched.
+        base-potion: option<potion-type>,
+    }
+
+    /// A live rule registration owned by the plugin store that created it.
+    resource remove-on-interaction-rule-registration;
+
+    /// Registers one declarative remove-on-interaction rule and returns its
+    /// lifecycle handle.
+    ///
+    /// The whole rule is validated before the registry changes; an error leaves
+    /// the registry unchanged and creates no handle. On success, the rule remains
+    /// until the handle is dropped or the plugin store or server is torn down.
+    /// Dropping a handle cannot remove another store's registration. The call is
+    /// synchronous and runs no guest callback. In this increment the covered Java
+    /// packet interaction routes described above enforce registered rules in the
+    /// player's current dimension, and canonical registrations keep the
+    /// Overworld-only default scope.
+    register-rule: func(rule: remove-on-interaction-rule) -> result<remove-on-interaction-rule-registration, string>;
+}

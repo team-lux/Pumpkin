@@ -16,6 +16,7 @@ use crate::entity::EntityBase;
 use crate::entity::ageable::AgeableMob;
 use crate::entity::mob::Mob;
 use crate::entity::passive::villager::VillagerEntity;
+use crate::plugin::breeding_denied_in;
 use crate::world::World;
 
 const DURATION: i32 = 350;
@@ -87,6 +88,12 @@ fn try_to_give_birth(world: &Arc<World>, mob: &dyn Mob, target: &dyn EntityBase)
         return false;
     };
     if !is_present_in(world, body) || !is_present_in(world, partner) {
+        return false;
+    }
+    // Denial leaves food, bed reservations, ages, and the child untouched.
+    if world.server.upgrade().is_some_and(|server| {
+        breeding_denied_in(server.as_ref(), &EntityType::VILLAGER, &world.dimension)
+    }) {
         return false;
     }
 

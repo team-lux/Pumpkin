@@ -1,9 +1,10 @@
 use std::cell::OnceCell;
+use std::ops::Deref;
 use std::sync::atomic::{
     AtomicBool, AtomicU32,
     Ordering::{self, Relaxed},
 };
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 use bytes::{BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
@@ -46,6 +47,49 @@ use crate::net::ClientPlatform;
 use crate::net::java::JavaClient;
 use crate::world::World;
 use crate::world::chunker::get_view_distance;
+use pumpkin_inventory::entity_equipment::{EntityEquipment, EntityEquipmentGuard, EquipmentData};
+
+trait BedrockLockState {
+    type Value;
+    type Guard<'a>: Deref<Target = Self::Value>
+    where
+        Self: 'a;
+
+    fn try_lock_state(&self) -> Result<Self::Guard<'_>, TryLockError<Self::Guard<'_>>>;
+    fn lock_state_ignore_poison(&self) -> Self::Guard<'_>;
+}
+
+impl<T> BedrockLockState for Mutex<T> {
+    type Value = T;
+    type Guard<'a>
+        = std::sync::MutexGuard<'a, T>
+    where
+        Self: 'a;
+
+    fn try_lock_state(&self) -> Result<Self::Guard<'_>, TryLockError<Self::Guard<'_>>> {
+        self.try_lock()
+    }
+
+    fn lock_state_ignore_poison(&self) -> Self::Guard<'_> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl BedrockLockState for EntityEquipment {
+    type Value = EquipmentData;
+    type Guard<'a>
+        = EntityEquipmentGuard<'a>
+    where
+        Self: 'a;
+
+    fn try_lock_state(&self) -> Result<Self::Guard<'_>, TryLockError<Self::Guard<'_>>> {
+        self.try_lock()
+    }
+
+    fn lock_state_ignore_poison(&self) -> Self::Guard<'_> {
+        self.lock_ignore_poison()
+    }
+}
 
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
 fn encode_pos(value: f64) -> i64 {
@@ -956,7 +1000,7 @@ impl TrackedEntity {
                     };
                     if let Ok(gear) = living.entity_equipment.try_lock() {
                         let equipment: Vec<_> = gear
-                            .equipment
+                            .items()
                             .iter()
                             .filter(|(_, stack)| !stack.is_empty())
                             .map(|(slot, stack)| {
@@ -1172,14 +1216,16 @@ impl TrackedEntity {
         Some(packet.into())
     }
 
-    fn enqueue_bedrock_update<T>(
+    fn enqueue_bedrock_update<S>(
         &self,
         viewer: &Arc<TrackingViewer>,
         client: &crate::net::bedrock::BedrockClient,
         data: Bytes,
-        state: &Mutex<T>,
-        stale_update: impl FnOnce(&T, Option<&mut Bytes>) -> Option<BedrockUpdate>,
-    ) {
+        state: &S,
+        stale_update: impl FnOnce(&S::Value, Option<&mut Bytes>) -> Option<BedrockUpdate>,
+    ) where
+        S: BedrockLockState,
+    {
         if self.lock_current_viewer(viewer).is_none() {
             return;
         }
@@ -1189,12 +1235,12 @@ impl TrackedEntity {
             data,
             |primary| loop {
                 let viewer_guard = self.lock_current_viewer(viewer)?;
-                let state_guard = match state.try_lock() {
+                let state_guard = match state.try_lock_state() {
                     Ok(guard) => guard,
-                    Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
+                    Err(TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
                         drop(viewer_guard);
-                        drop(state.lock().unwrap_or_else(PoisonError::into_inner));
+                        drop(state.lock_state_ignore_poison());
                         continue;
                     }
                 };
@@ -1232,13 +1278,13 @@ impl TrackedEntity {
                 viewer,
                 client,
                 data,
-                &living.entity_equipment,
+                living.entity_equipment.as_ref(),
                 |current, _| {
                     slots
                         .iter()
                         .any(|slot| {
-                            let old = gear.equipment.get(slot).unwrap_or(ItemStack::EMPTY);
-                            let new = current.equipment.get(slot).unwrap_or(ItemStack::EMPTY);
+                            let old = gear.items().get(slot).unwrap_or(ItemStack::EMPTY);
+                            let new = current.items().get(slot).unwrap_or(ItemStack::EMPTY);
                             old.uid != new.uid || !old.are_equal(new)
                         })
                         .then_some(update)
@@ -1249,7 +1295,7 @@ impl TrackedEntity {
             (EquipmentSlot::MAIN_HAND, 0),
             (EquipmentSlot::OFF_HAND, 119),
         ] {
-            let stack = gear.equipment.get(&slot).unwrap_or(ItemStack::EMPTY);
+            let stack = gear.items().get(&slot).unwrap_or(ItemStack::EMPTY);
             if !stack.is_empty()
                 && let Ok(data) =
                     client.serialize_packet(&living.bedrock_hand_packet(stack, container_id))
@@ -1265,7 +1311,7 @@ impl TrackedEntity {
             EquipmentSlot::BODY,
         ];
         if armor.iter().any(|slot| {
-            gear.equipment
+            gear.items()
                 .get(slot)
                 .is_some_and(|stack| !stack.is_empty())
         }) && let Ok(data) =
@@ -2473,8 +2519,7 @@ mod tests {
             .entity_equipment
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .equipment
-            .insert(slot, ItemStack::new(1, &Item::IRON_SWORD));
+            .put(&slot, ItemStack::new(1, &Item::IRON_SWORD));
         let entity = mob.get_entity();
         assert!(world.add_entity_silent(mob.clone()));
         let tracked = world

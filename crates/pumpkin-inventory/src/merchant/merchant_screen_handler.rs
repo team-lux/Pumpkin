@@ -507,7 +507,6 @@ mod tests {
             server::play::SlotActionType,
         },
     };
-    use std::sync::Mutex;
 
     use crate::{entity_equipment::EntityEquipment, screen_handler::InventoryPlayer};
 
@@ -632,7 +631,7 @@ mod tests {
     fn inventories() -> (Arc<PlayerInventory>, Arc<SimpleInventory>) {
         (
             Arc::new(PlayerInventory::new(
-                Arc::new(Mutex::new(EntityEquipment::new())),
+                Arc::new(EntityEquipment::new()),
                 Arc::new(rustc_hash::FxHashMap::default()),
             )),
             Arc::new(SimpleInventory::new(3)),
@@ -831,7 +830,7 @@ mod tests {
     fn full_inventory_does_not_commit_quick_moved_trade() {
         let (player_inventory, merchant_inventory) = inventories();
         player_inventory
-            .main_inventory
+            .main_inventory()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fill_with(|| ItemStack::new(64, &Item::COBBLESTONE));

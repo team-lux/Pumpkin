@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 # Adds the optional damage-admission export to the generated guest world.
 # The host detects it only for Wasm guests; native guests stay on the canonical world.
 damage-admission = []
+# Adds the separate dimension-scoped item-rule interfaces and the opt-in
+# `plugin-with-rule-dimension-scope` guest world. Scoped guests require a host
+# providing those interfaces; this increment supports the world for Wasm guests.
+rule-dimension-scope = []
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

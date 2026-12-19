@@ -55,50 +55,42 @@ impl ItemBehaviour for CrossbowItem {
 
     fn on_use_tick(
         &self,
-        _stack: &ItemStack,
+        stack: &ItemStack,
         user: &dyn crate::entity::EntityBase,
         remaining_use_ticks: i32,
     ) {
-        let Some((hand, slot, mut stack)) = Self::read_charging_stack(user) else {
+        let Some(generation) = user
+            .get_living_entity()
+            .and_then(crate::entity::living::LivingEntity::active_use_generation)
+        else {
             return;
         };
-        let entity = user.get_entity();
-        let world = entity.world.load_full();
-        let pos = entity.pos.load();
-        let use_ticks = Self::USE_DURATION - remaining_use_ticks;
-        Self::play_charging_progress_sounds(&world, &pos, &stack, use_ticks);
+        Self::on_use_tick_inner(stack, user, remaining_use_ticks, generation);
+    }
 
-        if use_ticks >= Self::get_charge_duration(&stack)
-            && !Self::is_charged(&stack)
-            && Self::try_load_projectiles_for_living(user, hand, &slot, &mut stack)
-        {
-            Self::play_loading_end_sound(&world, &pos, user.sound_source());
-        }
-        if user.get_player().is_none()
-            && let Some(living) = user.get_living_entity()
-        {
-            *living
-                .item_in_use
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stack);
-        }
+    fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        _active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        Self::on_use_tick_inner(stack, user, remaining_use_ticks, active_generation);
     }
 
     fn on_stopped_using(&self, _stack: &ItemStack, player: &Player) {
-        let remaining_use_ticks = player.living_entity.item_use_time.load(Ordering::Relaxed);
-        let use_ticks = Self::USE_DURATION - remaining_use_ticks;
-        if let Some((hand, slot, mut stack)) = Self::read_charging_stack(player)
-            && use_ticks >= Self::get_charge_duration(&stack)
-            && !Self::is_charged(&stack)
-            && Self::try_load_projectiles_for_living(player, hand, &slot, &mut stack)
-        {
-            Self::play_loading_end_sound(
-                &player.world(),
-                &player.position(),
-                player.sound_source(),
-            );
-        }
-        player.living_entity.clear_active_hand();
+        let generation = player.living_entity.active_use_generation();
+        Self::on_stopped_using_inner(player, generation);
+    }
+
+    fn on_stopped_using_with_generation(
+        &self,
+        _stack: &ItemStack,
+        player: &Player,
+        active_generation: u64,
+    ) {
+        Self::on_stopped_using_inner(player, Some(active_generation));
     }
 
     fn get_use_duration(&self) -> i32 {
@@ -115,6 +107,77 @@ impl CrossbowItem {
     pub const ARROW_POWER: f32 = 3.15;
     pub const FIREWORK_POWER: f32 = 1.6;
     pub const MOB_ARROW_POWER: f32 = 1.6;
+
+    fn on_use_tick_inner(
+        _stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        active_generation: u64,
+    ) {
+        let Some((hand, slot, mut stack)) = Self::read_charging_stack(user) else {
+            return;
+        };
+        let entity = user.get_entity();
+        let world = entity.world.load_full();
+        let pos = entity.pos.load();
+        let use_ticks = Self::USE_DURATION - remaining_use_ticks;
+        Self::play_charging_progress_sounds(&world, &pos, &stack, use_ticks);
+
+        let loaded = if use_ticks >= Self::get_charge_duration(&stack)
+            && !Self::is_charged(&stack)
+            && let Some(living) = user.get_living_entity()
+        {
+            living
+                .with_active_use_generation(active_generation, || {
+                    Self::try_load_projectiles_for_living(user, hand, &slot, &mut stack)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if loaded {
+            Self::play_loading_end_sound(&world, &pos, user.sound_source());
+        }
+        if user.get_player().is_none()
+            && let Some(living) = user.get_living_entity()
+        {
+            let _ = living.replace_legacy_active_item_if_generation(active_generation, hand, stack);
+        }
+    }
+
+    fn on_stopped_using_inner(player: &Player, generation: Option<u64>) {
+        let remaining_use_ticks = player.living_entity.item_use_time.load(Ordering::Relaxed);
+        let use_ticks = Self::USE_DURATION - remaining_use_ticks;
+        if let Some((hand, slot, mut stack)) = Self::read_charging_stack(player)
+            && use_ticks >= Self::get_charge_duration(&stack)
+            && !Self::is_charged(&stack)
+        {
+            let loaded = if let Some(generation) = generation {
+                player
+                    .living_entity
+                    .with_active_use_generation(generation, || {
+                        Self::try_load_projectiles_for_living(player, hand, &slot, &mut stack)
+                    })
+                    .unwrap_or(false)
+            } else {
+                Self::try_load_projectiles_for_living(player, hand, &slot, &mut stack)
+            };
+            if loaded {
+                Self::play_loading_end_sound(
+                    &player.world(),
+                    &player.position(),
+                    player.sound_source(),
+                );
+            }
+        }
+        if let Some(generation) = generation {
+            player
+                .living_entity
+                .clear_active_hand_if_generation(generation);
+        } else {
+            player.living_entity.clear_active_hand();
+        }
+    }
 
     #[must_use]
     pub fn get_charge_duration(stack: &ItemStack) -> i32 {
@@ -323,6 +386,7 @@ impl CrossbowItem {
         let Some(living) = user.get_living_entity() else {
             return;
         };
+        let generation = living.active_use_generation();
         let remaining_use_ticks = living.item_use_time.load(Ordering::Relaxed);
         if remaining_use_ticks > 0
             && let Some((hand, slot, mut stack)) = Self::read_charging_stack(user)
@@ -332,14 +396,26 @@ impl CrossbowItem {
             let world = entity.world.load_full();
             let pos = entity.pos.load();
             Self::play_charging_progress_sounds(&world, &pos, &stack, use_ticks);
-            if use_ticks >= Self::get_charge_duration(&stack)
-                && !Self::is_charged(&stack)
-                && Self::try_load_projectiles_for_living(user, hand, &slot, &mut stack)
-            {
-                Self::play_loading_end_sound(&world, &pos, user.sound_source());
+            if use_ticks >= Self::get_charge_duration(&stack) && !Self::is_charged(&stack) {
+                let loaded = if let Some(generation) = generation {
+                    living
+                        .with_active_use_generation(generation, || {
+                            Self::try_load_projectiles_for_living(user, hand, &slot, &mut stack)
+                        })
+                        .unwrap_or(false)
+                } else {
+                    Self::try_load_projectiles_for_living(user, hand, &slot, &mut stack)
+                };
+                if loaded {
+                    Self::play_loading_end_sound(&world, &pos, user.sound_source());
+                }
             }
         }
-        living.clear_active_hand();
+        if let Some(generation) = generation {
+            living.clear_active_hand_if_generation(generation);
+        } else {
+            living.clear_active_hand();
+        }
     }
 
     fn read_mob_crossbow_ammo(

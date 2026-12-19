@@ -159,7 +159,7 @@ impl SimulatedPlayer {
     pub fn first_empty_inventory_slot(&self) -> Option<usize> {
         self.player
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -169,7 +169,7 @@ impl SimulatedPlayer {
     pub fn inventory_item(&self, slot: usize) -> SimulatedPlayerResult<ItemStack> {
         self.player
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(slot)
@@ -181,7 +181,7 @@ impl SimulatedPlayer {
     pub fn inventory_count(&self, item: &Item) -> u32 {
         self.player
             .inventory
-            .main_inventory
+            .main_inventory()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -257,13 +257,14 @@ impl SimulatedPlayer {
         } else if held.is_empty() {
             false
         } else {
-            let item_result = server.item_registry.use_on_block(
+            let item_result = server.item_registry.use_on_block_with_hand(
                 &mut held,
                 &self.player,
                 *position,
                 face,
                 cursor_pos,
                 block,
+                Some(hand),
                 &server,
             );
             if should_try_block_placement(&item_result)

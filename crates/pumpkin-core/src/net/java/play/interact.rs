@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::net::java::play::use_item::remove_hand_on_interaction;
 
 impl JavaClient {
     #[expect(clippy::too_many_lines)]
@@ -35,6 +36,16 @@ impl JavaClient {
 
         if let Some(target) = target {
             if !player.can_interact_with_entity(target.as_ref(), 1.0) {
+                return;
+            }
+            let interaction_hand = if matches!(action, ActionType::Attack) {
+                Some(Hand::Right)
+            } else {
+                Hand::from_packet_id(interact.hand.map_or(0, |hand| hand.0)).ok()
+            };
+            if let Some(hand) = interaction_hand
+                && remove_hand_on_interaction(player, server, hand)
+            {
                 return;
             }
             if player.gamemode.load() == GameMode::Spectator {

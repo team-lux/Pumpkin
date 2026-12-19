@@ -142,6 +142,23 @@ pub trait Slot: Send + Sync {
         true
     }
 
+    /// Runs `action` if this slot may be taken from by `player`.
+    ///
+    /// Implementations whose take permission is guarded by an external lock must
+    /// keep that lock held across `action`. Callers must perform only the slot
+    /// transfer inside `action`, without plugin events or guest callbacks.
+    fn with_take_items_allowed(
+        &self,
+        player: &dyn InventoryPlayer,
+        action: &mut dyn FnMut(),
+    ) -> bool {
+        if !self.can_take_items(player) {
+            return false;
+        }
+        action();
+        true
+    }
+
     /// Checks if this slot can be modified by the player.
     ///
     /// Mojang name: `allowModification`
@@ -149,21 +166,14 @@ pub trait Slot: Send + Sync {
         self.can_insert(&self.get_cloned_stack()) && self.can_take_items(player)
     }
 
-    /// Tries to take a stack in the given range.
-    ///
-    /// Returns `None` if can't take items or if slot is empty.
-    /// For result slots, cannot take partial stacks.
-    ///
-    /// Mojang name: `tryRemove`
-    fn try_take_stack_range(
+    /// Takes a stack in the given range after [`Self::with_take_items_allowed`]
+    /// has authorized the take.
+    fn try_take_stack_range_under_permit(
         &self,
         min: u8,
         max: u8,
         player: &dyn InventoryPlayer,
     ) -> Option<ItemStack> {
-        if !self.can_take_items(player) {
-            return None;
-        }
         if !self.allow_modification(player) && self.get_cloned_stack().item_count > max {
             // If the slot is not allowed to be modified, we cannot take a partial stack from it.
             return None;
@@ -180,6 +190,27 @@ pub trait Slot: Send + Sync {
 
             Some(stack)
         }
+    }
+
+    /// Tries to take a stack in the given range.
+    ///
+    /// Returns `None` if can't take items or if slot is empty.
+    /// For result slots, cannot take partial stacks.
+    ///
+    /// Mojang name: `tryRemove`
+    fn try_take_stack_range(
+        &self,
+        min: u8,
+        max: u8,
+        player: &dyn InventoryPlayer,
+    ) -> Option<ItemStack> {
+        let mut taken = None;
+        if !self.with_take_items_allowed(player, &mut || {
+            taken = self.try_take_stack_range_under_permit(min, max, player);
+        }) {
+            return None;
+        }
+        taken
     }
 
     /// Safely tries to take a stack of items from the slot.

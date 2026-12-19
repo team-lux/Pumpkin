@@ -1,6 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::item::registry::should_try_block_placement;
+use crate::net::java::play::use_item::remove_hand_on_interaction;
 use pumpkin_data::block_properties::BlockProperties;
 
 impl JavaClient {
@@ -34,6 +35,13 @@ impl JavaClient {
         let Ok(hand) = Hand::from_packet_id(use_item_on.hand.0) else {
             return Err(BlockPlacingError::InvalidHand);
         };
+
+        if remove_hand_on_interaction(player, server, hand) {
+            let world = player.world();
+            self.sync_block_state_to_client(&world, position);
+            self.sync_block_state_to_client(&world, position.offset(face.to_offset()));
+            return Ok(());
+        }
 
         if player.gamemode.load() == GameMode::Spectator {
             let entity = &player.get_entity();
@@ -156,9 +164,16 @@ impl JavaClient {
             return Ok(());
         }
 
-        let item_result = server
-            .item_registry
-            .use_on_block(&mut item, player, position, face, cursor_pos, block, server);
+        let item_result = server.item_registry.use_on_block_with_hand(
+            &mut item,
+            player,
+            position,
+            face,
+            cursor_pos,
+            block,
+            Some(hand),
+            server,
+        );
 
         if should_try_block_placement(&item_result) {
             // Check if the item is a block, because not every item can be placed :D

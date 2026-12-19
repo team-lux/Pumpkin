@@ -59,6 +59,7 @@ pub mod screen_handler;
 pub mod slot;
 pub mod smithing_table_screen_handler;
 pub mod stonecutter_screen_handler;
+mod storage_identity;
 pub mod sync_handler;
 pub mod viewer;
 pub mod window_property;

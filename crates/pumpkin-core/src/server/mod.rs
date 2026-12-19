@@ -7,7 +7,8 @@ use crate::data::player_server::ServerPlayerData;
 use crate::entity::NBTStorage;
 use crate::entity::player::CustomScoreboard;
 use crate::entity::player::simulated_player::SimulatedPlayer;
-use crate::item::potion::{BannedPotionRemoval, PotionContents};
+use crate::item::carried::{CarriedItemRemoval, remove_matching_carried_items};
+use crate::item::potion::PotionContents;
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
 #[cfg(target_os = "linux")]
@@ -15,10 +16,19 @@ use crate::net::management::local_events::{
     LocalChatBridge, LocalConsoleCommandBridge, LocalEventBridge, LocalPlayerSnapshotBridge,
 };
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
-use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
 use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
+use crate::plugin::{
+    DenyActions, DenyRule, DenyRuleLease, DenyRuleOwnerId, DenyRuleReadGuard,
+    DenyRuleRegistrationError, DenyRuleRegistrationId, DenyRuleRegistry, EntitySpawnDenyRule,
+    EntitySpawnDenyRuleLease, EntitySpawnDenyRuleOwnerId, EntitySpawnDenyRuleRegistrationError,
+    EntitySpawnDenyRuleRegistrationId, EntitySpawnDenyRuleRegistry, EntitySpawnSources,
+    PluginManager, RemoveOnInteractionRule, RemoveOnInteractionRuleLease,
+    RemoveOnInteractionRuleOwnerId, RemoveOnInteractionRuleReadGuard,
+    RemoveOnInteractionRuleRegistrationError, RemoveOnInteractionRuleRegistrationId,
+    RemoveOnInteractionRuleRegistry, login_cleanup_match_in_dimension,
+};
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
 use crate::world::custom_bossbar::CustomBossbars;
@@ -32,6 +42,7 @@ use connection_cache::{CachedBranding, CachedStatus};
 use key_store::KeyStore;
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_data::dimension::Dimension;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_util::permission::PermissionManager;
 use pumpkin_util::text::color::NamedColor;
 use pumpkin_world::generation::generator::GeneratorInit;
@@ -100,6 +111,26 @@ pub struct Server {
 
     /// Plugin manager
     pub plugin_manager: Arc<PluginManager>,
+
+    /// Declarative item deny rules registered by plugins. Consulted for Java
+    /// item use at entry and after `PlayerItemConsumeEvent`, for the potion-only
+    /// post-interact, active-drink, throw, and water-to-mud routes, for direct
+    /// player pickup, for Java crafting outputs, for Java login carried-item
+    /// cleanup, and for brewing stand outputs in each dimension a rule's scope
+    /// includes (default rules are Overworld-only).
+    deny_rules: DenyRuleRegistry,
+
+    /// Declarative entity spawn deny rules registered by plugins. All five
+    /// source labels are enforced, at the paired-breeding, natural structure
+    /// worldgen, zombie villager curing, player spawn-egg, and dispenser
+    /// spawn-egg entry points.
+    entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry,
+
+    /// Declarative remove-on-interaction rules registered by plugins. Covered
+    /// Java packet interaction routes consult them in the player's current
+    /// dimension for rules whose dimension scope includes that dimension; rules
+    /// constructed without an explicit scope remain Overworld-only.
+    remove_on_interaction_rules: RemoveOnInteractionRuleRegistry,
 
     /// Permission manager for the server.
     pub permission_manager: Arc<PermissionManager>,
@@ -209,7 +240,7 @@ pub struct Server {
     local_console_command_bridge: std::sync::Mutex<Option<LocalConsoleCommandBridge>>,
 }
 
-const fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
+const fn merge_carried_item_removal(total: &mut CarriedItemRemoval, next: CarriedItemRemoval) {
     total.removed += next.removed;
     total.retained_with_item_data += next.retained_with_item_data;
     total.retained_uninspectable += next.retained_uninspectable;
@@ -217,21 +248,24 @@ const fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: Bann
     total.unscanned |= next.unscanned;
 }
 
-/// Removes prohibited potion variants from a player's carried stacks: the main
-/// inventory, armor, off-hand, and containers nested inside them. Ender chest
-/// contents are deliberately excluded.
-fn remove_banned_potions_from_carried(player: &Player) -> BannedPotionRemoval {
-    let mut total = BannedPotionRemoval::default();
+/// Applies `clean` to each carried stack: the main inventory, armor, off-hand,
+/// and containers nested inside them. Ender chest contents are deliberately
+/// excluded.
+fn clean_carried_items(
+    player: &Player,
+    mut clean: impl FnMut(&mut ItemStack) -> CarriedItemRemoval,
+) -> CarriedItemRemoval {
+    let mut total = CarriedItemRemoval::default();
 
     {
         let mut inventory = player
             .inventory
-            .main_inventory
+            .main_inventory()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stack in inventory.iter_mut() {
-            let outcome = PotionContents::remove_banned_potions(stack);
-            merge_banned_potion_removal(&mut total, outcome);
+            let outcome = clean(stack);
+            merge_carried_item_removal(&mut total, outcome);
         }
     }
 
@@ -241,13 +275,31 @@ fn remove_banned_potions_from_carried(player: &Player) -> BannedPotionRemoval {
             .entity_equipment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for stack in equipment.equipment.values_mut() {
-            let outcome = PotionContents::remove_banned_potions(stack);
-            merge_banned_potion_removal(&mut total, outcome);
+        for stack in equipment.values_mut() {
+            let outcome = clean(stack);
+            merge_carried_item_removal(&mut total, outcome);
         }
     }
 
     total
+}
+
+/// Removes prohibited potion variants from a player's carried stacks.
+fn remove_banned_potions_from_carried(player: &Player) -> CarriedItemRemoval {
+    clean_carried_items(player, |stack| PotionContents::remove_banned_potions(stack))
+}
+
+/// Removes carried stacks matching registered login-cleanup deny rules.
+fn remove_declarative_login_cleanup_from_carried(
+    player: &Player,
+    rules: &DenyRuleReadGuard<'_>,
+    dimension: &Dimension,
+) -> CarriedItemRemoval {
+    clean_carried_items(player, |stack| {
+        remove_matching_carried_items(stack, |stack| {
+            login_cleanup_match_in_dimension(rules, stack, dimension)
+        })
+    })
 }
 
 impl Server {
@@ -427,6 +479,9 @@ impl Server {
             telemetry_sessions: crate::telemetry::TelemetrySessionTracker::default(),
             data: vanilla_data,
             plugin_manager: Arc::new(PluginManager::new(plugin_loaders)),
+            deny_rules: DenyRuleRegistry::default(),
+            entity_spawn_deny_rules: EntitySpawnDenyRuleRegistry::default(),
+            remove_on_interaction_rules: RemoveOnInteractionRuleRegistry::default(),
             permission_manager,
             container_id: 0.into(),
             recipe_manager: Arc::new(recipe::RecipeManager::new()),
@@ -968,6 +1023,23 @@ impl Server {
                     "Prohibited potion login cleanup for {} did not complete; prohibited potions may remain in the carried inventory.",
                     player.gameprofile.name
                 );
+            }
+        }
+
+        if crate::plugin::java_in_scope(&player) {
+            let world = player.world();
+            let dimension = &world.dimension;
+            let rules = self.deny_rules_read();
+            if rules.has_action_in_dimension(DenyActions::LOGIN_CLEANUP, dimension) {
+                let outcome =
+                    remove_declarative_login_cleanup_from_carried(&player, &rules, dimension);
+                drop(rules);
+                if !outcome.is_complete() {
+                    warn!(
+                        "Declarative login cleanup for {} did not complete; restricted items may remain in the carried inventory.",
+                        player.gameprofile.name
+                    );
+                }
             }
         }
 
@@ -1729,6 +1801,166 @@ impl Server {
     /// Notifies a joining player in chat if they are an operator and a Pumpkin update is available.
     pub fn notify_update_if_op(&self, player: &Player) {
         crate::update_checker::notify_update_if_op(self, player);
+    }
+
+    /// Registers one declarative item deny rule for `owner`.
+    ///
+    /// The rule is in memory only and is removed when the returned lease drops
+    /// or when the server is dropped. Only the Java entry and post-consume item
+    /// use guards, the potion-only post-interact, active-drink, throw, and
+    /// water-to-mud guards, the direct player pickup guard, the crafting output
+    /// guard, the brewing stand output guard, and the login carried-item cleanup
+    /// guard consult the registry. Those guards honor each rule's dimension
+    /// scope in the player's or world's current dimension.
+    pub fn register_deny_rule(
+        self: &Arc<Self>,
+        owner: DenyRuleOwnerId,
+        rule: DenyRule,
+    ) -> Result<DenyRuleLease, DenyRuleRegistrationError> {
+        let id = self.deny_rules.register(owner, rule)?;
+        Ok(DenyRuleLease::new(self, id))
+    }
+
+    /// Removes one deny rule registration. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_deny_rule(&self, id: DenyRuleRegistrationId) -> bool {
+        self.deny_rules.unregister(id)
+    }
+
+    /// Returns a stable read guard over the currently registered deny rules.
+    #[must_use]
+    pub(crate) fn deny_rules_read(&self) -> DenyRuleReadGuard<'_> {
+        self.deny_rules.read()
+    }
+
+    /// Returns whether any declarative deny rule is currently registered.
+    #[must_use]
+    pub(crate) fn has_deny_rules(&self) -> bool {
+        !self.deny_rules.is_empty()
+    }
+
+    /// Returns the union of declared action labels for an item key and optional
+    /// named vanilla base potion whose dimension scope includes the Overworld.
+    ///
+    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
+    /// matching registration; unknown or empty keys match nothing. A rule without
+    /// a base potion matches any base potion; a rule naming one matches only that
+    /// named vanilla potion id. The Java entry and post-consume item use
+    /// guards, the potion-only post-interact, active-drink, throw, and
+    /// water-to-mud guards, the direct player pickup guard, the crafting output
+    /// guard, the brewing stand output guard, and the login carried-item cleanup
+    /// guard consult the registry for their own actions in each dimension a
+    /// rule's scope includes. This method returns only the Overworld actions.
+    /// Other actions, routes, and dimensions are not enforced.
+    #[must_use]
+    pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
+        self.deny_rules.actions_for(item_key, base_potion_id)
+    }
+
+    /// Registers one declarative remove-on-interaction rule for `owner`.
+    ///
+    /// The rule is in memory only and is removed when the returned lease drops
+    /// or when the server is dropped. Covered Java packet interaction routes
+    /// consult the registry in the player's current dimension for rules whose
+    /// dimension scope includes that dimension; rules constructed without an
+    /// explicit scope remain Overworld-only.
+    pub fn register_remove_on_interaction_rule(
+        self: &Arc<Self>,
+        owner: RemoveOnInteractionRuleOwnerId,
+        rule: RemoveOnInteractionRule,
+    ) -> Result<RemoveOnInteractionRuleLease, RemoveOnInteractionRuleRegistrationError> {
+        let id = self.remove_on_interaction_rules.register(owner, rule)?;
+        Ok(RemoveOnInteractionRuleLease::new(self, id))
+    }
+
+    /// Removes one remove-on-interaction rule registration. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_remove_on_interaction_rule(
+        &self,
+        id: RemoveOnInteractionRuleRegistrationId,
+    ) -> bool {
+        self.remove_on_interaction_rules.unregister(id)
+    }
+
+    /// Returns whether any declarative remove-on-interaction rule is registered.
+    #[must_use]
+    pub fn has_remove_on_interaction_rules(&self) -> bool {
+        !self.remove_on_interaction_rules.is_empty()
+    }
+
+    /// Returns a stable read guard over the currently registered
+    /// remove-on-interaction rules.
+    #[must_use]
+    pub(crate) fn remove_on_interaction_rules_read(&self) -> RemoveOnInteractionRuleReadGuard<'_> {
+        self.remove_on_interaction_rules.read()
+    }
+
+    /// Registers one declarative entity spawn deny rule for `owner`.
+    ///
+    /// The rule is in memory only and is removed when the returned lease drops
+    /// or when the server is dropped. All five source labels are enforced, at
+    /// the paired-breeding and natural structure worldgen entry points, by the
+    /// zombie villager curing guard, all three player spawn-egg creation routes
+    /// (water/lava use, direct mob creation by block use, and entity use for
+    /// offspring), and dispenser spawn-egg dispensing; other spawn paths and
+    /// spawner or trial spawner configuration are not covered.
+    pub fn register_entity_spawn_deny_rule(
+        self: &Arc<Self>,
+        owner: EntitySpawnDenyRuleOwnerId,
+        rule: EntitySpawnDenyRule,
+    ) -> Result<EntitySpawnDenyRuleLease, EntitySpawnDenyRuleRegistrationError> {
+        let id = self.entity_spawn_deny_rules.register(owner, rule)?;
+        Ok(EntitySpawnDenyRuleLease::new(self, id))
+    }
+
+    /// Removes one entity spawn deny rule registration. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_entity_spawn_deny_rule(&self, id: EntitySpawnDenyRuleRegistrationId) -> bool {
+        self.entity_spawn_deny_rules.unregister(id)
+    }
+
+    /// Returns whether any declarative entity spawn deny rule is currently registered.
+    #[must_use]
+    pub fn has_entity_spawn_deny_rules(&self) -> bool {
+        !self.entity_spawn_deny_rules.is_empty()
+    }
+
+    /// Returns the union of declared spawn sources for an entity key and optional
+    /// vanilla dimension.
+    ///
+    /// `entity_key` accepts a plain or `minecraft:`-prefixed vanilla entity key;
+    /// unknown or empty keys match nothing. A rule without a dimension matches
+    /// any dimension; a rule naming one matches only that dimension. A missing
+    /// lookup dimension matches only unconstrained rules. Paired-breeding entry
+    /// points use it for `BREEDING`, natural structure worldgen entity spawning
+    /// queries it for `STRUCTURE_GENERATION` before creating the entity, the
+    /// zombie villager curing guard queries it for `CURING`, and the player
+    /// spawn-egg and dispenser spawn-egg guards pass the world's actual
+    /// dimension; other spawn paths do not consult it. This is a point-in-time
+    /// query: the registry read lock is released before returning, so no lock
+    /// is held across finalization, spawning, item decrement, effects,
+    /// equipment changes, or plugin callbacks.
+    #[must_use]
+    pub fn entity_spawn_deny_sources(
+        &self,
+        entity_key: &str,
+        dimension: Option<&Dimension>,
+    ) -> EntitySpawnSources {
+        self.entity_spawn_deny_rules
+            .sources_for(entity_key, dimension)
+    }
+
+    /// Returns the union of declared spawn sources for an entity key across all
+    /// dimension constraints.
+    ///
+    /// `entity_key` accepts a plain or `minecraft:`-prefixed vanilla entity key;
+    /// unknown or empty keys match nothing. This ignores dimension constraints;
+    /// spawn guards match the actual world dimension and use
+    /// [`Self::entity_spawn_deny_sources`]. This is a point-in-time query: the
+    /// registry lock is released before it returns.
+    #[must_use]
+    pub fn entity_spawn_deny_entity_sources(&self, entity_key: &str) -> EntitySpawnSources {
+        self.entity_spawn_deny_rules.entity_sources(entity_key)
     }
 
     /// Generates a new container id.

@@ -24,6 +24,8 @@ use tracing::{error, info, warn};
 
 pub mod api;
 pub mod cache;
+mod deny_rules;
+mod entity_spawn_deny_rules;
 pub mod loader;
 pub mod mailbox;
 /// Constants for plugin permissions.
@@ -32,8 +34,43 @@ pub mod mailbox;
 /// host features.
 pub mod permissions;
 mod reloading;
+mod remove_on_interaction_rules;
+mod rule_dimension_scope;
 mod unload;
 
+pub use deny_rules::{
+    DenyActions, DenyRule, DenyRuleError, DenyRuleLease, DenyRuleOwnerId,
+    DenyRuleRegistrationError, DenyRuleRegistrationId, MAX_DENY_RULE_ACTIONS,
+    MAX_DENY_RULE_ITEM_KEY_LEN, MAX_DENY_RULES, MAX_DENY_RULES_PER_STORE, login_cleanup_match,
+};
+pub(crate) use deny_rules::{
+    DenyRuleReadGuard, DenyRuleRegistry, java_in_scope, java_overworld_in_scope,
+    login_cleanup_match_in_dimension, potion_use_denied_in, use_denied_in,
+};
+pub use entity_spawn_deny_rules::{
+    EntitySpawnDenyRule, EntitySpawnDenyRuleError, EntitySpawnDenyRuleLease,
+    EntitySpawnDenyRuleOwnerId, EntitySpawnDenyRuleRegistrationError,
+    EntitySpawnDenyRuleRegistrationId, EntitySpawnSources,
+    MAX_ENTITY_SPAWN_DENY_RULE_DIMENSION_KEY_LEN, MAX_ENTITY_SPAWN_DENY_RULE_ENTITY_KEY_LEN,
+    MAX_ENTITY_SPAWN_DENY_RULE_SOURCES, MAX_ENTITY_SPAWN_DENY_RULES,
+    MAX_ENTITY_SPAWN_DENY_RULES_PER_STORE,
+};
+pub(crate) use entity_spawn_deny_rules::{
+    EntitySpawnDenyRuleRegistry, breeding_denied_in, entity_spawn_denied,
+};
+pub use remove_on_interaction_rules::{
+    MAX_REMOVE_ON_INTERACTION_RULE_ITEM_KEY_LEN, MAX_REMOVE_ON_INTERACTION_RULES,
+    MAX_REMOVE_ON_INTERACTION_RULES_PER_STORE, RemoveOnInteractionMatch, RemoveOnInteractionRule,
+    RemoveOnInteractionRuleError, RemoveOnInteractionRuleLease, RemoveOnInteractionRuleOwnerId,
+    RemoveOnInteractionRuleReadGuard, RemoveOnInteractionRuleRegistrationError,
+    RemoveOnInteractionRuleRegistrationId, RemoveOnInteractionRuleRegistry,
+    java_overworld_remove_on_interaction_match, java_overworld_remove_on_interaction_stack_in_slot,
+    java_overworld_remove_on_interaction_stack_in_slot_from_snapshot,
+    java_remove_on_interaction_match, java_remove_on_interaction_stack_in_slot,
+    java_remove_on_interaction_stack_in_slot_from_snapshot, remove_on_interaction_match_in,
+    remove_on_interaction_match_in_player_dimension,
+};
+pub use rule_dimension_scope::RuleDimensionScope;
 use unload::{UnloadGuard, release_library};
 
 use crate::{

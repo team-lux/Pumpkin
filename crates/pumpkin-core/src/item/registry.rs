@@ -7,6 +7,7 @@ use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -46,6 +47,18 @@ impl ItemRegistry {
         pitch: f32,
         hand: Hand,
     ) {
+        self.on_use_with_rotation_with_snapshot(stack, player, yaw, pitch, hand, None);
+    }
+
+    pub fn on_use_with_rotation_with_snapshot(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        yaw: f32,
+        pitch: f32,
+        hand: Hand,
+        snapshot: Option<&SlotSnapshot>,
+    ) {
         let item = stack.item;
         let cooldown = stack.get_use_cooldown();
         let cooldown_group = cooldown
@@ -57,25 +70,25 @@ impl ItemRegistry {
         }
 
         if let Some(pumpkin_item) = self.get_pumpkin_item(item.id) {
-            pumpkin_item.normal_use_with_hand(item, player, yaw, pitch, hand);
+            pumpkin_item.normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         } else if stack
             .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
             .is_some()
         {
             crate::item::items::spear::SpearItem
-                .normal_use_with_hand(item, player, yaw, pitch, hand);
+                .normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         } else if stack
             .get_data_component::<pumpkin_data::data_component_impl::InstrumentImpl>()
             .is_some()
         {
             crate::item::items::goat_horn::GoatHornItem
-                .normal_use_with_hand(item, player, yaw, pitch, hand);
+                .normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         } else if stack
             .get_data_component::<pumpkin_data::data_component_impl::RecipesImpl>()
             .is_some()
         {
             crate::item::items::knowledge_book::KnowledgeBookItem
-                .normal_use_with_hand(item, player, yaw, pitch, hand);
+                .normal_use_with_hand_snapshot(item, player, yaw, pitch, hand, snapshot);
         }
 
         if let Some(cooldown) = cooldown
@@ -89,6 +102,17 @@ impl ItemRegistry {
     pub fn on_stopped_using(&self, stack: &ItemStack, player: &Player) {
         if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
             behaviour.on_stopped_using(stack, player);
+        }
+    }
+
+    pub fn on_stopped_using_with_generation(
+        &self,
+        stack: &ItemStack,
+        player: &Player,
+        active_generation: u64,
+    ) {
+        if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
+            behaviour.on_stopped_using_with_generation(stack, player, active_generation);
         }
     }
 
@@ -119,6 +143,36 @@ impl ItemRegistry {
         }
     }
 
+    pub fn on_use_tick_with_generation(
+        &self,
+        stack: &ItemStack,
+        user: &dyn crate::entity::EntityBase,
+        remaining_use_ticks: i32,
+        active_hand: Option<Hand>,
+        active_generation: u64,
+    ) {
+        if let Some(behaviour) = self.get_pumpkin_item(stack.item.id) {
+            behaviour.on_use_tick_with_generation(
+                stack,
+                user,
+                remaining_use_ticks,
+                active_hand,
+                active_generation,
+            );
+        } else if stack
+            .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
+            .is_some()
+        {
+            crate::item::items::spear::SpearItem.on_use_tick_with_generation(
+                stack,
+                user,
+                remaining_use_ticks,
+                active_hand,
+                active_generation,
+            );
+        }
+    }
+
     /// Returns the item's use duration in ticks, as defined by its registered behaviour.
     /// Returns `None` if the item has no registered behaviour or its duration is 0.
     #[must_use]
@@ -139,6 +193,23 @@ impl ItemRegistry {
         block: &Block,
         server: &Server,
     ) -> BlockActionResult {
+        self.use_on_block_with_hand(
+            stack, player, location, face, cursor_pos, block, None, server,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn use_on_block_with_hand(
+        &self,
+        stack: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        face: BlockDirection,
+        cursor_pos: Vector3<f32>,
+        block: &Block,
+        hand: Option<Hand>,
+        server: &Server,
+    ) -> BlockActionResult {
         let cooldown = stack.get_use_cooldown().cloned();
         let cooldown_group = cooldown
             .as_ref()
@@ -151,7 +222,9 @@ impl ItemRegistry {
 
         let pumpkin_item = self.get_pumpkin_item(stack.item.id);
         let result = if let Some(pumpkin_item) = pumpkin_item {
-            pumpkin_item.use_on_block(stack, player, location, face, cursor_pos, block, server)
+            pumpkin_item.use_on_block_with_hand(
+                stack, player, location, face, cursor_pos, block, hand, server,
+            )
         } else if let Some(bt) = stack
             .get_data_component::<pumpkin_data::data_component_impl::BlockTransformerImpl>()
             .map(|b| b.transformer.clone())

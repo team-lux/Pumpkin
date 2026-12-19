@@ -129,7 +129,7 @@ pub(crate) fn create_filled_result(
         let has_item = {
             let inv = player
                 .inventory
-                .main_inventory
+                .main_inventory()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inv.iter().any(|s| s.are_equal(&filled))

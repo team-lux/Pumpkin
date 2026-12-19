@@ -116,7 +116,8 @@ pub struct Server {
     /// Overworld item use at entry and after `PlayerItemConsumeEvent`, crafting
     /// outputs, direct pickup, and login carried-item cleanup, for the
     /// potion-only post-interact, active-drink, throw, and water-to-mud routes,
-    /// and for Overworld brewing stand outputs.
+    /// and for brewing stand outputs in each dimension a rule's scope includes
+    /// (default rules are Overworld-only).
     deny_rules: DenyRuleRegistry,
 
     /// Declarative entity spawn deny rules registered by plugins. All five
@@ -1798,8 +1799,9 @@ impl Server {
     /// or when the server is dropped. Only the Java Overworld entry and
     /// post-consume item use, crafting output, direct pickup, and login
     /// carried-item cleanup guards, the potion-only post-interact, active-drink,
-    /// throw, and water-to-mud guards, and the Overworld brewing stand output
-    /// guard consult the registry.
+    /// throw, and water-to-mud guards, and the brewing stand output guard
+    /// consult the registry. The brewing stand guard honors each rule's
+    /// dimension scope; the other guards remain Java Overworld-only.
     pub fn register_deny_rule(
         self: &Arc<Self>,
         owner: DenyRuleOwnerId,
@@ -1823,7 +1825,8 @@ impl Server {
     }
 
     /// Returns the union of declared action labels for every rule indexed by
-    /// `item_key`, across all base potion constraints.
+    /// `item_key`, across all base potion constraints, whose dimension scope
+    /// includes the Overworld.
     #[must_use]
     pub(crate) fn deny_rule_item_actions(&self, item_key: &str) -> DenyActions {
         self.deny_rules.item_actions(item_key)
@@ -1842,16 +1845,18 @@ impl Server {
     }
 
     /// Returns the union of declared action labels for an item key and optional
-    /// named vanilla base potion.
+    /// named vanilla base potion whose dimension scope includes the Overworld.
     ///
     /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
     /// matching registration; unknown or empty keys match nothing. A rule without
     /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id. Java Overworld entry and post-consume item use,
-    /// crafting output, direct pickup, and login carried-item cleanup guards,
-    /// the potion-only post-interact, active-drink, throw, and water-to-mud
-    /// guards, and the Overworld brewing stand output guard consult this for
-    /// their own actions; other actions and item-use routes are not enforced.
+    /// named vanilla potion id. The Java Overworld entry and post-consume item
+    /// use, crafting output, direct pickup, and login carried-item cleanup
+    /// guards, the potion-only post-interact, active-drink, throw, and
+    /// water-to-mud guards, and the brewing stand output guard consult the
+    /// registry for their own actions. The brewing stand guard matches the
+    /// world's dimension; the other guards remain Java Overworld-only. Other
+    /// actions, routes, and dimensions are not enforced.
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)

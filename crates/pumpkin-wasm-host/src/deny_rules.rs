@@ -15,8 +15,9 @@
 //! spawning or decrementing, and for potion-specific water-to-mud use-on-block
 //! behavior after ordinary block interaction; `craft` on Java Overworld player
 //! crafting outputs, `player-pickup` on direct Java Overworld item pickup, `brew`
-//! on Overworld brewing stand outputs, and `login-cleanup` during Java Overworld
-//! login carried-item cleanup. Generic `use` is partial: for non-potion items,
+//! on brewing stand outputs in each dimension the rule's scope includes, and
+//! `login-cleanup` during Java Overworld login carried-item cleanup. Generic
+//! `use` is partial: for non-potion items,
 //! rule changes or hand mutations during `PlayerFishEvent` or
 //! `PlayerInteractEvent` are not rechecked before item use. Each action decision
 //! is evaluated at one point in time; a rule registered after that decision may
@@ -31,9 +32,11 @@
 //! `deny-rules-with-dimension-scope` interface in the opt-in
 //! `plugin-with-rule-dimension-scope` world accepts an explicit `overworld` or
 //! `all-dimensions` scope and shares this registry, owner, limits, and canonical
-//! handle; existing gameplay guards remain Java Overworld scoped and match
-//! rules whose dimension scope includes the Overworld, so no other dimension is
-//! enforced in this increment.
+//! handle. The brewing stand output guard honors that scope, so canonical and
+//! explicit `overworld` rules apply only in the Overworld while
+//! `all-dimensions` rules apply in every dimension; the other gameplay guards
+//! remain Java Overworld scoped and match rules whose dimension scope includes
+//! the Overworld.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,

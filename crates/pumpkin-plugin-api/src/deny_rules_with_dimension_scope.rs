@@ -20,10 +20,13 @@
 //! A scoped guest requires a host that provides the separate scoped interfaces;
 //! older hosts that only provide the canonical `plugin` world reject the opt-in
 //! world. This increment supports the opt-in world for Wasm guests only; native
-//! WIT guests stay on the canonical `plugin` world. Existing gameplay guards
-//! remain Java Overworld scoped and match rules whose dimension scope includes
-//! the Overworld, so an `all-dimensions` rule applies at those guards too, but
-//! no other dimension is enforced in this increment.
+//! WIT guests stay on the canonical `plugin` world. The brewing stand output
+//! guard honors the rule's dimension scope, so an `all-dimensions` rule applies
+//! in every dimension and an `overworld` rule applies only in the Overworld.
+//! Other gameplay guards remain Java Overworld scoped and match rules whose
+//! dimension scope includes the Overworld, so an `all-dimensions` rule also
+//! applies at those guards in the Overworld, but no other dimension is enforced
+//! there.
 
 pub use crate::wit::pumpkin::plugin::deny_rules_with_dimension_scope::{
     DenyRule, DenyRuleRegistration, RuleDimensionScope, register_rule,

@@ -9,7 +9,8 @@
 //! host resources, it also removes every rule that store left behind. Nothing
 //! here is persisted.
 //!
-//! [`DenyActions::BREW`] is enforced by the Overworld brewing stand output guard,
+//! [`DenyActions::BREW`] is enforced by the brewing stand output guard in each
+//! dimension the rule's scope includes (default rules are Overworld-only),
 //! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard,
 //! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
 //! cleanup, [`DenyActions::PLAYER_PICKUP`] by the Java Overworld direct player
@@ -37,10 +38,11 @@
 //! Each `USE` decision is evaluated at one point in time and drops the guard
 //! before side effects or plugin callbacks; a rule registered afterward may
 //! apply to a later check or the next action. No deny-rule read guard is held
-//! across plugin callbacks. Existing gameplay guards remain Java Overworld
-//! scoped and consult only rules whose dimension scope includes the Overworld;
-//! scope-aware registry helpers accept another explicit dimension for later
-//! routes.
+//! across plugin callbacks. The brewing stand output guard matches rules whose
+//! dimension scope includes the world's dimension; all other gameplay guards
+//! remain Java Overworld scoped and consult only rules whose dimension scope
+//! includes the Overworld. Scope-aware registry helpers accept another explicit
+//! dimension for routes that support it.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -71,7 +73,8 @@ pub const MAX_DENY_RULES: usize = 4096;
 bitflags! {
     /// Declarative action labels attached to a deny rule.
     ///
-    /// [`Self::BREW`] is enforced for Overworld brewing stand outputs,
+    /// [`Self::BREW`] is enforced for brewing stand outputs in each dimension
+    /// the rule's scope includes (default rules are Overworld-only),
     /// [`Self::CRAFT`] for Java Overworld player crafting outputs,
     /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
     /// Overworld at login, [`Self::PLAYER_PICKUP`] for direct Java Overworld
@@ -250,13 +253,14 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared item deny rules.
 ///
-/// The registry is in memory only. Only the Overworld brewing stand output guard,
-/// the Java Overworld player crafting output guard, direct Java Overworld player
-/// pickup, Java Overworld login carried-item cleanup, the Java Overworld
-/// entry/post-consume item-use guard, and the potion-only post-interact,
-/// active-drink, throw, and water-to-mud guards consult it; these guards match
-/// rules whose dimension scope includes the Overworld. Other action labels,
-/// item-use routes, and dimensions are not enforced.
+/// The registry is in memory only. The brewing stand output guard consults it in
+/// each dimension a rule's scope includes. The Java Overworld player crafting
+/// output guard, direct Java Overworld player pickup, Java Overworld login
+/// carried-item cleanup, the Java Overworld entry/post-consume item-use guard,
+/// and the potion-only post-interact, active-drink, throw, and water-to-mud
+/// guards remain Java Overworld scoped and match rules whose dimension scope
+/// includes the Overworld. Other action labels, item-use routes, and dimensions
+/// are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -533,20 +537,6 @@ impl DenyRuleReadGuard<'_> {
             }
         }
         actions
-    }
-
-    /// Returns the union of declared action labels matching the item and base
-    /// potion in the Overworld.
-    ///
-    /// `item_key` accepts a plain or `minecraft:`-prefixed vanilla item key,
-    /// matching registration; unknown or empty keys match nothing. A rule without
-    /// a base potion matches any base potion; a rule naming one matches only that
-    /// named vanilla potion id. Only rules whose dimension scope includes the
-    /// Overworld match; use [`Self::actions_for_in_dimension`] for another
-    /// explicit dimension.
-    #[must_use]
-    pub fn actions_for(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
-        self.actions_for_in_dimension(item_key, base_potion_id, &Dimension::OVERWORLD)
     }
 
     /// Returns the union of declared action labels matching the item, base

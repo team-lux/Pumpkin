@@ -10458,15 +10458,14 @@ impl InventoryPlayer for Player {
     }
 
     fn denies_crafted_item(&self, stack: &pumpkin_data::item_stack::ItemStack) -> bool {
+        if !crate::plugin::java_in_scope(self) {
+            return false;
+        }
         let Some(server) = self.world().server.upgrade() else {
             return false;
         };
-        crate::plugin::java_overworld_action_denied(
-            &server,
-            self,
-            stack,
-            crate::plugin::DenyActions::CRAFT,
-        )
+        let rules = server.deny_rules_read();
+        rules.java_action_denied(self, stack, crate::plugin::DenyActions::CRAFT)
     }
 
     fn with_crafted_item_allowed(
@@ -10474,7 +10473,7 @@ impl InventoryPlayer for Player {
         stack: &pumpkin_data::item_stack::ItemStack,
         action: &mut dyn FnMut(),
     ) -> bool {
-        if !crate::plugin::java_overworld_in_scope(self) {
+        if !crate::plugin::java_in_scope(self) {
             action();
             return true;
         }
@@ -10483,7 +10482,7 @@ impl InventoryPlayer for Player {
             return true;
         };
         let rules = server.deny_rules_read();
-        if rules.java_overworld_action_denied(self, stack, crate::plugin::DenyActions::CRAFT) {
+        if rules.java_action_denied(self, stack, crate::plugin::DenyActions::CRAFT) {
             return false;
         }
         action();

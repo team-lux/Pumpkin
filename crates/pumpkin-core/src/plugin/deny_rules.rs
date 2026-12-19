@@ -11,7 +11,8 @@
 //!
 //! [`DenyActions::BREW`] is enforced by the brewing stand output guard in each
 //! dimension the rule's scope includes (default rules are Overworld-only),
-//! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard,
+//! [`DenyActions::CRAFT`] for Java players in each dimension the rule's scope
+//! includes (default rules are Overworld-only) on player crafting outputs,
 //! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
 //! cleanup, [`DenyActions::PLAYER_PICKUP`] for Java players in each dimension
 //! the rule's scope includes (default rules are Overworld-only) on direct pickup
@@ -42,12 +43,12 @@
 //! and drops the guard before side effects or plugin callbacks; a rule registered
 //! afterward may apply to a later check or the next action. No deny-rule read
 //! guard is held across plugin callbacks. The brewing stand output guard, the
-//! `USE` item-use and potion-only guards, and the `PLAYER_PICKUP` direct pickup
-//! guard match rules whose dimension scope includes the world's or player's
-//! current dimension; the crafting output and login cleanup guards remain Java
-//! Overworld scoped and consult only rules whose dimension scope includes the
-//! Overworld. Scope-aware registry helpers accept another explicit dimension for
-//! routes that support it.
+//! `CRAFT` crafting output guard, the `USE` item-use and potion-only guards, and
+//! the `PLAYER_PICKUP` direct pickup guard match rules whose dimension scope
+//! includes the world's or player's current dimension; the login cleanup guard
+//! remains Java Overworld scoped and consults only rules whose dimension scope
+//! includes the Overworld. Scope-aware registry helpers accept another explicit
+//! dimension for routes that support it.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -80,7 +81,8 @@ bitflags! {
     ///
     /// [`Self::BREW`] is enforced for brewing stand outputs in each dimension
     /// the rule's scope includes (default rules are Overworld-only),
-    /// [`Self::CRAFT`] for Java Overworld player crafting outputs,
+    /// [`Self::CRAFT`] for Java players in each dimension the rule's scope
+    /// includes (default rules are Overworld-only) on crafting outputs,
     /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
     /// Overworld at login, [`Self::PLAYER_PICKUP`] for Java players in each
     /// dimension the rule's scope includes (default rules are Overworld-only) on
@@ -104,7 +106,9 @@ bitflags! {
         /// pickup of an item entity's top-level stack in each dimension the
         /// rule's scope includes (default rules are Overworld-only).
         const PLAYER_PICKUP = 1 << 1;
-        /// Crafting action label.
+        /// Crafting action label. Enforced for Java players on player crafting
+        /// outputs in each dimension the rule's scope includes (default rules
+        /// are Overworld-only).
         const CRAFT = 1 << 2;
         /// Brewing action label.
         const BREW = 1 << 3;
@@ -265,14 +269,14 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared item deny rules.
 ///
-/// The registry is in memory only. The brewing stand output guard, the
-/// entry/post-consume item-use guard together with its potion-only
-/// post-interact, active-drink, throw, and water-to-mud routes, and the direct
-/// player pickup guard consult it in each dimension a rule's scope includes for
-/// the player's or world's current dimension. The Java Overworld player crafting
-/// output guard and Java Overworld login carried-item cleanup remain Java
-/// Overworld scoped and match rules whose dimension scope includes the
-/// Overworld. Other action labels and item-use routes are not enforced.
+/// The registry is in memory only. The brewing stand output guard, the crafting
+/// output guard, the entry/post-consume item-use guard together with its
+/// potion-only post-interact, active-drink, throw, and water-to-mud routes, and
+/// the direct player pickup guard consult it in each dimension a rule's scope
+/// includes for the player's or world's current dimension. The Java Overworld
+/// login carried-item cleanup remains Java Overworld scoped and matches rules
+/// whose dimension scope includes the Overworld. Other action labels and
+/// item-use routes are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -500,27 +504,6 @@ impl DenyRuleReadGuard<'_> {
             .any(|entry| entry.actions.contains(action) && entry.dimension_scope.matches(dimension))
     }
 
-    /// Returns whether the held rules deny `action` for this Java Overworld
-    /// player and stack.
-    ///
-    /// Keep this guard alive across a callback-free transfer when the decision
-    /// and mutation must not be split; drop it before any plugin callback or
-    /// side effect. A `USE` decision is evaluated at one point in time and drops
-    /// the guard before its side effects. Only rules whose dimension scope
-    /// includes the Overworld match.
-    #[must_use]
-    pub fn java_overworld_action_denied(
-        &self,
-        player: &Player,
-        stack: &ItemStack,
-        action: DenyActions,
-    ) -> bool {
-        if stack.is_empty() || !java_overworld_in_scope(player) {
-            return false;
-        }
-        self.action_denied_in_dimension(stack, action, &Dimension::OVERWORLD)
-    }
-
     /// Returns whether the held rules deny `action` for this Java player and
     /// stack in the player's current world dimension.
     ///
@@ -715,26 +698,6 @@ pub fn java_overworld_in_scope(player: &Player) -> bool {
 #[must_use]
 pub fn java_in_scope(player: &Player) -> bool {
     matches!(player.client.as_ref(), ClientPlatform::Java(_))
-}
-
-/// Returns whether a registered rule denies `action` for this player and stack.
-///
-/// Only Java players in the Overworld and rules whose dimension scope includes
-/// the Overworld are in scope; Bedrock, simulated, other-dimension players, and
-/// rules scoped to other dimensions are never denied here. Empty stacks do not
-/// match. A rule without a base potion matches any contents; a rule naming a
-/// base potion matches only that effective named vanilla potion id.
-pub fn java_overworld_action_denied(
-    server: &Server,
-    player: &Player,
-    stack: &ItemStack,
-    action: DenyActions,
-) -> bool {
-    if stack.is_empty() || !java_overworld_in_scope(player) {
-        return false;
-    }
-    let rules = server.deny_rules_read();
-    rules.java_overworld_action_denied(player, stack, action)
 }
 
 /// Returns whether a registered [`DenyActions::USE`] rule denies this stack's

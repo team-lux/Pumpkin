@@ -44,8 +44,8 @@ pub use deny_rules::{
     MAX_DENY_RULE_ITEM_KEY_LEN, MAX_DENY_RULES, MAX_DENY_RULES_PER_STORE, login_cleanup_match,
 };
 pub(crate) use deny_rules::{
-    DenyRuleReadGuard, DenyRuleRegistry, java_in_scope, java_overworld_action_denied,
-    java_overworld_in_scope, potion_use_denied_in, use_denied_in,
+    DenyRuleReadGuard, DenyRuleRegistry, java_in_scope, java_overworld_in_scope,
+    potion_use_denied_in, use_denied_in,
 };
 pub use entity_spawn_deny_rules::{
     EntitySpawnDenyRule, EntitySpawnDenyRuleError, EntitySpawnDenyRuleLease,

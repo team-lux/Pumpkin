@@ -249,8 +249,9 @@ pub trait InventoryPlayer: Send + Sync {
     /// Returns whether a declarative deny rule forbids this player from taking
     /// `stack` as a crafting output.
     ///
-    /// Default implementations never deny. Only the live Java player in the
-    /// Overworld consults registered plugin rules for the `CRAFT` action.
+    /// Default implementations never deny. Only a live Java player consults
+    /// registered plugin rules for the `CRAFT` action in the player's current
+    /// dimension; Bedrock and simulated players never match.
     fn denies_crafted_item(&self, _stack: &ItemStack) -> bool {
         false
     }

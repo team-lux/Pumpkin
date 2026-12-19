@@ -215,6 +215,7 @@ impl JavaClient {
                 Status::FinishedDigging => {
                     let location = player_action.position;
                     if !player.can_interact_with_block_at(&location, 1.0) {
+                        let _ = player.take_cancelled_creative_dig_start(location);
                         warn!(
                             "Player {0} tried to interact with block out of reach at {1}",
                             player.gameprofile.name, player_action.position

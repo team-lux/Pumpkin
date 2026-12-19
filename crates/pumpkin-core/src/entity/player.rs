@@ -8290,18 +8290,7 @@ impl NBTStorage for PlayerInventory {
 
         // Create inventory list with the correct capacity (inventory size)
         let mut items: Vec<NbtTag> = Vec::with_capacity(41);
-        {
-            let main_inv = self
-                .main_inventory
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (i, stack) in main_inv.iter().enumerate() {
-                if let Some(mut item_compound) = stack.to_nbt() {
-                    item_compound.put_byte("Slot", i as i8);
-                    items.push(NbtTag::Compound(item_compound));
-                }
-            }
-        }
+        self.write_main_slots(nbt, &mut items);
 
         let mut equipment_compound = NbtCompound::new();
         {
@@ -8350,13 +8339,10 @@ impl NBTStorage for PlayerInventory {
         // Read selected hotbar slot
         self.set_selected_slot(nbt.get_int("SelectedItemSlot").unwrap_or(0) as u8);
         // Process inventory list
-        let set_stack_sync = |slot: usize, stack: ItemStack| {
+        let mut main = std::array::from_fn(|_| ItemStack::EMPTY.clone());
+        let mut set_stack_sync = |slot: usize, stack: ItemStack| {
             if slot < Self::MAIN_SIZE {
-                let mut inv = self
-                    .main_inventory
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                inv[slot] = stack;
+                main[slot] = stack;
             } else if let Some(slot) = self.equipment_slots.get(&slot) {
                 self.entity_equipment
                     .lock()
@@ -8417,6 +8403,7 @@ impl NBTStorage for PlayerInventory {
                 set_stack_sync(36, item_stack);
             }
         }
+        self.load_main_slots(nbt, main);
     }
 }
 

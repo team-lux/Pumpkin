@@ -14,6 +14,7 @@ use crate::inventory::{Clearable, Inventory};
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_nbt::{NbtCompound, tag::NbtTag};
 use pumpkin_protocol::java::client::play::CSetPlayerInventory;
 use pumpkin_util::Hand;
 use rustc_hash::FxHashMap;
@@ -32,6 +33,8 @@ pub struct PlayerInventory {
     ///
     /// The first 9 slots (0-8) are the hotbar, the remaining 27 (9-35) are the main storage.
     pub main_inventory: RwLock<[ItemStack; Self::MAIN_SIZE]>,
+    // Lock after main_inventory. Keep undecodable entries intact across saves.
+    plugin_slots: Mutex<Option<NbtTag>>,
     /// Mapping of slot indices to equipment slot types.
     ///
     /// Used to identify which slots correspond to armor and off-hand equipment.
@@ -64,10 +67,129 @@ impl PlayerInventory {
     ) -> Self {
         Self {
             main_inventory: RwLock::new(std::array::from_fn(|_| ItemStack::EMPTY.clone())),
+            plugin_slots: Mutex::default(),
             equipment_slots,
             selected_slot: AtomicU8::new(0),
             entity_equipment,
         }
+    }
+
+    const PLUGIN_SLOTS: &str = "PumpkinPluginSlots";
+
+    pub fn load_main_slots(&self, nbt: &NbtCompound, items: [ItemStack; Self::MAIN_SIZE]) {
+        let mut main = self
+            .main_inventory
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *main = items;
+        *self
+            .plugin_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            nbt.get(Self::PLUGIN_SLOTS).cloned();
+    }
+
+    pub fn write_main_slots(&self, nbt: &mut NbtCompound, items: &mut Vec<NbtTag>) {
+        let main = self
+            .main_inventory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (i, stack) in main.iter().enumerate() {
+            if let Some(mut item) = stack.to_nbt() {
+                item.put_byte("Slot", i as i8);
+                items.push(NbtTag::Compound(item));
+            }
+        }
+        if let Some(slots) = self
+            .plugin_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            nbt.put(Self::PLUGIN_SLOTS, slots.clone());
+        }
+    }
+
+    /// None indicates unreadable data, not an empty slot.
+    #[must_use]
+    pub fn plugin_slot(&self, owner: &str, slot: u8) -> Option<ItemStack> {
+        let slots = self
+            .plugin_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = format!("{owner}:{slot}");
+        match slots.as_ref() {
+            None => Some(ItemStack::EMPTY.clone()),
+            Some(NbtTag::Compound(map)) => match map.get(&key) {
+                None => Some(ItemStack::EMPTY.clone()),
+                Some(NbtTag::Compound(item)) => {
+                    let stack = ItemStack::read_item_stack(item)?;
+                    (stack.to_nbt().as_ref() == Some(item)).then_some(stack)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Move a reviewed whole stack to an empty slot, under the same locks as saving.
+    #[must_use]
+    pub fn transfer_plugin_slot(
+        &self,
+        owner: &str,
+        slot: u8,
+        main_slot: usize,
+        deposit: bool,
+        expected: &ItemStack,
+    ) -> bool {
+        if expected.is_empty() || main_slot >= Self::MAIN_SIZE {
+            return false;
+        }
+        let Some(encoded) = expected.to_nbt() else {
+            return false;
+        };
+        let Some(decoded) = ItemStack::read_item_stack(&encoded) else {
+            return false;
+        };
+        if !expected.are_equal(&decoded) || decoded.to_nbt().as_ref() != Some(&encoded) {
+            return false;
+        }
+        let mut main = self
+            .main_inventory
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slots = self
+            .plugin_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = format!("{owner}:{slot}");
+        if deposit {
+            if !main[main_slot].are_equal(expected)
+                || main[main_slot].to_nbt().as_ref() != Some(&encoded)
+            {
+                return false;
+            }
+            let NbtTag::Compound(map) =
+                slots.get_or_insert_with(|| NbtTag::Compound(NbtCompound::new()))
+            else {
+                return false;
+            };
+            if map.get(&key).is_some() {
+                return false;
+            }
+            map.put_compound(&key, encoded);
+            main[main_slot] = ItemStack::EMPTY.clone();
+        } else {
+            let Some(NbtTag::Compound(map)) = slots.as_mut() else {
+                return false;
+            };
+            if !main[main_slot].is_empty() || map.get_compound(&key) != Some(&encoded) {
+                return false;
+            }
+            map.child_tags.remove(key.as_str());
+            main[main_slot] = decoded;
+        }
+        true
     }
 
     /// Fast non-blocking count of an item across all main inventory slots.

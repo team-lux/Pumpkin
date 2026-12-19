@@ -430,7 +430,7 @@ impl ServerPlayerData {
                 if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
                     return false;
                 }
-                match (target, shared) {
+                let published = match (target, shared) {
                     (PluginSlot::Personal(..), None) => {
                         outcome = snapshot.save(&self.storage);
                         matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
@@ -444,7 +444,16 @@ impl ServerPlayerData {
                         published
                     }
                     _ => false,
+                };
+                // A published move must match recovery, but must not stay playable
+                // while durability is unknown. Close before releasing inventory locks.
+                if published
+                    && outcome.is_err()
+                    && let crate::net::ClientPlatform::Java(client) = player.client.as_ref()
+                {
+                    client.close();
                 }
+                published
             },
         );
         outcome.map(|()| moved)

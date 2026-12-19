@@ -39,9 +39,15 @@
 //! also cancel an active hand use only when that use is owned by the exact
 //! removed snapshot state (same storage slot, storage identity, mutation
 //! generation, and stack), leaving unrelated or newer active uses untouched.
-//! The helpers run no guest callback and perform no client synchronization;
-//! neither runs under a registry or inventory lock. Registration itself does not
-//! remove, scan, mutate, or cancel anything.
+//! A snapshot helper evaluates its caller predicate once on the snapshot's
+//! captured stack before taking the registry, active-use, or inventory locks,
+//! then resolves the registered-rule match and validates that same snapshot
+//! under lock; a predicate that changes the slot makes the CAS a
+//! [`SnapshotSlotRemoval::Conflict`] and removes nothing. Because the predicate
+//! runs before the registry read guard, rules it registers or removes are seen
+//! by that call's subsequent match. The helpers run no guest callback and
+//! perform no client synchronization under a registry, active-use, or inventory
+//! lock. Registration itself does not remove, scan, mutate, or cancel anything.
 //!
 //! In this increment the Java writable-book edit/sign packet route consults the
 //! registry in the player's current dimension. It validates the packet's exact
@@ -693,10 +699,16 @@ pub fn java_remove_on_interaction_stack_in_slot(
 /// still matches that snapshot and a registered rule matches its stack.
 ///
 /// Scope and replacement semantics are the same as
-/// [`java_overworld_remove_on_interaction_stack_in_slot`]. The snapshot's
-/// storage identity, equipment mapping, mutation generation, and stack contents
-/// are verified under the same slot lock as the predicate and removal, so a
-/// stack that replaced the validated snapshot is reported as
+/// [`java_overworld_remove_on_interaction_stack_in_slot`]. The caller's
+/// `predicate` is evaluated once on `snapshot.stack()` before any registry,
+/// active-use, or inventory lock is taken; an empty snapshot stack skips it.
+/// It runs without those locks, so it may change the slot, which the subsequent
+/// snapshot CAS detects. The registered-rule match and snapshot CAS use that
+/// same snapshot and run after the predicate returns, so rules the predicate
+/// registers or removes are seen by that match. The snapshot's storage
+/// identity, equipment mapping, mutation generation, and stack contents are
+/// verified under the same slot lock as the rule match and removal, so a stack
+/// that replaced the validated snapshot is reported as
 /// [`SnapshotSlotRemoval::Conflict`] and left untouched instead of being
 /// deleted. `NotMatched` means the slot still matched the snapshot but the
 /// predicate or registry rejected it; `Removed` carries the discarded stack.
@@ -723,13 +735,14 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
     if !java_overworld_in_scope(player) {
         return SnapshotSlotRemoval::NotMatched;
     }
+    let predicate_matches = !snapshot.stack().is_empty() && predicate(snapshot.stack());
     let (result, cleared) = {
         let rules = server.remove_on_interaction_rules_read();
         player.living_entity.remove_slot_and_cancel_active_use(
             &player.inventory,
             snapshot,
             |stack| {
-                predicate(stack)
+                predicate_matches
                     && remove_on_interaction_match_in(&rules, player, stack)
                         == RemoveOnInteractionMatch::Match
             },
@@ -751,9 +764,15 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
 /// [`java_remove_on_interaction_stack_in_slot`]: only Java players and rules
 /// whose dimension scope includes the player's current dimension match, while
 /// Bedrock and simulated players and other scopes are left unchanged. The
-/// snapshot's storage identity, equipment mapping, mutation generation, and
-/// stack contents are verified under the same slot lock as the predicate and
-/// removal, so a stack that replaced the validated snapshot is reported as
+/// caller's `predicate` is evaluated once on `snapshot.stack()` before any
+/// registry, active-use, or inventory lock is taken; an empty snapshot stack
+/// skips it. It runs without those locks, so it may change the slot, which the
+/// subsequent snapshot CAS detects. The registered-rule match and snapshot CAS
+/// use that same snapshot and run after the predicate returns, so rules the
+/// predicate registers or removes are seen by that match. The snapshot's
+/// storage identity, equipment mapping, mutation generation, and stack contents
+/// are verified under the same slot lock as the rule match and removal, so a
+/// stack that replaced the validated snapshot is reported as
 /// [`SnapshotSlotRemoval::Conflict`] and left untouched instead of being
 /// deleted. `NotMatched` means the slot still matched the snapshot but the
 /// predicate or registry rejected it; `Removed` carries the discarded stack.
@@ -776,13 +795,14 @@ pub fn java_remove_on_interaction_stack_in_slot_from_snapshot(
     if !java_in_scope(player) {
         return SnapshotSlotRemoval::NotMatched;
     }
+    let predicate_matches = !snapshot.stack().is_empty() && predicate(snapshot.stack());
     let (result, cleared) = {
         let rules = server.remove_on_interaction_rules_read();
         player.living_entity.remove_slot_and_cancel_active_use(
             &player.inventory,
             snapshot,
             |stack| {
-                predicate(stack)
+                predicate_matches
                     && remove_on_interaction_match_in_player_dimension(&rules, player, stack)
                         == RemoveOnInteractionMatch::Match
             },

@@ -3,6 +3,7 @@ use super::*;
 use crate::item::potion::PotionContents;
 use crate::plugin::{potion_use_denied_in, use_denied_in};
 use pumpkin_inventory::Inventory;
+use pumpkin_inventory::player::player_inventory::SlotSnapshot;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 impl JavaClient {
@@ -25,11 +26,16 @@ impl JavaClient {
         }
         self.update_sequence(use_item.sequence.0);
 
-        let mut item_in_hand = inventory.get_stack_in_hand(hand);
+        let hand_snapshot = inventory.snapshot_hand(hand);
+        let hand_slot = hand_snapshot.as_ref().map(SlotSnapshot::slot);
+        let mut item_in_hand = hand_snapshot.as_ref().map_or_else(
+            || inventory.get_stack_in_hand(hand),
+            |snapshot| snapshot.stack().clone(),
+        );
 
         // Deny before the active hand, statistics, events, and effects run, so a
         // prohibited item is never used by a Java player.
-        if Self::deny_banned_potion_use(player, hand, &item_in_hand, server) {
+        if Self::deny_banned_potion_use(player, hand, hand_slot, &item_in_hand, server) {
             return;
         }
         let denied = {
@@ -37,7 +43,11 @@ impl JavaClient {
             use_denied_in(&rules, player, &item_in_hand)
         };
         if denied {
-            force_hand_slot(player, hand);
+            if let Some(slot) = hand_slot {
+                force_inventory_slot(player, slot);
+            } else {
+                force_hand_slot(player, hand);
+            }
             return;
         }
 
@@ -56,7 +66,7 @@ impl JavaClient {
         // captured stack is denied instead of recorded.
         if server.advanced_config.restrictions.deny_banned_potion_use {
             let current_in_hand = inventory.get_stack_in_hand(hand);
-            if Self::deny_banned_potion_use(player, hand, &current_in_hand, server) {
+            if Self::deny_banned_potion_use(player, hand, hand_slot, &current_in_hand, server) {
                 return;
             }
         }
@@ -69,7 +79,11 @@ impl JavaClient {
             )
         };
         if item_denied || current_denied {
-            force_hand_slot(player, hand);
+            if let Some(slot) = hand_slot {
+                force_inventory_slot(player, slot);
+            } else {
+                force_hand_slot(player, hand);
+            }
             return;
         }
 
@@ -112,7 +126,12 @@ impl JavaClient {
         } else {
             player.rotation()
         };
-        Self::prepare_hand_item_for_use(player, hand, &mut item_in_hand);
+        let prepared_generation = Self::prepare_hand_item_for_use(
+            player,
+            hand,
+            hand_snapshot.as_ref(),
+            &mut item_in_hand,
+        );
 
         if !Self::should_continue_use_after_fish_event(server, player, hand, item_for_use) {
             return;
@@ -133,8 +152,18 @@ impl JavaClient {
                     false
                 };
                 if denied {
-                    player.living_entity.clear_active_hand();
-                    force_hand_slot(player, hand);
+                    if let Some(generation) = prepared_generation {
+                        player
+                            .living_entity
+                            .clear_active_hand_if_generation(generation);
+                    } else {
+                        player.living_entity.clear_active_hand();
+                    }
+                    if let Some(slot) = hand_slot {
+                        force_inventory_slot(player, slot);
+                    } else {
+                        force_hand_slot(player, hand);
+                    }
                     return;
                 }
                 server
@@ -152,6 +181,7 @@ impl JavaClient {
     fn deny_banned_potion_use(
         player: &Arc<Player>,
         hand: Hand,
+        hand_slot: Option<usize>,
         stack: &ItemStack,
         server: &Arc<Server>,
     ) -> bool {
@@ -162,20 +192,30 @@ impl JavaClient {
         }
 
         if stack.item.id == Item::SPLASH_POTION.id || stack.item.id == Item::LINGERING_POTION.id {
-            force_hand_slot(player, hand);
+            if let Some(slot) = hand_slot {
+                force_inventory_slot(player, slot);
+            } else {
+                force_hand_slot(player, hand);
+            }
         }
         true
     }
 
-    fn prepare_hand_item_for_use(player: &Arc<Player>, hand: Hand, held: &mut ItemStack) {
+    fn prepare_hand_item_for_use(
+        player: &Arc<Player>,
+        hand: Hand,
+        hand_snapshot: Option<&SlotSnapshot>,
+        held: &mut ItemStack,
+    ) -> Option<u64> {
         let inventory = player.inventory();
+        let mut active_generation = None;
 
         let group = held
             .get_use_cooldown()
             .and_then(|c| c.cooldown_group.clone())
             .unwrap_or_else(|| held.item.registry_key.to_string());
         if player.is_on_cooldown(&group) {
-            return;
+            return None;
         }
 
         if held.get_data_component::<ConsumableImpl>().is_some()
@@ -185,18 +225,23 @@ impl JavaClient {
                 .is_some()
         {
             // If its food we want to make sure we can actually consume it
-            if let Some(food) = held.get_data_component::<FoodImpl>() {
-                if player.can_eat(food.can_always_eat) {
+            let can_use = held
+                .get_data_component::<FoodImpl>()
+                .is_none_or(|food| player.can_eat(food.can_always_eat));
+            if can_use {
+                if let Some(snapshot) = hand_snapshot {
+                    active_generation = Some(player.start_active_hand_from_snapshot(
+                        hand,
+                        snapshot,
+                        held.get_max_use_time(),
+                    ));
+                } else {
                     player.living_entity.set_active_hand(
                         hand,
                         held.clone(),
                         held.get_max_use_time(),
                     );
                 }
-            } else {
-                player
-                    .living_entity
-                    .set_active_hand(hand, held.clone(), held.get_max_use_time());
             }
         }
         let equipment_slot = held
@@ -223,7 +268,7 @@ impl JavaClient {
             if (current_equipped.has_prevent_armor_change() && gamemode != GameMode::Creative)
                 || current_equipped.are_items_and_components_equal(held)
             {
-                return;
+                return active_generation;
             }
 
             let equipped = if held.item_count <= 1 {
@@ -258,6 +303,7 @@ impl JavaClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .send_content_updates();
         }
+        active_generation
     }
 
     fn should_continue_use_after_fish_event(

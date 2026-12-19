@@ -311,7 +311,8 @@ use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockState, Enchantment, screen::WindowType, tag, translation};
 use pumpkin_inventory::mount_screen_handler::MountScreenHandler;
 use pumpkin_inventory::player::{
-    player_inventory::PlayerInventory, player_screen_handler::PlayerScreenHandler,
+    player_inventory::{PlayerInventory, SlotSnapshot},
+    player_screen_handler::PlayerScreenHandler,
 };
 use pumpkin_inventory::screen_handler::{
     ClickType, InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenHandlerFactory,
@@ -2368,6 +2369,7 @@ impl Player {
         let Some(slot_index) = self.inventory.equipment_slot_index(slot) else {
             return false;
         };
+        let previous_snapshot = self.inventory.snapshot_slot(slot_index);
 
         let mut stack = self.inventory.get_slot(slot_index);
         let original_item = stack.item;
@@ -2382,6 +2384,10 @@ impl Player {
 
         if let Some((result, updated_stack)) = updated {
             self.inventory.set_slot(slot_index, updated_stack.clone());
+            if let Some(previous) = previous_snapshot.as_ref() {
+                self.living_entity
+                    .refresh_active_use_source_after_slot_change(self, previous, &updated_stack);
+            }
             if result == DamageResult::Broken {
                 self.increment_stat(
                     statistics::StatisticCategory::Broken,
@@ -5834,6 +5840,24 @@ impl Player {
             .load()
             .squared_magnitude(self.eye_position())
             < d * d
+    }
+
+    /// Starts an active hand use bound to the exact source slot snapshot for a
+    /// Java player. Other platforms keep the legacy unversioned active use.
+    pub(crate) fn start_active_hand_from_snapshot(
+        &self,
+        hand: Hand,
+        snapshot: &SlotSnapshot,
+        duration: i32,
+    ) -> u64 {
+        let source = matches!(self.client.as_ref(), ClientPlatform::Java(_))
+            .then(|| crate::entity::living::ActiveUseSource::PlayerSlot(snapshot.clone()));
+        self.living_entity.set_active_hand_with_source(
+            hand,
+            snapshot.stack().clone(),
+            duration,
+            source,
+        )
     }
 
     pub fn update_bedrock_shield_sneaking(&self) {

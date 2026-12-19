@@ -32,7 +32,10 @@ impl ItemBehaviour for GoatHornItem {
         _pitch: f32,
         hand: Hand,
     ) {
-        let stack = player.inventory().get_stack_in_hand(hand);
+        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
+            return;
+        };
+        let stack = snapshot.stack();
         let Some(instrument) = stack
             .get_data_component::<InstrumentImpl>()
             .and_then(|inst| Instrument::from_name(&inst.instrument))
@@ -64,7 +67,7 @@ impl ItemBehaviour for GoatHornItem {
             return;
         }
 
-        player.living_entity.set_active_hand(hand, stack, duration);
+        player.start_active_hand_from_snapshot(hand, &snapshot, duration);
         world.play_sound_raw(
             instrument.sound() as u16,
             SoundCategory::Records,

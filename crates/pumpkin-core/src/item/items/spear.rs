@@ -55,14 +55,14 @@ impl ItemBehaviour for SpearItem {
             return;
         }
 
-        let inventory = player.inventory();
-        let stack = inventory.get_stack_in_hand(hand);
-        let sound = stack
+        let Some(snapshot) = player.inventory().snapshot_hand(hand) else {
+            return;
+        };
+        let sound = snapshot
+            .stack()
             .get_data_component::<KineticWeaponImpl>()
             .and_then(|weapon| weapon.sound.clone());
-        player
-            .living_entity
-            .set_active_hand(hand, stack, Self::USE_DURATION);
+        player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
         if let Some(sound) = sound {
             player.world().play_sound_event_expect(
                 player,

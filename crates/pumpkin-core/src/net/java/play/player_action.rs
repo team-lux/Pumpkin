@@ -278,17 +278,26 @@ impl JavaClient {
                     player.drop_held_item(true);
                 }
                 Status::ReleaseItemInUse => {
-                    let item_in_use = player
-                        .living_entity
-                        .item_in_use
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    if let Some(stack) = item_in_use {
-                        server.item_registry.on_stopped_using(&stack, player);
+                    match player.living_entity.active_use_for_release(player) {
+                        Some((generation, Some(stack), _)) => {
+                            server.item_registry.on_stopped_using(&stack, player);
+                            player
+                                .living_entity
+                                .clear_active_hand_if_generation(generation);
+                        }
+                        Some((generation, None, slot)) => {
+                            if player
+                                .living_entity
+                                .clear_active_hand_if_generation(generation)
+                                && let Some(slot) = slot
+                            {
+                                crate::net::java::play::use_item::force_inventory_slot(
+                                    player, slot,
+                                );
+                            }
+                        }
+                        None => player.living_entity.clear_active_hand(),
                     }
-
-                    player.living_entity.clear_active_hand();
                 }
                 Status::CancelUseItem => {
                     player.living_entity.clear_active_hand();

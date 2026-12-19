@@ -20,10 +20,13 @@
 //! concurrent selected-slot change cannot redirect the removal to another slot.
 //! It inspects and removes the slot atomically under the appropriate inventory
 //! lock. A matched slot is replaced with an empty stack, discarding all stack
-//! data including bundle contents; no other slot is touched. The helper runs no
-//! guest callback and performs no client synchronization; neither runs under its
-//! registry or inventory lock. Registration itself does not remove, scan,
-//! mutate, or cancel anything.
+//! data including bundle contents; no other slot is touched. The snapshot
+//! helper also cancels an active hand use only when that use is owned by the
+//! exact removed snapshot state (same storage slot, storage identity, mutation
+//! generation, and stack), leaving unrelated or newer active uses untouched.
+//! The helper runs no guest callback and performs no client synchronization;
+//! neither runs under its registry or inventory lock. Registration itself does
+//! not remove, scan, mutate, or cancel anything.
 //!
 //! In this increment the Java Overworld writable-book edit/sign packet route
 //! consults the registry. It validates the packet's exact source slot (hotbar or
@@ -43,6 +46,18 @@
 //! change cannot be committed over. Other interaction routes (item/block use,
 //! entity interact and attack, digging, swings, inventory UI actions, dropping,
 //! pickup, crafting, and signs) are not covered by this increment.
+//!
+//! Active-use coverage in this increment: Java player uses started from exact
+//! hand snapshots (consume/shield/kinetic item-use preparation and bow, shield,
+//! goat horn, spyglass, and spear item starts) are bound to that source slot
+//! snapshot and active-use generation. Durability changes to a bound source
+//! refresh the snapshot after the item-damage events return. Bundle extraction,
+//! crossbow loading, brush, and trident active uses still start through the
+//! legacy unversioned active-use path, so snapshot-validated removal does not
+//! cancel them and source-mutating item callbacks for them are uncovered.
+//! Guest callbacks already in flight during a tick, release, or completion can
+//! still finish the current item callback after a concurrent removal; no lock
+//! is held across a guest callback.
 //!
 //! Registration is synchronous and validates the complete rule before changing
 //! the registry: the item key must be a known vanilla item key of at most 128
@@ -484,8 +499,13 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
 /// [`SnapshotSlotRemoval::Conflict`] and left untouched instead of being
 /// deleted. `NotMatched` means the slot still matched the snapshot but the
 /// predicate or registry rejected it; `Removed` carries the discarded stack.
-/// No guest callback and no client synchronization runs under the registry or
-/// inventory lock; the caller must synchronize the exact slot afterwards.
+///
+/// On [`SnapshotSlotRemoval::Removed`], an active hand use is cancelled only
+/// when its versioned Java source is the exact removed snapshot state; a newer
+/// or different-slot active use is left untouched. Cancellation runs after the
+/// registry and inventory locks are released. No guest callback and no client
+/// synchronization runs under those locks or during cancellation; the caller
+/// must synchronize the exact slot afterwards.
 #[must_use]
 pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
     server: &Server,
@@ -496,10 +516,18 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
     if !java_overworld_in_scope(player) {
         return SnapshotSlotRemoval::NotMatched;
     }
-    let rules = server.remove_on_interaction_rules_read();
-    player.inventory.take_slot_if_snapshot(snapshot, |stack| {
-        predicate(stack)
-            && remove_on_interaction_match_in(&rules, player, stack)
-                == RemoveOnInteractionMatch::Match
-    })
+    let result = {
+        let rules = server.remove_on_interaction_rules_read();
+        player.inventory.take_slot_if_snapshot(snapshot, |stack| {
+            predicate(stack)
+                && remove_on_interaction_match_in(&rules, player, stack)
+                    == RemoveOnInteractionMatch::Match
+        })
+    };
+    if matches!(result, SnapshotSlotRemoval::Removed(_)) {
+        player
+            .living_entity
+            .cancel_active_use_for_slot_snapshot(snapshot);
+    }
+    result
 }

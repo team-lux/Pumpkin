@@ -22,10 +22,10 @@ impl ItemBehaviour for ShieldItem {
         _pitch: f32,
         hand: Hand,
     ) {
-        let stack = player.inventory.get_stack_in_hand(hand);
-        player
-            .living_entity
-            .set_active_hand(hand, stack, self.get_use_duration());
+        let Some(snapshot) = player.inventory.snapshot_hand(hand) else {
+            return;
+        };
+        player.start_active_hand_from_snapshot(hand, &snapshot, self.get_use_duration());
     }
 
     fn get_use_duration(&self) -> i32 {

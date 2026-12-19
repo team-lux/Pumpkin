@@ -273,7 +273,7 @@ impl MainInventoryWriteGuard<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum SlotSnapshotTarget {
     Main,
     Equipment(EquipmentSlot),
@@ -315,6 +315,22 @@ impl SlotSnapshot {
         self.slot
     }
 
+    /// Returns whether both snapshots identify the same storage slot.
+    #[must_use]
+    pub fn is_same_storage_slot(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && self.target == other.target
+            && self.storage_identity == other.storage_identity
+    }
+
+    /// Returns whether both snapshots identify the same exact slot state.
+    #[must_use]
+    pub fn is_same_slot_state(&self, other: &Self) -> bool {
+        self.is_same_storage_slot(other)
+            && self.generation == other.generation
+            && self.stack.are_equal(other.stack())
+    }
+
     /// Returns the stack in the slot when the snapshot was taken.
     #[must_use]
     pub const fn stack(&self) -> &ItemStack {
@@ -343,6 +359,7 @@ pub struct PlayerInventory {
     pub equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     /// The currently selected hotbar slot index (0-8).
     pub selected_slot: AtomicU8,
+    selection_lock: std::sync::Mutex<()>,
     /// The entity equipment storage for armor and off-hand items.
     ///
     /// This is separate from the main inventory and is rendered on the player model.
@@ -371,6 +388,7 @@ impl PlayerInventory {
             main_inventory: MainInventory::new(),
             equipment_slots,
             selected_slot: AtomicU8::new(0),
+            selection_lock: std::sync::Mutex::new(()),
             entity_equipment,
         }
     }
@@ -421,10 +439,66 @@ impl PlayerInventory {
         }
     }
 
-    /// Replaces a snapshot's exact slot only while it still belongs to the same
-    /// storage instance, its mutation generation is unchanged, and its stack
-    /// still equals the snapshot stack, returning whether the replacement was
-    /// committed.
+    /// Captures one hand's exact slot, stack, and mutation generation together.
+    ///
+    /// A right-hand snapshot holds the selection lock across reading
+    /// `selected_slot` and snapshotting that exact slot, so selecting another
+    /// hotbar slot cannot split the pair. A left-hand snapshot uses the fixed
+    /// off-hand slot.
+    #[must_use]
+    pub fn snapshot_hand(&self, hand: Hand) -> Option<SlotSnapshot> {
+        match hand {
+            Hand::Left => self.snapshot_slot(Self::OFF_HAND_SLOT),
+            Hand::Right => {
+                let _selection = self
+                    .selection_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let slot = self.selected_slot.load(Ordering::Relaxed) as usize;
+                self.snapshot_slot(slot)
+            }
+        }
+    }
+
+    /// Returns whether the exact slot of `snapshot` still belongs to the same
+    /// storage instance, has the same mutation generation, and holds the same
+    /// stack contents.
+    #[must_use]
+    pub fn slot_matches_snapshot(&self, snapshot: &SlotSnapshot) -> bool {
+        match &snapshot.target {
+            SlotSnapshotTarget::Main => {
+                if snapshot.slot >= Self::MAIN_SIZE {
+                    return false;
+                }
+                let inventory = self
+                    .main_inventory
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some((stack, generation)) = inventory.snapshot(snapshot.slot) else {
+                    return false;
+                };
+                self.main_inventory.identity() == snapshot.storage_identity
+                    && generation == snapshot.generation
+                    && stack.are_equal(snapshot.stack())
+            }
+            SlotSnapshotTarget::Equipment(equipment_slot) => {
+                if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
+                    return false;
+                }
+                let equipment = self
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                equipment.storage_identity() == snapshot.storage_identity
+                    && equipment.generation(equipment_slot) == snapshot.generation
+                    && equipment.get(equipment_slot).are_equal(snapshot.stack())
+            }
+        }
+    }
+
+    /// Replaces a snapshot's exact slot only while its storage identity,
+    /// generation, and stack still match, returning the post-commit snapshot
+    /// built under the same slot lock.
     ///
     /// The storage identity, generation, and stack equality are all compared
     /// under the target slot's existing lock as part of the replacement, so a
@@ -433,15 +507,15 @@ impl PlayerInventory {
     /// unchanged. A successful commit bumps that slot's generation once. This
     /// takes only the target slot's existing lock and runs no callbacks.
     #[must_use]
-    pub fn commit_slot_if_unchanged(
+    pub fn commit_slot_if_unchanged_with_snapshot(
         &self,
         snapshot: &SlotSnapshot,
         replacement: ItemStack,
-    ) -> bool {
+    ) -> Option<SlotSnapshot> {
         match &snapshot.target {
             SlotSnapshotTarget::Main => {
                 if snapshot.slot >= Self::MAIN_SIZE {
-                    return false;
+                    return None;
                 }
                 let mut inventory = self
                     .main_inventory
@@ -451,13 +525,27 @@ impl PlayerInventory {
                     || inventory.generation(snapshot.slot) != Some(snapshot.generation)
                     || !inventory[snapshot.slot].are_equal(snapshot.stack())
                 {
-                    return false;
+                    return None;
                 }
-                inventory.replace_if_generation(snapshot.slot, snapshot.generation, replacement)
+                if !inventory.replace_if_generation(
+                    snapshot.slot,
+                    snapshot.generation,
+                    replacement.clone(),
+                ) {
+                    return None;
+                }
+                let generation = inventory.generation(snapshot.slot)?;
+                Some(SlotSnapshot {
+                    slot: snapshot.slot,
+                    target: SlotSnapshotTarget::Main,
+                    storage_identity: self.main_inventory.identity(),
+                    stack: replacement,
+                    generation,
+                })
             }
             SlotSnapshotTarget::Equipment(equipment_slot) => {
                 if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
-                    return false;
+                    return None;
                 }
                 let mut equipment = self
                     .entity_equipment
@@ -466,15 +554,43 @@ impl PlayerInventory {
                 if equipment.storage_identity() != snapshot.storage_identity
                     || equipment.generation(equipment_slot) != snapshot.generation
                 {
-                    return false;
+                    return None;
                 }
                 let current = equipment.get(equipment_slot);
                 if !current.are_equal(snapshot.stack()) {
-                    return false;
+                    return None;
                 }
-                equipment.replace_if_generation(equipment_slot, snapshot.generation, replacement)
+                if !equipment.replace_if_generation(
+                    equipment_slot,
+                    snapshot.generation,
+                    replacement.clone(),
+                ) {
+                    return None;
+                }
+                let generation = equipment.generation(equipment_slot);
+                Some(SlotSnapshot {
+                    slot: snapshot.slot,
+                    target: SlotSnapshotTarget::Equipment(equipment_slot.clone()),
+                    storage_identity: snapshot.storage_identity,
+                    stack: replacement,
+                    generation,
+                })
             }
         }
+    }
+
+    /// Replaces a snapshot's exact slot only while it still belongs to the same
+    /// storage instance, its mutation generation is unchanged, and its stack
+    /// still equals the snapshot stack, returning whether the replacement was
+    /// committed.
+    #[must_use]
+    pub fn commit_slot_if_unchanged(
+        &self,
+        snapshot: &SlotSnapshot,
+        replacement: ItemStack,
+    ) -> bool {
+        self.commit_slot_if_unchanged_with_snapshot(snapshot, replacement)
+            .is_some()
     }
 
     /// Fast non-blocking count of an item across all main inventory slots.
@@ -1149,6 +1265,10 @@ impl PlayerInventory {
     /// Panics if the slot index is not a valid hotbar index.
     pub fn set_selected_slot(&self, slot: u8) {
         if Self::is_valid_hotbar_index(slot as usize) {
+            let _selection = self
+                .selection_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.selected_slot.store(slot, Ordering::Relaxed);
         }
     }

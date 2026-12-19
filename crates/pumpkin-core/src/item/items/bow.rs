@@ -39,13 +39,10 @@ impl ItemBehaviour for BowItem {
             return;
         }
 
-        // Get the held item stack
-        let stack = player.inventory.get_stack_in_hand(hand);
-
-        // Start the bow drawing animation
-        player
-            .living_entity
-            .set_active_hand(hand, stack, Self::USE_DURATION);
+        let Some(snapshot) = player.inventory.snapshot_hand(hand) else {
+            return;
+        };
+        player.start_active_hand_from_snapshot(hand, &snapshot, Self::USE_DURATION);
     }
 
     fn on_stopped_using(&self, stack: &ItemStack, player: &Player) {

@@ -3,7 +3,7 @@ use pumpkin_data::potion::Effect;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
 use pumpkin_inventory::build_equipment_slots;
-use pumpkin_inventory::player::player_inventory::PlayerInventory;
+use pumpkin_inventory::player::player_inventory::{PlayerInventory, SlotSnapshot};
 use pumpkin_protocol::bedrock::client::take_item_actor::CTakeItemActor;
 use pumpkin_protocol::bedrock::server::actor_event::{ActorEventID, SActorEvent};
 use pumpkin_protocol::codec::var_ulong::VarULong;
@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU64,
     Ordering::{Relaxed, SeqCst},
 };
 use tracing::warn;
@@ -76,6 +76,58 @@ struct LastHurtByMob {
     entity_id: i32,
 }
 
+/// Versioned source slot of the current active hand use.
+#[derive(Clone)]
+pub(crate) enum ActiveUseSource {
+    PlayerSlot(SlotSnapshot),
+}
+
+struct ActiveUseState {
+    // Bumped on every start/clear so an old generation never names a later use.
+    generation: u64,
+    source: Option<ActiveUseSource>,
+}
+
+struct ActiveUseSnapshot {
+    generation: u64,
+    item: ItemStack,
+    hand: Option<Hand>,
+    remaining_use_ticks: i32,
+    source: Option<ActiveUseSource>,
+}
+
+struct ClearedActiveUse {
+    generation: u64,
+    prev_item: Option<ItemStack>,
+}
+
+struct ExpiredActiveUse {
+    generation: u64,
+    item: ItemStack,
+    hand: Option<Hand>,
+    source: Option<ActiveUseSource>,
+}
+
+enum CompletionConsumption {
+    Mob(ItemStack),
+    PlayerExact {
+        item: ItemStack,
+        extras: Vec<ItemStack>,
+    },
+    PlayerExactFailed {
+        slot: usize,
+    },
+    PlayerLegacy {
+        item: ItemStack,
+        active_hand: Option<Hand>,
+    },
+}
+
+struct CompletionTransition {
+    cleared: ClearedActiveUse,
+    consumption: CompletionConsumption,
+}
+
 /// Represents a living entity within the game world.
 ///
 /// This struct encapsulates the core properties and behaviors of living entities, including players, mobs, and other creatures.
@@ -99,6 +151,10 @@ pub struct LivingEntity {
     pub item_use_time: AtomicI32,
     pub item_in_use: std::sync::Mutex<Option<ItemStack>>,
     pub active_hand: std::sync::Mutex<Option<Hand>>,
+    // Serializes transitions over the public active-use fields and owns their
+    // generation and Java player source.
+    active_use: std::sync::Mutex<ActiveUseState>,
+    active_meta_version: AtomicU64,
     pub recent_kinetic_enemies: std::sync::Mutex<FxHashMap<i32, i32>>,
     pub death_time: AtomicU8,
     /// Indicates whether the entity is dead. (`on_death` called)
@@ -532,6 +588,11 @@ impl LivingEntity {
             item_use_time: AtomicI32::new(0),
             item_in_use: std::sync::Mutex::new(None),
             active_hand: std::sync::Mutex::new(None),
+            active_use: std::sync::Mutex::new(ActiveUseState {
+                generation: 0,
+                source: None,
+            }),
+            active_meta_version: AtomicU64::new(0),
             recent_kinetic_enemies: std::sync::Mutex::new(FxHashMap::default()),
             livings_flags: AtomicU8::new(0),
             active_effects: std::sync::Mutex::new(FxHashMap::default()),
@@ -1135,40 +1196,197 @@ impl LivingEntity {
     }
 
     pub fn set_active_hand(&self, hand: Hand, stack: ItemStack, duration: i32) {
+        let _ = self.set_active_hand_with_source(hand, stack, duration, None);
+    }
+
+    pub(crate) fn set_active_hand_with_source(
+        &self,
+        hand: Hand,
+        stack: ItemStack,
+        duration: i32,
+        source: Option<ActiveUseSource>,
+    ) -> u64 {
         let is_blocking = stack.get_data_component::<BlocksAttacksImpl>().is_some();
-        self.cause_use_vibration(
-            &stack,
-            pumpkin_data::game_event::GameEvent::ItemInteractStart,
-        );
-        self.item_use_time.store(duration, Ordering::Relaxed);
-        *self
-            .item_in_use
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stack);
-        *self
-            .active_hand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hand);
-        self.recent_kinetic_enemies
+        let stack_for_vibration = stack.clone();
+        let generation = {
+            let mut state = self
+                .active_use
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let generation = Self::next_active_generation(&mut state);
+            state.source = source;
+            self.item_use_time.store(duration, Ordering::Relaxed);
+            *self
+                .item_in_use
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stack);
+            *self
+                .active_hand
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hand);
+            self.recent_kinetic_enemies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.write_living_flag_state(Self::USING_ITEM_FLAG, true);
+            self.write_living_flag_state(Self::OFF_HAND_ACTIVE_FLAG, hand == Hand::Left);
+            if is_blocking {
+                self.write_bedrock_blocking_state(true);
+            }
+            generation
+        };
+        if self.is_active_generation_current(generation) {
+            self.cause_use_vibration(
+                &stack_for_vibration,
+                pumpkin_data::game_event::GameEvent::ItemInteractStart,
+            );
+        }
+        self.send_bedrock_flags_meta_versioned();
+        if is_blocking {
+            self.send_bedrock_blocking_meta_versioned();
+        }
+        generation
+    }
+
+    fn next_active_generation(state: &mut ActiveUseState) -> u64 {
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .unwrap_or_else(|| -> u64 { std::process::abort() });
+        state.generation
+    }
+
+    fn is_active_generation_current(&self, generation: u64) -> bool {
+        self.active_use
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.set_living_flag(Self::USING_ITEM_FLAG, true);
-        self.set_living_flag(Self::OFF_HAND_ACTIVE_FLAG, hand == Hand::Left);
-        if is_blocking {
-            self.set_bedrock_blocking(true);
+            .generation
+            == generation
+    }
+
+    fn active_use_source_current(
+        caller: &dyn EntityBase,
+        source: &ActiveUseSource,
+        item: &ItemStack,
+    ) -> bool {
+        match source {
+            ActiveUseSource::PlayerSlot(snapshot) => {
+                snapshot.stack().are_equal(item)
+                    && caller
+                        .get_player()
+                        .is_some_and(|player| player.inventory.slot_matches_snapshot(snapshot))
+            }
         }
     }
 
-    fn set_living_flag(&self, flag: u8, value: bool) {
-        let index = flag;
-        let mut b = self.livings_flags.load(Ordering::Relaxed);
-        if value {
-            b |= index;
-        } else {
-            b &= !index;
+    fn active_use_snapshot(&self) -> Option<ActiveUseSnapshot> {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let item = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let hand = *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(ActiveUseSnapshot {
+            generation: state.generation,
+            item,
+            hand,
+            remaining_use_ticks: self.item_use_time.load(Ordering::Relaxed),
+            source: state.source.clone(),
+        })
+    }
+
+    /// Returns the active generation and, when its versioned Java source is
+    /// still the current hand slot state, the active stack for release
+    /// callbacks. `None` in the item slot means the source changed and only
+    /// the exact captured source slot should be resynchronized.
+    pub(crate) fn active_use_for_release(
+        &self,
+        player: &crate::entity::player::Player,
+    ) -> Option<(u64, Option<ItemStack>, Option<usize>)> {
+        let state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let item = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let mut source_slot = None;
+        let source_current = state.source.as_ref().is_none_or(|source| match source {
+            ActiveUseSource::PlayerSlot(snapshot) => {
+                source_slot = Some(snapshot.slot());
+                snapshot.stack().are_equal(&item)
+                    && player.inventory.slot_matches_snapshot(snapshot)
+            }
+        });
+        Some((
+            state.generation,
+            source_current.then_some(item),
+            source_slot,
+        ))
+    }
+
+    /// Refreshes the active Java source snapshot after an authorized durability
+    /// change of the exact source slot, so the slot's new generation remains
+    /// bound to the same active use.
+    pub(crate) fn refresh_active_use_source_after_slot_change(
+        &self,
+        player: &crate::entity::player::Player,
+        previous: &SlotSnapshot,
+        replacement: &ItemStack,
+    ) -> bool {
+        let mut state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(item) = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return false;
+        };
+        let Some(ActiveUseSource::PlayerSlot(active)) = state.source.as_ref() else {
+            return false;
+        };
+        if !active.is_same_slot_state(previous)
+            || !active.stack().are_equal(&item)
+            || !previous.stack().are_equal(&item)
+            || replacement.is_empty()
+        {
+            return false;
         }
-        self.livings_flags.store(b, Ordering::Relaxed);
+        let Some(new_snapshot) = player.inventory.snapshot_slot(previous.slot()) else {
+            return false;
+        };
+        if !new_snapshot.is_same_storage_slot(previous)
+            || !new_snapshot.stack().are_equal(replacement)
+        {
+            return false;
+        }
+        state.source = Some(ActiveUseSource::PlayerSlot(new_snapshot));
+        *self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replacement.clone());
+        true
+    }
+
+    fn write_living_flag_state(&self, flag: u8, value: bool) -> bool {
+        let b = if value {
+            self.livings_flags.fetch_or(flag, Ordering::Relaxed) | flag
+        } else {
+            self.livings_flags.fetch_and(!flag, Ordering::Relaxed) & !flag
+        };
 
         let bedrock_flag = if flag == Self::USING_ITEM_FLAG {
             Some(pumpkin_protocol::bedrock::client::set_actor_data::entity_data_flag::USING_ITEM)
@@ -1179,7 +1397,7 @@ impl LivingEntity {
         } else {
             None
         };
-        let bedrock_meta = bedrock_flag.map(|index| {
+        if let Some(index) = bedrock_flag {
             let mask = 1i64 << index;
             if value {
                 self.entity.bedrock_flags.fetch_or(mask, Ordering::Relaxed);
@@ -1188,7 +1406,16 @@ impl LivingEntity {
                     .bedrock_flags
                     .fetch_and(!mask, Ordering::Relaxed);
             }
+        }
+        self.entity
+            .set_synced_data(tracked_data::living_entity::DATA_LIVING_ENTITY_FLAGS, b);
+        self.active_meta_version.fetch_add(1, Ordering::AcqRel);
+        bedrock_flag.is_some()
+    }
 
+    fn send_bedrock_flags_meta_versioned(&self) {
+        loop {
+            let version = self.active_meta_version.load(Ordering::Acquire);
             let mut meta =
                 pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList::new();
             meta.set(
@@ -1197,17 +1424,14 @@ impl LivingEntity {
                     self.entity.bedrock_flags.load(Ordering::Relaxed),
                 ),
             );
-            meta
-        });
-
-        self.entity
-            .set_synced_data(tracked_data::living_entity::DATA_LIVING_ENTITY_FLAGS, b);
-        if let Some(bedrock_meta) = &bedrock_meta {
-            self.entity.send_bedrock_actor_data(bedrock_meta);
+            self.entity.send_bedrock_actor_data(&meta);
+            if self.active_meta_version.load(Ordering::Acquire) == version {
+                break;
+            }
         }
     }
 
-    pub fn set_bedrock_blocking(&self, blocking: bool) {
+    fn write_bedrock_blocking_state(&self, blocking: bool) {
         let flag = pumpkin_protocol::bedrock::client::set_actor_data::entity_data_flag::BLOCKING;
         let index = (flag - 64) as u8;
         let mask = 1i64 << index;
@@ -1220,42 +1444,323 @@ impl LivingEntity {
                 .bedrock_flags_two
                 .fetch_and(!mask, Ordering::Relaxed);
         }
+        self.active_meta_version.fetch_add(1, Ordering::AcqRel);
+    }
 
-        let mut meta =
-            pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList::new();
-        meta.set(
-            pumpkin_protocol::bedrock::client::set_actor_data::entity_data_key::FLAGS_TWO,
-            pumpkin_protocol::bedrock::client::set_actor_data::MetadataValue::Int64(
-                self.entity.bedrock_flags_two.load(Ordering::Relaxed),
-            ),
-        );
-        self.entity.send_bedrock_actor_data(&meta);
+    fn send_bedrock_blocking_meta_versioned(&self) {
+        loop {
+            let version = self.active_meta_version.load(Ordering::Acquire);
+            let mut meta =
+                pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList::new();
+            meta.set(
+                pumpkin_protocol::bedrock::client::set_actor_data::entity_data_key::FLAGS_TWO,
+                pumpkin_protocol::bedrock::client::set_actor_data::MetadataValue::Int64(
+                    self.entity.bedrock_flags_two.load(Ordering::Relaxed),
+                ),
+            );
+            self.entity.send_bedrock_actor_data(&meta);
+            if self.active_meta_version.load(Ordering::Acquire) == version {
+                break;
+            }
+        }
+    }
+
+    fn set_living_flag(&self, flag: u8, value: bool) {
+        if self.write_living_flag_state(flag, value) {
+            self.send_bedrock_flags_meta_versioned();
+        }
+    }
+
+    pub fn set_bedrock_blocking(&self, blocking: bool) {
+        self.write_bedrock_blocking_state(blocking);
+        self.send_bedrock_blocking_meta_versioned();
     }
 
     pub fn clear_active_hand(&self) {
+        if let Some(cleared) = self.clear_active_hand_transition(None) {
+            self.finish_cleared_active_use(&cleared);
+        }
+    }
+
+    pub(crate) fn clear_active_hand_if_generation(&self, generation: u64) -> bool {
+        self.clear_active_hand_transition(Some(generation))
+            .is_some_and(|cleared| {
+                self.finish_cleared_active_use(&cleared);
+                true
+            })
+    }
+
+    /// Clears the active use only while its versioned Java source is exactly
+    /// the slot state `snapshot` identifies.
+    ///
+    /// A different slot, a mutated stack version, or a newer active use is
+    /// left untouched. Side effects run after releasing the active-use lock.
+    pub(crate) fn cancel_active_use_for_slot_snapshot(&self, snapshot: &SlotSnapshot) -> bool {
+        let cleared = {
+            let mut state = self
+                .active_use
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let matches = matches!(
+                &state.source,
+                Some(ActiveUseSource::PlayerSlot(active))
+                    if active.is_same_slot_state(snapshot)
+            );
+            if !matches {
+                return false;
+            }
+            ClearedActiveUse {
+                prev_item: self.clear_active_use_state_locked(&mut state),
+                generation: state.generation,
+            }
+        };
+        self.finish_cleared_active_use(&cleared);
+        true
+    }
+
+    fn clear_active_hand_transition(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Option<ClearedActiveUse> {
+        let mut state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(expected) = expected_generation
+            && state.generation != expected
+        {
+            return None;
+        }
+        let prev_item = self.clear_active_use_state_locked(&mut state);
+        Some(ClearedActiveUse {
+            generation: state.generation,
+            prev_item,
+        })
+    }
+
+    fn clear_active_use_state_locked(&self, state: &mut ActiveUseState) -> Option<ItemStack> {
+        Self::next_active_generation(state);
+        state.source = None;
         let prev = self
             .item_in_use
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(ref stack) = prev {
+        *self
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.item_use_time.store(0, Ordering::Relaxed);
+        self.recent_kinetic_enemies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.write_living_flag_state(Self::USING_ITEM_FLAG, false);
+        self.write_bedrock_blocking_state(false);
+        prev
+    }
+
+    fn finish_cleared_active_use(&self, cleared: &ClearedActiveUse) {
+        let still_current = self.is_active_generation_current(cleared.generation);
+        if still_current && let Some(ref stack) = cleared.prev_item {
             self.cause_use_vibration(
                 stack,
                 pumpkin_data::game_event::GameEvent::ItemInteractFinish,
             );
         }
-        *self
-            .active_hand
+        self.send_bedrock_flags_meta_versioned();
+        self.send_bedrock_blocking_meta_versioned();
+    }
+
+    fn expire_active_use_timer(&self, expected_generation: u64) -> Option<ExpiredActiveUse> {
+        let state = self
+            .active_use
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.recent_kinetic_enemies
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != expected_generation {
+            return None;
+        }
+        let remaining = self.item_use_time.load(Ordering::Relaxed);
+        if remaining <= 0 {
+            return None;
+        }
+        let item = self
+            .item_in_use
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.item_use_time.store(0, Ordering::Relaxed);
+            .clone();
+        self.item_use_time.store(remaining - 1, Ordering::Relaxed);
+        if remaining > 1 {
+            return None;
+        }
+        item.map(|item| ExpiredActiveUse {
+            generation: state.generation,
+            item,
+            hand: *self
+                .active_hand
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            source: state.source.clone(),
+        })
+    }
 
-        self.set_living_flag(Self::USING_ITEM_FLAG, false);
-        self.set_bedrock_blocking(false);
+    fn complete_active_use_transition(
+        &self,
+        caller: &dyn EntityBase,
+        expired: &ExpiredActiveUse,
+    ) -> Option<CompletionTransition> {
+        let mut state = self
+            .active_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != expired.generation {
+            return None;
+        }
+        let item = self
+            .item_in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let consumption = match state.source.clone() {
+            Some(ActiveUseSource::PlayerSlot(snapshot)) => {
+                let mut consumption = CompletionConsumption::PlayerExactFailed {
+                    slot: snapshot.slot(),
+                };
+                if let Some(player) = caller.get_player()
+                    && snapshot.stack().are_equal(&item)
+                {
+                    let mut extras = Vec::new();
+                    let replacement = Self::apply_use_remainder(
+                        &item,
+                        snapshot.stack().clone(),
+                        player.gamemode.load() == GameMode::Creative,
+                        |extra| extras.push(extra),
+                    );
+                    if player
+                        .inventory
+                        .commit_slot_if_unchanged_with_snapshot(&snapshot, replacement)
+                        .is_some()
+                    {
+                        consumption = CompletionConsumption::PlayerExact { item, extras };
+                    }
+                }
+                consumption
+            }
+            None if caller.get_player().is_some() => {
+                let active_hand = *self
+                    .active_hand
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                CompletionConsumption::PlayerLegacy { item, active_hand }
+            }
+            None => CompletionConsumption::Mob(item),
+        };
+        let prev_item = self.clear_active_use_state_locked(&mut state);
+        Some(CompletionTransition {
+            cleared: ClearedActiveUse {
+                generation: state.generation,
+                prev_item,
+            },
+            consumption,
+        })
+    }
+
+    fn apply_completion_transition(
+        &self,
+        caller: &dyn EntityBase,
+        transition: CompletionTransition,
+    ) {
+        let CompletionTransition {
+            cleared,
+            consumption,
+        } = transition;
+        match consumption {
+            CompletionConsumption::Mob(item) => {
+                self.consume_food_and_effects(caller, &item);
+            }
+            CompletionConsumption::PlayerExactFailed { slot } => {
+                if let Some(player) = caller.get_player() {
+                    crate::net::java::play::use_item::force_inventory_slot(player, slot);
+                }
+            }
+            CompletionConsumption::PlayerExact { item, extras } => {
+                self.consume_food_and_effects(caller, &item);
+                if let Some(player) = caller.get_player() {
+                    player.trigger_advancement(
+                        crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
+                            item_id: format!("minecraft:{}", item.item.registry_key),
+                        },
+                    );
+                    for mut extra in extras {
+                        if !player.inventory.insert_stack_anywhere(&mut extra) && !extra.is_empty()
+                        {
+                            player.drop_item(extra);
+                        }
+                    }
+                    if let Some(cooldown) = item.get_use_cooldown() {
+                        let group = cooldown
+                            .cooldown_group
+                            .clone()
+                            .unwrap_or_else(|| item.item.registry_key.to_string());
+                        player.start_cooldown(group, (cooldown.seconds * 20.0) as i32);
+                    }
+                }
+            }
+            CompletionConsumption::PlayerLegacy { item, active_hand } => {
+                self.consume_food_and_effects(caller, &item);
+                if let Some(player) = caller.get_player() {
+                    player.trigger_advancement(
+                        crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
+                            item_id: format!("minecraft:{}", item.item.registry_key),
+                        },
+                    );
+                    let finish_using = |stack: ItemStack| {
+                        Self::apply_use_remainder(
+                            &item,
+                            stack,
+                            player.gamemode.load() == GameMode::Creative,
+                            |mut extra| {
+                                if !player.inventory.insert_stack_anywhere(&mut extra)
+                                    && !extra.is_empty()
+                                {
+                                    player.drop_item(extra);
+                                }
+                            },
+                        )
+                    };
+                    let mut handled = false;
+                    let held = player.inventory.held_item();
+                    if held.are_items_and_components_equal(&item) {
+                        player.inventory.set_held_item(finish_using(held));
+                        handled = true;
+                    }
+                    if !handled {
+                        let off_hand = player.inventory.off_hand_item();
+                        if off_hand.are_items_and_components_equal(&item) {
+                            player
+                                .inventory
+                                .set_stack_in_hand(Hand::Left, finish_using(off_hand));
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        let hand_to_modify = active_hand.unwrap_or(Hand::Right);
+                        let item_stack = self.get_stack_in_hand(caller, hand_to_modify);
+                        player
+                            .inventory
+                            .set_stack_in_hand(hand_to_modify, finish_using(item_stack));
+                    }
+                    if let Some(cooldown) = item.get_use_cooldown() {
+                        let group = cooldown
+                            .cooldown_group
+                            .clone()
+                            .unwrap_or_else(|| item.item.registry_key.to_string());
+                        player.start_cooldown(group, (cooldown.seconds * 20.0) as i32);
+                    }
+                }
+            }
+        }
+        self.finish_cleared_active_use(&cleared);
     }
 
     /// Returns the active hand when a registered `USE` rule denies the active
@@ -1264,20 +1769,16 @@ impl LivingEntity {
     /// Only a potion in the active item slot is cancellable; a denied potion
     /// merely held in the live hand must not cancel an unrelated active item.
     fn denied_active_potion_hand(
-        &self,
         caller: &dyn EntityBase,
         rules: &crate::plugin::DenyRuleReadGuard<'_>,
         item: &ItemStack,
+        active_hand: Option<Hand>,
     ) -> Option<Hand> {
         if !crate::item::potion::PotionContents::is_potion_item(item) {
             return None;
         }
         let player = caller.get_player()?;
-        let hand = (*self
-            .active_hand
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
-        .unwrap_or(Hand::Right);
+        let hand = active_hand.unwrap_or(Hand::Right);
         let live_stack = player.inventory().get_stack_in_hand(hand);
         (crate::plugin::potion_use_denied_in(rules, player, item)
             || crate::plugin::potion_use_denied_in(rules, player, &live_stack))
@@ -5213,153 +5714,92 @@ impl EntityBase for LivingEntity {
 
         self.tick_effects();
 
-        let remaining_use_ticks = self.item_use_time.load(Ordering::Relaxed);
-        if remaining_use_ticks > 0 {
-            let item_in_use = self
-                .item_in_use
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(item) = item_in_use.as_ref() {
+        let active_snapshot = self.active_use_snapshot();
+        if let Some(active) = active_snapshot.as_ref()
+            && active.remaining_use_ticks > 0
+        {
+            let source_slot = active.source.as_ref().map(|source| match source {
+                ActiveUseSource::PlayerSlot(snapshot) => snapshot.slot(),
+            });
+            let source_current = active
+                .source
+                .as_ref()
+                .is_none_or(|source| Self::active_use_source_current(caller, source, &active.item));
+            if source_current {
                 let denied_hand = {
-                    let rules = crate::item::potion::PotionContents::is_potion_item(item)
+                    let rules = crate::item::potion::PotionContents::is_potion_item(&active.item)
                         .then(|| server.deny_rules_read());
-                    rules
-                        .as_ref()
-                        .and_then(|rules| self.denied_active_potion_hand(caller, rules, item))
+                    rules.as_ref().and_then(|rules| {
+                        Self::denied_active_potion_hand(caller, rules, &active.item, active.hand)
+                    })
                 };
                 if let Some(hand) = denied_hand {
-                    self.clear_active_hand();
-                    if let Some(player) = caller.get_player() {
-                        crate::net::java::play::use_item::force_hand_slot(player, hand);
+                    if self.clear_active_hand_if_generation(active.generation)
+                        && let Some(player) = caller.get_player()
+                    {
+                        if let Some(slot) = source_slot {
+                            crate::net::java::play::use_item::force_inventory_slot(player, slot);
+                        } else {
+                            crate::net::java::play::use_item::force_hand_slot(player, hand);
+                        }
                     }
                 } else {
-                    server
-                        .item_registry
-                        .on_use_tick(item, caller, remaining_use_ticks);
+                    server.item_registry.on_use_tick(
+                        &active.item,
+                        caller,
+                        active.remaining_use_ticks,
+                    );
                 }
+            } else if self.clear_active_hand_if_generation(active.generation)
+                && let (Some(slot), Some(player)) = (source_slot, caller.get_player())
+            {
+                crate::net::java::play::use_item::force_inventory_slot(player, slot);
             }
         }
 
-        if caller.get_player().is_none() {
-            let remaining_use_ticks = self.item_use_time.load(Ordering::Relaxed);
-            if remaining_use_ticks > 0 {
-                let item_in_use = self
-                    .item_in_use
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(item) = item_in_use
-                    && item
-                        .get_data_component::<ConsumableImpl>()
-                        .is_some_and(|consumable| {
-                            consumable.should_emit_particles_and_sounds(remaining_use_ticks)
-                        })
-                {
-                    self.play_consume_sound(caller, &item);
-                }
-            }
+        if caller.get_player().is_none()
+            && let Some(active) = self.active_use_snapshot()
+            && active.remaining_use_ticks > 0
+            && active
+                .item
+                .get_data_component::<ConsumableImpl>()
+                .is_some_and(|consumable| {
+                    consumable.should_emit_particles_and_sounds(active.remaining_use_ticks)
+                })
+        {
+            self.play_consume_sound(caller, &active.item);
         }
 
         // Current active item
-        if self.item_use_time.load(Ordering::Relaxed) > 0
-            && self.item_use_time.fetch_sub(1, Ordering::Relaxed) <= 1
+        if let Some(active) = active_snapshot.as_ref()
+            && let Some(expired) = self.expire_active_use_timer(active.generation)
         {
-            let item_in_use = self
-                .item_in_use
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(item) = item_in_use.as_ref() {
-                // Evaluate the rule once for this completion decision. A rule
-                // registered after this point applies to the next action, and the
-                // guard is dropped before consumption can fire plugin callbacks.
-                let denied_hand = {
-                    let rules = crate::item::potion::PotionContents::is_potion_item(item)
-                        .then(|| server.deny_rules_read());
-                    rules
-                        .as_ref()
-                        .and_then(|rules| self.denied_active_potion_hand(caller, rules, item))
-                };
-                if let Some(hand) = denied_hand {
+            // Evaluate the rule once for this completion decision. A rule
+            // registered after this point applies to the next action, and the
+            // guard is dropped before consumption can fire plugin callbacks.
+            let denied_hand = {
+                let rules = crate::item::potion::PotionContents::is_potion_item(&expired.item)
+                    .then(|| server.deny_rules_read());
+                rules.as_ref().and_then(|rules| {
+                    Self::denied_active_potion_hand(caller, rules, &expired.item, expired.hand)
+                })
+            };
+            if let Some(hand) = denied_hand {
+                let source_slot = expired.source.as_ref().map(|source| match source {
+                    ActiveUseSource::PlayerSlot(snapshot) => snapshot.slot(),
+                });
+                if let Some(cleared) = self.clear_active_hand_transition(Some(expired.generation)) {
                     if let Some(player) = caller.get_player() {
-                        crate::net::java::play::use_item::force_hand_slot(player, hand);
-                    }
-                } else {
-                    // Consume item
-                    self.consume_food_and_effects(caller, item);
-
-                    if let Some(player) = caller.get_player() {
-                        player.trigger_advancement(
-                            crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
-                                item_id: format!("minecraft:{}", item.item.registry_key),
-                            },
-                        );
-
-                        // Vanilla `ItemStack.finishUsingItem`: consume one, then apply `use_remainder`.
-                        let finish_using = |stack: ItemStack| {
-                            Self::apply_use_remainder(
-                                item,
-                                stack,
-                                player.gamemode.load() == GameMode::Creative,
-                                |mut extra| {
-                                    if !player.inventory.insert_stack_anywhere(&mut extra)
-                                        && !extra.is_empty()
-                                    {
-                                        player.drop_item(extra);
-                                    }
-                                },
-                            )
-                        };
-
-                        // Prefer modifying the exact stack that matches the consumed item:
-                        // 1) selected hotbar (held_item)
-                        // 2) off-hand
-                        // 3) fallback to active_hand if the above didn't match
-                        let mut handled = false;
-
-                        // Check main hand (hotbar selected)
-                        let held = player.inventory.held_item();
-                        if held.are_items_and_components_equal(item) {
-                            player.inventory.set_held_item(finish_using(held));
-                            handled = true;
-                        }
-
-                        if !handled {
-                            // Check off-hand
-                            let off_hand = player.inventory.off_hand_item();
-                            if off_hand.are_items_and_components_equal(item) {
-                                player
-                                    .inventory
-                                    .set_stack_in_hand(Hand::Left, finish_using(off_hand));
-                                handled = true;
-                            }
-                        }
-
-                        if !handled {
-                            // Use stored active_hand (as a fallback)
-                            let active_hand = *self
-                                .active_hand
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let hand_to_modify = active_hand.unwrap_or(Hand::Right);
-                            let item_stack = self.get_stack_in_hand(caller, hand_to_modify);
-                            player
-                                .inventory
-                                .set_stack_in_hand(hand_to_modify, finish_using(item_stack));
-                        }
-
-                        if let Some(cooldown) = item.get_use_cooldown() {
-                            let group = cooldown
-                                .cooldown_group
-                                .clone()
-                                .unwrap_or_else(|| item.item.registry_key.to_string());
-                            player.start_cooldown(group, (cooldown.seconds * 20.0) as i32);
+                        if let Some(slot) = source_slot {
+                            crate::net::java::play::use_item::force_inventory_slot(player, slot);
+                        } else {
+                            crate::net::java::play::use_item::force_hand_slot(player, hand);
                         }
                     }
+                    self.finish_cleared_active_use(&cleared);
                 }
-
-                self.clear_active_hand();
+            } else if let Some(transition) = self.complete_active_use_transition(caller, &expired) {
+                self.apply_completion_transition(caller, transition);
             }
         }
 

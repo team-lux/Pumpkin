@@ -17,8 +17,9 @@
 //! packet route (right-click air/item use), the use-item-on packet route
 //! (right-click block use with the packet hand), the interact packet route
 //! (entity Interact/InteractAt with the packet hand, Attack with the selected
-//! main hand), the attack packet route (selected main hand), started digging
-//! (selected main hand), and spear jab (selected main hand). The writable-book
+//! main hand), the attack packet route (selected main hand), started and
+//! finished digging (selected main hand), and spear jab (selected main hand).
+//! The writable-book
 //! route validates the packet's exact source slot (hotbar or off-hand),
 //! snapshots that slot, and atomically removes only that validated snapshot's
 //! writable-book stack when a rule matches. Removal runs before firing the edit
@@ -33,8 +34,12 @@
 //! where the packet carries them, remove before their interaction callbacks,
 //! statistics, or effects, synchronize only that exact slot, and cancel the
 //! click; use-item-on also resynchronizes the clicked and adjacent blocks, and
-//! started digging resynchronizes the clicked block and acknowledges its
-//! sequence. Guards add no game-mode gate, so creative and spectator paths that
+//! started and finished digging resynchronize the clicked block, acknowledge the
+//! sequence, and clear active normal and delayed mining with stop break
+//! animations; finished digging validates its block, break speed, and mining
+//! rules, and the current target outside creative, before removal, so creative
+//! finished digging cannot break while holding a matched stack. Guards add no
+//! game-mode gate, so creative and spectator paths that
 //! reach the interaction are covered; existing spectator menu and camera paths
 //! are guarded before they run, while handlers that already return early for
 //! spectators before validation (attack packet and spear jab) keep that no-op.

@@ -33,6 +33,7 @@ impl JavaClient {
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
                     if remove_hand_on_interaction(player, server, Hand::Right) {
+                        player.cancel_mining();
                         self.sync_block_state_to_client(&world, position);
                         self.update_sequence(player_action.sequence.0);
                         return;
@@ -248,6 +249,13 @@ impl JavaClient {
                         || player.cannot_mine_block(Some(server), block, gamemode)
                     {
                         player.stop_mining();
+                        self.sync_block_state_to_client(&world, location);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
+
+                    if remove_hand_on_interaction(player, server, Hand::Right) {
+                        player.cancel_mining();
                         self.sync_block_state_to_client(&world, location);
                         self.update_sequence(player_action.sequence.0);
                         return;

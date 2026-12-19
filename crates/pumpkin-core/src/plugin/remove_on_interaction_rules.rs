@@ -57,8 +57,9 @@
 //! route (right-click air/item use), the use-item-on packet route (right-click
 //! block use with the packet hand), the interact packet route (Interact and
 //! InteractAt with the packet hand, Attack with the selected main hand), the
-//! attack packet route (selected main hand), the started-digging action
-//! (selected main hand), and the spear-jab action (selected main hand). The
+//! attack packet route (selected main hand), the started-digging and
+//! finished-digging actions (selected main hand), and the spear-jab action
+//! (selected main hand). The
 //! writable-book route validates the packet's exact source slot (hotbar or
 //! off-hand), snapshots that slot, and atomically removes only that validated
 //! snapshot's writable-book stack when a rule matches. Removal runs before
@@ -103,10 +104,16 @@
 //! removes before spectator camera handling, entity interact events, item use
 //! on the entity, and attacks. The attack route validates the target, reach,
 //! and invalid-target rules and removes before entity interact events and the
-//! attack. The started-digging route validates reach and removes before
-//! callbacks, statistics, and block breaking; on removal or conflict it
-//! resynchronizes the exact slot and clicked block and acknowledges the
-//! sequence. The spear-jab route removes before the jab effect and its swing.
+//! attack. The started-digging and finished-digging routes validate reach and
+//! remove before callbacks, statistics, and block breaking; finished digging
+//! also validates its block, break speed, and mining rules, and the current
+//! target outside creative, before removing, so creative finished-digging
+//! cannot break while holding a matched stack. On removal or conflict both
+//! resynchronize the exact slot and
+//! clicked block, acknowledge the sequence, and clear active normal and delayed
+//! mining while stopping their break animations, so a cancelled start cannot
+//! later complete. The spear-jab route removes before the jab effect and its
+//! swing.
 //! These guards add no game-mode gate, so creative and spectator paths that
 //! reach the interaction are covered; existing spectator menu and camera paths
 //! are guarded before they run, while handlers that already return early for

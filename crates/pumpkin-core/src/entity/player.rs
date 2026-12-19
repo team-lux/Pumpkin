@@ -4256,6 +4256,44 @@ impl Player {
         }
     }
 
+    /// Clears normal and delayed mining state and stops their break animations
+    /// without running plugin callbacks.
+    pub(crate) fn cancel_mining(&self) {
+        let was_mining = self.mining.swap(false, Ordering::Relaxed);
+        let was_delayed = self.has_delayed_destroy.swap(false, Ordering::Relaxed);
+        let stage = self.current_block_destroy_stage.swap(-1, Ordering::Relaxed);
+        self.current_block_breaking_speed
+            .store(0, Ordering::Relaxed);
+        if !was_mining && !was_delayed && stage < 0 {
+            return;
+        }
+        let mining_pos = *self
+            .mining_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delayed_pos = *self
+            .delayed_destroy_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = self.world();
+        let mut stopped = None;
+        if was_mining || stage >= 0 {
+            world.set_block_breaking(
+                &self.living_entity.entity,
+                mining_pos,
+                BlockBreakingProgress::Stop,
+            );
+            stopped = Some(mining_pos);
+        }
+        if was_delayed && stopped != Some(delayed_pos) {
+            world.set_block_breaking(
+                &self.living_entity.entity,
+                delayed_pos,
+                BlockBreakingProgress::Stop,
+            );
+        }
+    }
+
     pub fn jump(&self) {
         self.stats
             .lock()

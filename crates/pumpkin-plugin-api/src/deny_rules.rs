@@ -5,12 +5,14 @@
 //! ([`DenyAction`]). Rules are additive, in memory only, and indexed by item key
 //! and optional base potion. Registering a rule itself does not deny, remove,
 //! scan, or change anything. The host consults registered rules locally, with no
-//! guest callback, for five actions only: `Use` for Java Overworld players at
-//! right-click item-use entry and after `PlayerItemConsumeEvent` before item
-//! preparation, for any item type: entry checks the held stack, and the
-//! post-consume boundary checks captured and current hand stacks and resyncs the
-//! hand when denied. For the three vanilla potion item types (`potion`,
-//! `splash_potion`, `lingering_potion`), `Use` is also enforced at the
+//! guest callback, for five actions only: `Use` for Java players in each
+//! dimension the rule's dimension scope includes (rules registered through this
+//! interface default to Overworld-only) at right-click item-use entry and after
+//! `PlayerItemConsumeEvent` before item preparation, for any item type: entry
+//! checks the held stack, and the post-consume boundary checks captured and
+//! current hand stacks and resyncs the hand when denied. For the three vanilla
+//! potion item types (`potion`, `splash_potion`, `lingering_potion`), `Use` is
+//! also enforced in the same dimension scope at the
 //! post-`PlayerInteractEvent` boundary before item use (clearing the active hand
 //! and resyncing the hand), at active-use ticks and authoritative active-drink
 //! completion (cancelling and resyncing a denied active drink after a rule
@@ -32,10 +34,10 @@
 //! effects such as a writable book UI and edit-book packets are not covered.
 //! Pickup matches only the item entity's top-level stack and does not scan
 //! nested containers. Player-facing guards never cover Bedrock or simulated
-//! players or other dimensions. The `Brew` guard honors a rule's explicit
-//! dimension scope, including `all-dimensions`, while rules registered through
-//! this interface default to Overworld-only and the other guards remain Java
-//! Overworld-only.
+//! players. The `Use` and `Brew` guards honor a rule's explicit dimension scope,
+//! including `all-dimensions`, while rules registered through this interface
+//! default to Overworld-only and the `Craft`, `PlayerPickup`, and
+//! `LoginCleanup` guards remain Java Overworld-only.
 //! Each action decision is evaluated at one point in time; a rule registered
 //! after that decision may apply to a later check or the next action, and a read
 //! guard is not held across a plugin callback. The existing opt-in banned-potion

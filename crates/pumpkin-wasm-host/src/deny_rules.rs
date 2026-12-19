@@ -4,20 +4,23 @@
 //! rule is validated before the server registry changes, so a rejected call
 //! installs nothing. Registered rules are additive, in memory only, and the
 //! host consults them locally, with no guest callback, for five actions only:
-//! `use` for Java Overworld players at right-click item-use entry and after
-//! `PlayerItemConsumeEvent` before item preparation, for any item type: entry
-//! checks the held stack, and the post-consume boundary checks captured and
-//! current hand stacks and resyncs the hand when denied. For the three vanilla
-//! potion item types (`potion`, `splash_potion`, `lingering_potion`), `use` is
-//! also enforced at the post-`PlayerInteractEvent` boundary before item use
-//! (clearing the active hand and resyncing the hand), at active-use ticks and
-//! authoritative active-drink completion, on splash and lingering throws before
-//! spawning or decrementing, and for potion-specific water-to-mud use-on-block
-//! behavior after ordinary block interaction; `craft` on Java Overworld player
-//! crafting outputs, `player-pickup` on direct Java Overworld item pickup, `brew`
-//! on brewing stand outputs in each dimension the rule's scope includes, and
-//! `login-cleanup` during Java Overworld login carried-item cleanup. Generic
-//! `use` is partial: for non-potion items,
+//! `use` for Java players in each dimension the rule's dimension scope includes
+//! (canonical rules default to the Overworld scope) at right-click item-use
+//! entry and after `PlayerItemConsumeEvent` before item preparation, for any
+//! item type: entry checks the held stack, and the post-consume boundary checks
+//! captured and current hand stacks and resyncs the hand when denied. For the
+//! three vanilla potion item types (`potion`, `splash_potion`,
+//! `lingering_potion`), `use` is also enforced in the same dimension scope at
+//! the post-`PlayerInteractEvent` boundary before item use (clearing the active
+//! hand and resyncing the hand), at active-use ticks and authoritative
+//! active-drink completion, on splash and lingering throws before spawning or
+//! decrementing, and for potion-specific water-to-mud use-on-block behavior after
+//! ordinary block interaction; `craft` on Java Overworld player crafting
+//! outputs, `player-pickup` on direct Java Overworld item pickup, `brew` on
+//! brewing stand outputs in each dimension the rule's scope includes, and
+//! `login-cleanup` during Java Overworld login carried-item cleanup. `use` never
+//! runs for Bedrock or simulated players. Generic `use` is partial: for
+//! non-potion items,
 //! rule changes or hand mutations during `PlayerFishEvent` or
 //! `PlayerInteractEvent` are not rechecked before item use. Each action decision
 //! is evaluated at one point in time; a rule registered after that decision may
@@ -32,11 +35,11 @@
 //! `deny-rules-with-dimension-scope` interface in the opt-in
 //! `plugin-with-rule-dimension-scope` world accepts an explicit `overworld` or
 //! `all-dimensions` scope and shares this registry, owner, limits, and canonical
-//! handle. The brewing stand output guard honors that scope, so canonical and
-//! explicit `overworld` rules apply only in the Overworld while
+//! handle. The item-use and brewing stand output guards honor that scope, so
+//! canonical and explicit `overworld` rules apply only in the Overworld while
 //! `all-dimensions` rules apply in every dimension; the other gameplay guards
-//! remain Java Overworld scoped and match rules whose dimension scope includes
-//! the Overworld.
+//! (crafting outputs, direct pickup, and login cleanup) remain Java Overworld
+//! scoped and match rules whose dimension scope includes the Overworld.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,

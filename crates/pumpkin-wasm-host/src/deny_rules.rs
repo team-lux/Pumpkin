@@ -20,8 +20,10 @@
 //! Overworld scope); `craft` on Java player crafting outputs in each dimension
 //! the rule's scope includes (canonical rules default to the Overworld scope);
 //! `brew` on brewing stand outputs in each dimension the rule's scope includes;
-//! and `login-cleanup` during Java Overworld login carried-item cleanup. `use`,
-//! `player-pickup`, and `craft` never run for Bedrock or simulated players.
+//! and `login-cleanup` on Java player login carried-item cleanup in each
+//! dimension the rule's scope includes (canonical rules default to the Overworld
+//! scope). `use`, `player-pickup`, `craft`, and `login-cleanup` never run for
+//! Bedrock or simulated players.
 //! Generic `use` is partial: for non-potion items,
 //! rule changes or hand mutations during `PlayerFishEvent` or
 //! `PlayerInteractEvent` are not rechecked before item use. Each action decision
@@ -37,11 +39,10 @@
 //! `deny-rules-with-dimension-scope` interface in the opt-in
 //! `plugin-with-rule-dimension-scope` world accepts an explicit `overworld` or
 //! `all-dimensions` scope and shares this registry, owner, limits, and canonical
-//! handle. The item-use, crafting output, direct player pickup, and brewing
-//! stand output guards honor that scope, so canonical and explicit `overworld`
-//! rules apply only in the Overworld while `all-dimensions` rules apply in every
-//! dimension; the login cleanup guard remains Java Overworld scoped and matches
-//! rules whose dimension scope includes the Overworld.
+//! handle. The item-use, login carried-item cleanup, crafting output, direct
+//! player pickup, and brewing stand output guards honor that scope, so canonical
+//! and explicit `overworld` rules apply only in the Overworld while
+//! `all-dimensions` rules apply in every dimension.
 
 use pumpkin_core::plugin::{
     DenyActions, DenyRule, DenyRuleLease, MAX_DENY_RULE_ACTIONS, MAX_DENY_RULE_ITEM_KEY_LEN,

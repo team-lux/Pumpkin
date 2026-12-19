@@ -37,12 +37,14 @@ package pumpkin:plugin@0.2.0;
 ///   selection interactions. Right-click entry denial stops server-side item use
 ///   handling; client-local effects such as a writable book UI and edit-book
 ///   packets are not covered. It never runs for Bedrock or simulated players.
-/// - `login-cleanup` during Java player login carried-item cleanup in the
-///   Overworld. That cleanup covers the main inventory, armor, off-hand, and
-///   containers nested inside those stacks, excludes ender chests, preserves
-///   nonmatching stacks and embedded items, and reports incomplete scans. It never
-///   runs for Bedrock or simulated players or in other dimensions, and it does not
-///   scan inventories continuously.
+/// - `login-cleanup` on Java player login carried-item cleanup in each dimension
+///   the rule's scope includes. Canonical rules default to the Overworld scope;
+///   an explicit dimension scope registered through
+///   `deny-rules-with-dimension-scope` can apply in another dimension. That
+///   cleanup covers the main inventory, armor, off-hand, and containers nested
+///   inside those stacks, excludes ender chests, preserves nonmatching stacks and
+///   embedded items, and reports incomplete scans. It never runs for Bedrock or
+///   simulated players, and it does not scan inventories continuously.
 /// - `craft` on Java player crafting outputs in each dimension the rule's scope
 ///   includes. Canonical rules default to the Overworld scope; an explicit
 ///   dimension scope registered through `deny-rules-with-dimension-scope` can
@@ -59,10 +61,9 @@ package pumpkin:plugin@0.2.0;
 ///   containers. It never runs for Bedrock or simulated players, and it does not
 ///   continuously scan inventories.
 ///
-/// Only `use`, `craft`, `brew`, and `player-pickup` honor an explicit dimension
-/// scope outside the Overworld; the login cleanup guard remains Java
-/// Overworld-only and matches rules whose dimension scope includes the
-/// Overworld. Other action labels are data only.
+/// The `use`, `login-cleanup`, `craft`, `brew`, and `player-pickup` guards all
+/// honor an explicit dimension scope outside the Overworld. Other action labels
+/// are data only.
 /// Dispensers,
 /// creative slots, and routes such as continuous inventory scanning are not
 /// covered. The existing opt-in banned-potion login and brewing guards and the
@@ -115,7 +116,8 @@ interface deny-rules {
         /// Overworld scope.
         brew,
         /// Login carried-item cleanup action. Enforced for Java player login
-        /// carried-item cleanup in the Overworld.
+        /// carried-item cleanup in each dimension the rule's scope includes;
+        /// canonical rules default to the Overworld scope.
         login-cleanup,
     }
 
@@ -145,10 +147,10 @@ interface deny-rules {
     /// by the Java item-use guard for `use` (any item type at entry and after
     /// `PlayerItemConsumeEvent`, plus the potion-only post-interact, active-drink,
     /// throw, and water-to-mud routes), the crafting output guard for `craft`,
-    /// the brewing stand output guard for `brew`, and the direct Java player
-    /// pickup guard for `player-pickup` in each dimension its scope includes,
-    /// and by the Java Overworld login carried-item cleanup for `login-cleanup`;
-    /// other action labels and uncovered routes remain data only. Rules
-    /// registered here keep the Overworld-only default scope.
+    /// the brewing stand output guard for `brew`, the direct Java player pickup
+    /// guard for `player-pickup`, and the Java login carried-item cleanup guard
+    /// for `login-cleanup` in each dimension its scope includes; other action
+    /// labels and uncovered routes remain data only. Rules registered here keep
+    /// the Overworld-only default scope.
     register-rule: func(rule: deny-rule) -> result<deny-rule-registration, string>;
 }

@@ -21,18 +21,18 @@
 //! older hosts that only provide the canonical `plugin` world reject the opt-in
 //! world. This increment supports the opt-in world for Wasm guests only; native
 //! WIT guests stay on the canonical `plugin` world. The item-use, crafting
-//! output, direct player pickup, and brewing stand output guards honor the
-//! rule's dimension scope, so an `all-dimensions` rule applies in every
-//! dimension and an `overworld` rule applies only in the Overworld. The item-use
-//! guard includes the Java entry and post-consume checks and the potion-only
-//! post-interact, active-use, throw, and water-to-mud routes, and still excludes
-//! Bedrock and simulated players. The crafting output guard covers Java player
-//! crafting outputs and still excludes Bedrock and simulated players. The pickup
-//! guard covers direct Java player pickup of an item entity's top-level stack
-//! and still excludes Bedrock and simulated players. The login carried-item
-//! cleanup guard remains Java Overworld scoped and matches rules whose dimension
-//! scope includes the Overworld, so an `all-dimensions` rule also applies at
-//! that guard in the Overworld, but no other dimension is enforced there.
+//! output, direct player pickup, brewing stand output, and login carried-item
+//! cleanup guards honor the rule's dimension scope, so an `all-dimensions` rule
+//! applies in every dimension and an `overworld` rule applies only in the
+//! Overworld. The item-use guard includes the Java entry and post-consume checks
+//! and the potion-only post-interact, active-use, throw, and water-to-mud routes,
+//! and still excludes Bedrock and simulated players. The crafting output guard
+//! covers Java player crafting outputs and still excludes Bedrock and simulated
+//! players. The pickup guard covers direct Java player pickup of an item entity's
+//! top-level stack and still excludes Bedrock and simulated players. The login
+//! carried-item cleanup guard covers Java player login carried-item cleanup in
+//! the player's current dimension and still excludes Bedrock and simulated
+//! players.
 
 pub use crate::wit::pumpkin::plugin::deny_rules_with_dimension_scope::{
     DenyRule, DenyRuleRegistration, RuleDimensionScope, register_rule,

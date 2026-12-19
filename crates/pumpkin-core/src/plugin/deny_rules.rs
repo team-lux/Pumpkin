@@ -13,7 +13,8 @@
 //! dimension the rule's scope includes (default rules are Overworld-only),
 //! [`DenyActions::CRAFT`] for Java players in each dimension the rule's scope
 //! includes (default rules are Overworld-only) on player crafting outputs,
-//! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
+//! [`DenyActions::LOGIN_CLEANUP`] for Java players in each dimension the rule's
+//! scope includes (default rules are Overworld-only) during login carried-item
 //! cleanup, [`DenyActions::PLAYER_PICKUP`] for Java players in each dimension
 //! the rule's scope includes (default rules are Overworld-only) on direct pickup
 //! of an item entity's top-level stack, and [`DenyActions::USE`] for Java players
@@ -43,12 +44,11 @@
 //! and drops the guard before side effects or plugin callbacks; a rule registered
 //! afterward may apply to a later check or the next action. No deny-rule read
 //! guard is held across plugin callbacks. The brewing stand output guard, the
-//! `CRAFT` crafting output guard, the `USE` item-use and potion-only guards, and
-//! the `PLAYER_PICKUP` direct pickup guard match rules whose dimension scope
-//! includes the world's or player's current dimension; the login cleanup guard
-//! remains Java Overworld scoped and consults only rules whose dimension scope
-//! includes the Overworld. Scope-aware registry helpers accept another explicit
-//! dimension for routes that support it.
+//! `CRAFT` crafting output guard, the `USE` item-use and potion-only guards, the
+//! `PLAYER_PICKUP` direct pickup guard, and the login cleanup guard match rules
+//! whose dimension scope includes the world's or player's current dimension.
+//! Scope-aware registry helpers accept another explicit dimension for routes
+//! that support it.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -83,8 +83,9 @@ bitflags! {
     /// the rule's scope includes (default rules are Overworld-only),
     /// [`Self::CRAFT`] for Java players in each dimension the rule's scope
     /// includes (default rules are Overworld-only) on crafting outputs,
-    /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
-    /// Overworld at login, [`Self::PLAYER_PICKUP`] for Java players in each
+    /// [`Self::LOGIN_CLEANUP`] for Java players in each dimension the rule's
+    /// scope includes (default rules are Overworld-only) during login
+    /// carried-item cleanup, [`Self::PLAYER_PICKUP`] for Java players in each
     /// dimension the rule's scope includes (default rules are Overworld-only) on
     /// direct pickup of an item entity's top-level stack, and [`Self::USE`] for
     /// Java players in each dimension the rule's scope includes (default rules
@@ -112,7 +113,9 @@ bitflags! {
         const CRAFT = 1 << 2;
         /// Brewing action label.
         const BREW = 1 << 3;
-        /// Login carried-item cleanup action label.
+        /// Login carried-item cleanup action label. Enforced for Java players
+        /// at login during carried-item cleanup in each dimension the rule's
+        /// scope includes (default rules are Overworld-only).
         const LOGIN_CLEANUP = 1 << 4;
     }
 }
@@ -271,12 +274,10 @@ struct Inner {
 ///
 /// The registry is in memory only. The brewing stand output guard, the crafting
 /// output guard, the entry/post-consume item-use guard together with its
-/// potion-only post-interact, active-drink, throw, and water-to-mud routes, and
-/// the direct player pickup guard consult it in each dimension a rule's scope
-/// includes for the player's or world's current dimension. The Java Overworld
-/// login carried-item cleanup remains Java Overworld scoped and matches rules
-/// whose dimension scope includes the Overworld. Other action labels and
-/// item-use routes are not enforced.
+/// potion-only post-interact, active-drink, throw, and water-to-mud routes, the
+/// direct player pickup guard, and the Java login carried-item cleanup consult
+/// it in each dimension a rule's scope includes for the player's or world's
+/// current dimension. Other action labels and item-use routes are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
     inner: RwLock<Inner>,
@@ -398,34 +399,6 @@ impl DenyRuleRegistry {
         self.read().is_empty()
     }
 
-    /// Returns whether any registered rule declares `action` in the Overworld.
-    #[must_use]
-    pub fn has_action(&self, action: DenyActions) -> bool {
-        self.read().has_action(action)
-    }
-
-    /// Returns the union of declared action labels for every rule indexed by
-    /// `item_key`, across all base potion constraints, whose dimension scope
-    /// includes the Overworld.
-    ///
-    /// `item_key` accepts the same plain or `minecraft:`-prefixed form as
-    /// [`Self::actions_for`].
-    #[must_use]
-    pub fn item_actions(&self, item_key: &str) -> DenyActions {
-        self.item_actions_in_dimension(item_key, &Dimension::OVERWORLD)
-    }
-
-    /// Returns the union of declared action labels for every rule indexed by
-    /// `item_key`, across all base potion constraints, whose dimension scope
-    /// includes `dimension`.
-    ///
-    /// `item_key` accepts the same plain or `minecraft:`-prefixed form as
-    /// [`Self::actions_for_in_dimension`].
-    #[must_use]
-    pub fn item_actions_in_dimension(&self, item_key: &str, dimension: &Dimension) -> DenyActions {
-        self.read().item_actions_in_dimension(item_key, dimension)
-    }
-
     /// Returns the union of declared action labels matching the item and base
     /// potion in the Overworld.
     ///
@@ -486,12 +459,6 @@ impl DenyRuleReadGuard<'_> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.rules.is_empty()
-    }
-
-    /// Returns whether any registered rule declares `action` in the Overworld.
-    #[must_use]
-    pub fn has_action(&self, action: DenyActions) -> bool {
-        self.has_action_in_dimension(action, &Dimension::OVERWORLD)
     }
 
     /// Returns whether any registered rule declares `action` and applies in
@@ -647,9 +614,9 @@ impl Drop for DenyRuleLease {
 }
 
 /// Matches one carried stack against registered [`DenyActions::LOGIN_CLEANUP`]
-/// rules without running a guest callback.
+/// rules in `dimension` without running a guest callback.
 ///
-/// Only rules whose dimension scope includes the Overworld match. A rule without
+/// Only rules whose dimension scope includes `dimension` match. A rule without
 /// a base potion matches the item key alone. A rule naming a vanilla base potion
 /// matches only the stack's effective named potion id; when that potion entry
 /// exists but its stored type cannot be inspected, the result is
@@ -657,20 +624,24 @@ impl Drop for DenyRuleLease {
 /// cleanup preserves and reports the stack instead of guessing. Empty stacks
 /// never match.
 #[must_use]
-pub fn login_cleanup_match(server: &Server, stack: &ItemStack) -> CarriedItemMatch {
+pub(crate) fn login_cleanup_match(
+    rules: &DenyRuleReadGuard<'_>,
+    stack: &ItemStack,
+    dimension: &Dimension,
+) -> CarriedItemMatch {
     if stack.is_empty() {
         return CarriedItemMatch::NoMatch;
     }
     let item_key = stack.item.registry_key;
-    if server
-        .deny_rule_actions(item_key, None)
+    if rules
+        .actions_for_in_dimension(item_key, None, dimension)
         .contains(DenyActions::LOGIN_CLEANUP)
     {
         return CarriedItemMatch::Match;
     }
     if let Some(base_potion_id) = PotionContents::base_potion_id(stack) {
-        if server
-            .deny_rule_actions(item_key, Some(base_potion_id))
+        if rules
+            .actions_for_in_dimension(item_key, Some(base_potion_id), dimension)
             .contains(DenyActions::LOGIN_CLEANUP)
         {
             return CarriedItemMatch::Match;
@@ -678,8 +649,8 @@ pub fn login_cleanup_match(server: &Server, stack: &ItemStack) -> CarriedItemMat
         return CarriedItemMatch::NoMatch;
     }
     if PotionContents::has_uninspectable_potion_contents(stack)
-        && server
-            .deny_rule_item_actions(item_key)
+        && rules
+            .item_actions_in_dimension(item_key, dimension)
             .contains(DenyActions::LOGIN_CLEANUP)
     {
         return CarriedItemMatch::Uninspectable;

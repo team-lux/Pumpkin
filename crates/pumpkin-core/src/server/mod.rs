@@ -115,9 +115,9 @@ pub struct Server {
     /// Declarative item deny rules registered by plugins. Consulted for Java
     /// item use at entry and after `PlayerItemConsumeEvent`, for the potion-only
     /// post-interact, active-drink, throw, and water-to-mud routes, for direct
-    /// player pickup, for Java crafting outputs, and for brewing stand outputs
-    /// in each dimension a rule's scope includes (default rules are
-    /// Overworld-only), and for Java Overworld login carried-item cleanup.
+    /// player pickup, for Java crafting outputs, for Java login carried-item
+    /// cleanup, and for brewing stand outputs in each dimension a rule's scope
+    /// includes (default rules are Overworld-only).
     deny_rules: DenyRuleRegistry,
 
     /// Declarative entity spawn deny rules registered by plugins. All five
@@ -289,11 +289,12 @@ fn remove_banned_potions_from_carried(player: &Player) -> CarriedItemRemoval {
 
 /// Removes carried stacks matching registered login-cleanup deny rules.
 fn remove_declarative_login_cleanup_from_carried(
-    server: &Server,
     player: &Player,
+    rules: &DenyRuleReadGuard<'_>,
+    dimension: &Dimension,
 ) -> CarriedItemRemoval {
     clean_carried_items(player, |stack| {
-        remove_matching_carried_items(stack, |stack| login_cleanup_match(server, stack))
+        remove_matching_carried_items(stack, |stack| login_cleanup_match(rules, stack, dimension))
     })
 }
 
@@ -1021,16 +1022,20 @@ impl Server {
             }
         }
 
-        if matches!(player.client.as_ref(), ClientPlatform::Java(_))
-            && player.world().dimension == Dimension::OVERWORLD
-            && self.has_deny_rule_action(DenyActions::LOGIN_CLEANUP)
-        {
-            let outcome = remove_declarative_login_cleanup_from_carried(self, &player);
-            if !outcome.is_complete() {
-                warn!(
-                    "Declarative login cleanup for {} did not complete; restricted items may remain in the carried inventory.",
-                    player.gameprofile.name
-                );
+        if crate::plugin::java_in_scope(&player) {
+            let world = player.world();
+            let dimension = &world.dimension;
+            let rules = self.deny_rules_read();
+            if rules.has_action_in_dimension(DenyActions::LOGIN_CLEANUP, dimension) {
+                let outcome =
+                    remove_declarative_login_cleanup_from_carried(&player, &rules, dimension);
+                drop(rules);
+                if !outcome.is_complete() {
+                    warn!(
+                        "Declarative login cleanup for {} did not complete; restricted items may remain in the carried inventory.",
+                        player.gameprofile.name
+                    );
+                }
             }
         }
 
@@ -1799,10 +1804,9 @@ impl Server {
     /// or when the server is dropped. Only the Java entry and post-consume item
     /// use guards, the potion-only post-interact, active-drink, throw, and
     /// water-to-mud guards, the direct player pickup guard, the crafting output
-    /// guard, and the brewing stand output guard consult the registry; the login
-    /// carried-item cleanup guard also consults it. The item-use, direct player
-    /// pickup, crafting output, and brewing stand guards honor each rule's
-    /// dimension scope; the login guard remains Java Overworld-only.
+    /// guard, the brewing stand output guard, and the login carried-item cleanup
+    /// guard consult the registry. Those guards honor each rule's dimension
+    /// scope in the player's or world's current dimension.
     pub fn register_deny_rule(
         self: &Arc<Self>,
         owner: DenyRuleOwnerId,
@@ -1816,21 +1820,6 @@ impl Server {
     #[must_use]
     pub fn unregister_deny_rule(&self, id: DenyRuleRegistrationId) -> bool {
         self.deny_rules.unregister(id)
-    }
-
-    /// Returns whether any declarative deny rule declares `action` in the
-    /// Overworld scope.
-    #[must_use]
-    pub(crate) fn has_deny_rule_action(&self, action: DenyActions) -> bool {
-        self.deny_rules.has_action(action)
-    }
-
-    /// Returns the union of declared action labels for every rule indexed by
-    /// `item_key`, across all base potion constraints, whose dimension scope
-    /// includes the Overworld.
-    #[must_use]
-    pub(crate) fn deny_rule_item_actions(&self, item_key: &str) -> DenyActions {
-        self.deny_rules.item_actions(item_key)
     }
 
     /// Returns a stable read guard over the currently registered deny rules.
@@ -1854,10 +1843,10 @@ impl Server {
     /// named vanilla potion id. The Java entry and post-consume item use
     /// guards, the potion-only post-interact, active-drink, throw, and
     /// water-to-mud guards, the direct player pickup guard, the crafting output
-    /// guard, and the brewing stand output guard consult the registry for their
-    /// own actions in each dimension a rule's scope includes. The login
-    /// carried-item cleanup guard also consults it and remains Java
-    /// Overworld-only. Other actions, routes, and dimensions are not enforced.
+    /// guard, the brewing stand output guard, and the login carried-item cleanup
+    /// guard consult the registry for their own actions in each dimension a
+    /// rule's scope includes. This method returns only the Overworld actions.
+    /// Other actions, routes, and dimensions are not enforced.
     #[must_use]
     pub fn deny_rule_actions(&self, item_key: &str, base_potion_id: Option<u8>) -> DenyActions {
         self.deny_rules.actions_for(item_key, base_potion_id)

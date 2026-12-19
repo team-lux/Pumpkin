@@ -7176,7 +7176,23 @@ impl Player {
         self.on_handled_screen_closed();
     }
 
+    pub(crate) fn protected_plugin_screen(&self) -> bool {
+        let current = self
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let handler = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::plugin::api::gui::PluginScreenHandler::protected(&*handler)
+    }
+
     pub fn on_handled_screen_closed(&self) {
+        self.close_matching_screen(None);
+    }
+
+    pub(crate) fn close_matching_screen(&self, expected: Option<i32>) {
         let current_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> = self
             .current_screen_handler
             .lock()
@@ -7187,6 +7203,9 @@ impl Player {
             let mut handler = current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected.is_some_and(|id| id != i32::from(handler.sync_id())) {
+                return;
+            }
             let wt = handler.window_type();
             handler.on_closed(self);
             wt
@@ -7212,14 +7231,17 @@ impl Player {
             player_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .copy_shared_slots(current_screen_handler);
+                .copy_shared_slots(current_screen_handler.clone());
         }
 
-        *self
+        let mut current = self
             .current_screen_handler
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            self.player_screen_handler.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&current, &current_screen_handler) {
+            return;
+        }
+        *current = self.player_screen_handler.clone();
         self.open_container_pos.store(None);
         self.bedrock_mount_screen.store(None);
     }
@@ -7565,12 +7587,19 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let screen_handler = screen_handler_arc
+            let mut screen_handler = screen_handler_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
             let b = screen_handler.get_behaviour();
             let sync_id = b.sync_id;
+            if packet.mode == SlotActionType::QuickCraft
+                && crate::plugin::api::gui::PluginScreenHandler::protected(&*screen_handler)
+            {
+                // Quick-craft stages would otherwise be reported as ordinary clicks.
+                screen_handler.cancel();
+                return;
+            }
             let can_use = screen_handler.can_use(self.as_ref());
             let is_slot_valid = screen_handler.is_slot_valid(i32::from(packet.slot));
             let available_slots = b.slots.len();
@@ -7851,6 +7880,12 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        if i32::from(screen_handler.sync_id()) != packet.sync_id.0
+            || crate::plugin::api::gui::PluginScreenHandler::protected(&*screen_handler)
+        {
+            screen_handler.cancel();
+            return;
+        }
         let not_in_sync = packet.revision.0
             != (screen_handler
                 .get_behaviour()

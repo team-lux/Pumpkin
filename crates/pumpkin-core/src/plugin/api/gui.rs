@@ -148,6 +148,11 @@ pub struct PluginScreenHandler {
 }
 
 impl PluginScreenHandler {
+    pub(crate) fn protected(handler: &dyn ScreenHandler) -> bool {
+        let state = handler.get_behaviour();
+        !state.allow_grab_items && !state.allow_put_items && handler.as_any().is::<Self>()
+    }
+
     #[must_use]
     pub fn new(
         sync_id: u8,

@@ -7,7 +7,9 @@ impl JavaClient {
         player: &Arc<Player>,
         pick_item: &SPickItemFromBlock,
     ) {
-        if !player.can_interact_with_block_at(&pick_item.pos, 1.0) {
+        if player.protected_plugin_screen()
+            || !player.can_interact_with_block_at(&pick_item.pos, 1.0)
+        {
             return;
         }
 
@@ -68,6 +70,10 @@ impl JavaClient {
         pick_item: &SPickItemFromEntity,
     ) {
         use pumpkin_data::entity::{entity_from_egg, spawn_egg_ids};
+
+        if player.protected_plugin_screen() {
+            return;
+        }
 
         let world = player.world();
         let Some(target) = world.get_entity_by_id(pick_item.id.0) else {

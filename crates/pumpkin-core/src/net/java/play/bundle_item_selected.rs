@@ -22,6 +22,8 @@ impl JavaClient {
         let mut screen_handler = screen_handler_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        screen_handler.set_selected_bundle_item_index(packet.slot_id.0, selected_item_index);
+        if !crate::plugin::api::gui::PluginScreenHandler::protected(&*screen_handler) {
+            screen_handler.set_selected_bundle_item_index(packet.slot_id.0, selected_item_index);
+        }
     }
 }

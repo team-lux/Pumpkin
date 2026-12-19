@@ -737,7 +737,40 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
     }
 }
 
+fn slot_owner(
+    host: &PluginHostState,
+    player: &Arc<pumpkin_core::entity::player::Player>,
+) -> Option<String> {
+    let server = host.server.as_ref()?;
+    if !server.player_data_storage.persists(player)
+        || player.client.closed()
+        || player.living_entity.health.load() <= 0.0
+        || !Arc::ptr_eq(player, &server.get_player_by_uuid(player.gameprofile.id)?)
+    {
+        return None;
+    }
+    host.name.clone().filter(|name| !name.is_empty())
+}
+
 impl HostPlayerInventory for PluginHostState {
+    fn plugin_slot(
+        &mut self,
+        res: Resource<WitPlayerInventory>,
+        slot: u8,
+    ) -> wasmtime::Result<Result<Option<Resource<WitHostItemStack>>, ()>> {
+        let player = self.get(&res)?;
+        let Some(owner) = slot_owner(self, player) else {
+            return Ok(Err(()));
+        };
+        let Some(stack) = player.inventory().plugin_slot(&owner, slot) else {
+            return Ok(Err(()));
+        };
+        if stack.is_empty() {
+            return Ok(Ok(None));
+        }
+        Ok(Ok(Some(self.add(Arc::new(Mutex::new(stack)))?)))
+    }
+
     fn as_inventory(
         &mut self,
         res: Resource<WitPlayerInventory>,
@@ -959,6 +992,42 @@ fn update_cursor_stack(
 }
 
 impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+    async fn transfer_plugin_slot(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        view: Resource<WitInventory>,
+        slot: u8,
+        main_slot: u8,
+        deposit: bool,
+        expected: Resource<WitHostItemStack>,
+    ) -> wasmtime::Result<Result<bool, ()>> {
+        let expected = accessor.take_res(expected)?.lock().await.clone();
+        let player = accessor.get_res(&res)?;
+        let Some(owner) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Ok(false));
+        };
+        let InventoryProvider::Generic(view) = accessor.get_res(&view)? else {
+            return Ok(Ok(false));
+        };
+        let server = accessor.server()?;
+        let actor = player.clone();
+        let result = super::run_blocking(accessor, move || {
+            server.player_data_storage.transfer_plugin_slot(
+                &actor,
+                &view,
+                &owner,
+                (slot, main_slot),
+                deposit,
+                &expected,
+            )
+        })
+        .await?;
+        player.sync_inventory_to_client();
+        Ok(result.map_err(|error| {
+            tracing::error!("Player inventory checkpoint failed: {error}");
+        }))
+    }
+
     async fn give_item(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

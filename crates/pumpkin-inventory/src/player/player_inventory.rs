@@ -94,12 +94,7 @@ impl PlayerInventory {
             .main_inventory
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (i, stack) in main.iter().enumerate() {
-            if let Some(mut item) = stack.to_nbt() {
-                item.put_byte("Slot", i as i8);
-                items.push(NbtTag::Compound(item));
-            }
-        }
+        Self::append_main(&*main, items);
         if let Some(slots) = self
             .plugin_slots
             .lock()
@@ -107,6 +102,15 @@ impl PlayerInventory {
             .as_ref()
         {
             nbt.put(Self::PLUGIN_SLOTS, slots.clone());
+        }
+    }
+
+    fn append_main(main: &[ItemStack], items: &mut Vec<NbtTag>) {
+        for (i, stack) in main.iter().enumerate() {
+            if let Some(mut item) = stack.to_nbt() {
+                item.put_byte("Slot", i as i8);
+                items.push(NbtTag::Compound(item));
+            }
         }
     }
 
@@ -141,6 +145,7 @@ impl PlayerInventory {
         main_slot: usize,
         deposit: bool,
         expected: &ItemStack,
+        commit: impl FnOnce(&[ItemStack], &NbtTag) -> bool,
     ) -> bool {
         if expected.is_empty() || main_slot >= Self::MAIN_SIZE {
             return false;
@@ -163,32 +168,52 @@ impl PlayerInventory {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = format!("{owner}:{slot}");
-        if deposit {
+        let mut next = slots
+            .clone()
+            .unwrap_or_else(|| NbtTag::Compound(NbtCompound::new()));
+        let NbtTag::Compound(map) = &mut next else {
+            return false;
+        };
+        let replacement = if deposit {
             if !main[main_slot].are_equal(expected)
                 || main[main_slot].to_nbt().as_ref() != Some(&encoded)
             {
                 return false;
             }
-            let NbtTag::Compound(map) =
-                slots.get_or_insert_with(|| NbtTag::Compound(NbtCompound::new()))
-            else {
-                return false;
-            };
             if map.get(&key).is_some() {
                 return false;
             }
             map.put_compound(&key, encoded);
-            main[main_slot] = ItemStack::EMPTY.clone();
+            ItemStack::EMPTY.clone()
         } else {
-            let Some(NbtTag::Compound(map)) = slots.as_mut() else {
-                return false;
-            };
             if !main[main_slot].is_empty() || map.get_compound(&key) != Some(&encoded) {
                 return false;
             }
             map.child_tags.remove(key.as_str());
-            main[main_slot] = decoded;
+            decoded
+        };
+        let mut proposed = main.clone();
+        proposed[main_slot] = replacement;
+        if !commit(&proposed, &next) {
+            return false;
         }
+        *main = proposed;
+        *slots = Some(next);
+        true
+    }
+
+    pub fn update_main_snapshot(nbt: &mut NbtCompound, main: &[ItemStack], slots: &NbtTag) -> bool {
+        let Some(NbtTag::List(items)) = nbt.child_tags.get_mut("Inventory") else {
+            return false;
+        };
+        items.retain(|item| {
+            !item
+                .extract_compound()
+                .and_then(|c| c.get_byte("Slot"))
+                .is_some_and(|i| (0..36).contains(&i))
+        });
+        Self::append_main(main, items);
+        nbt.put(Self::PLUGIN_SLOTS, slots.clone());
         true
     }
 

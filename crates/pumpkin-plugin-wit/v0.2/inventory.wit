@@ -96,6 +96,17 @@ interface inventory {
 
     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
     resource player-inventory {
+        /// Read a snapshot from the calling plugin's persistent player slots.
+        /// An empty slot is ok(none); unreadable or unavailable storage is err.
+        plugin-slot: func(slot: u8) -> result<option<item-stack>>;
+
+        /// Move an entire matching stack into an empty slot. Deposit moves from
+        /// main to plugin storage; otherwise the direction is reversed.
+        /// False means rejected without mutation. Err means durability was not
+        /// confirmed. Refresh both inventories; never replay a transfer on error.
+        /// The supplied read-only GUI inventory must still be open with an empty cursor.
+        transfer-plugin-slot: async func(view: borrow<inventory>, slot: u8, main-slot: u8, deposit: bool, expected: item-stack) -> result<bool>;
+
         /// Returns the generic 36-slot inventory handle (hotbar + main storage).
         as-inventory: func() -> inventory;
 

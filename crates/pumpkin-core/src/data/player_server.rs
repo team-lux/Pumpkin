@@ -73,6 +73,11 @@ pub struct ServerPlayerData {
 }
 
 impl ServerPlayerData {
+    #[must_use]
+    pub fn persists(&self, player: &Player) -> bool {
+        self.storage.is_save_enabled() && player.client.should_persist_player_data()
+    }
+
     fn queue(&self) -> std::sync::MutexGuard<'_, SaveQueue> {
         self.saves
             .lock()
@@ -245,6 +250,95 @@ impl ServerPlayerData {
         })
     }
 
+    /// Called on a blocking worker. Acquire the screen only after extracting player data.
+    pub fn transfer_plugin_slot(
+        &self,
+        player: &Player,
+        view: &Arc<dyn pumpkin_inventory::Inventory>,
+        owner: &str,
+        slots: (u8, u8),
+        deposit: bool,
+        expected: &pumpkin_data::item_stack::ItemStack,
+    ) -> Result<bool, PlayerDataError> {
+        use crate::plugin::api::gui::PluginScreenHandler;
+        use pumpkin_inventory::player::player_inventory::PlayerInventory;
+        // Tick updates briefly lock the handler. Never wait indefinitely on a
+        // screen that may itself be waiting for a plugin callback.
+        fn acquire<T: ?Sized>(
+            lock: &Mutex<T>,
+            deadline: Instant,
+        ) -> Option<std::sync::MutexGuard<'_, T>> {
+            loop {
+                if let Ok(guard) = lock.try_lock() {
+                    return Some(guard);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        }
+        if !self.persists(player) {
+            return Ok(false);
+        }
+        let Some(mut snapshot) = self.snapshot(player, false) else {
+            return Ok(false);
+        };
+        let deadline = Instant::now() + Duration::from_millis(3);
+        let Some(current) = acquire(&player.current_screen_handler, deadline) else {
+            return Ok(false);
+        };
+        let Some(handler) = acquire(&**current, deadline) else {
+            return Ok(false);
+        };
+        let Some(gui) = handler.as_any().downcast_ref::<PluginScreenHandler>() else {
+            return Ok(false);
+        };
+        let actual: Arc<dyn pumpkin_inventory::Inventory> = gui.inventory.clone();
+        let state = handler.get_behaviour();
+        let Some(cursor) = acquire(&state.cursor_stack, deadline) else {
+            return Ok(false);
+        };
+        if !Arc::ptr_eq(view, &actual)
+            || state.allow_grab_items
+            || state.allow_put_items
+            || !cursor.is_empty()
+        {
+            return Ok(false);
+        }
+        let mut outcome = Ok(());
+        let moved = player.inventory().transfer_plugin_slot(
+            owner,
+            slots.0,
+            usize::from(slots.1),
+            deposit,
+            expected,
+            |main, extra| {
+                // A concurrent snapshot already extracted before the main lock could
+                // otherwise replace the transfer. New snapshots wait for that lock.
+                {
+                    let _queue = self.queue();
+                    if player.client.closed()
+                        || Arc::strong_count(&snapshot.writer) != 1
+                        || *snapshot
+                            .writer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            >= snapshot.sequence
+                    {
+                        return false;
+                    }
+                }
+                if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
+                    return false;
+                }
+                outcome = snapshot.save(&self.storage);
+                matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
+            },
+        );
+        outcome.map(|()| moved)
+    }
+
     /// Extracts and saves data from a player.
     ///
     /// This function extracts NBT data from a player and saves it to disk.
@@ -257,7 +351,7 @@ impl ServerPlayerData {
     ///
     /// A Result indicating success or the error that occurred.
     pub fn extract_data_and_save_player(&self, player: &Player) -> Result<(), PlayerDataError> {
-        if !self.storage.is_save_enabled() || !player.client.should_persist_player_data() {
+        if !self.persists(player) {
             return Ok(());
         }
 

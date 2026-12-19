@@ -13,10 +13,12 @@
 //! dimension the rule's scope includes (default rules are Overworld-only),
 //! [`DenyActions::CRAFT`] by the Java Overworld player crafting output guard,
 //! [`DenyActions::LOGIN_CLEANUP`] during Java Overworld login carried-item
-//! cleanup, [`DenyActions::PLAYER_PICKUP`] by the Java Overworld direct player
-//! pickup guard, and [`DenyActions::USE`] for Java players in each dimension the
-//! rule's scope includes (default rules are Overworld-only) at right-click
-//! item-use entry and after `PlayerItemConsumeEvent` before item preparation,
+//! cleanup, [`DenyActions::PLAYER_PICKUP`] for Java players in each dimension
+//! the rule's scope includes (default rules are Overworld-only) on direct pickup
+//! of an item entity's top-level stack, and [`DenyActions::USE`] for Java players
+//! in each dimension the rule's scope includes (default rules are Overworld-only)
+//! at right-click item-use entry and after `PlayerItemConsumeEvent` before item
+//! preparation,
 //! for any vanilla item type: entry checks the held stack, and the post-consume
 //! boundary checks captured and current hand stacks and resyncs the hand when
 //! denied. For the three vanilla potion item types (`potion`, `splash_potion`,
@@ -39,13 +41,13 @@
 //! registration with it. Each `USE` decision is evaluated at one point in time
 //! and drops the guard before side effects or plugin callbacks; a rule registered
 //! afterward may apply to a later check or the next action. No deny-rule read
-//! guard is held across plugin callbacks. The brewing stand output guard and the
-//! `USE` item-use and potion-only guards match rules whose dimension scope
-//! includes the world's or player's current dimension; the crafting output,
-//! direct pickup, and login cleanup guards remain Java Overworld scoped and
-//! consult only rules whose dimension scope includes the Overworld. Scope-aware
-//! registry helpers accept another explicit dimension for routes that support
-//! it.
+//! guard is held across plugin callbacks. The brewing stand output guard, the
+//! `USE` item-use and potion-only guards, and the `PLAYER_PICKUP` direct pickup
+//! guard match rules whose dimension scope includes the world's or player's
+//! current dimension; the crafting output and login cleanup guards remain Java
+//! Overworld scoped and consult only rules whose dimension scope includes the
+//! Overworld. Scope-aware registry helpers accept another explicit dimension for
+//! routes that support it.
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -80,12 +82,14 @@ bitflags! {
     /// the rule's scope includes (default rules are Overworld-only),
     /// [`Self::CRAFT`] for Java Overworld player crafting outputs,
     /// [`Self::LOGIN_CLEANUP`] for Java player carried-item cleanup in the
-    /// Overworld at login, [`Self::PLAYER_PICKUP`] for direct Java Overworld
-    /// player pickup, and [`Self::USE`] for Java players in each dimension the
-    /// rule's scope includes (default rules are Overworld-only) at right-click
-    /// item-use entry and after `PlayerItemConsumeEvent` before preparation, plus
-    /// the existing potion-only post-interact, active-drink, throw, and
-    /// water-to-mud routes in the same dimension scope.
+    /// Overworld at login, [`Self::PLAYER_PICKUP`] for Java players in each
+    /// dimension the rule's scope includes (default rules are Overworld-only) on
+    /// direct pickup of an item entity's top-level stack, and [`Self::USE`] for
+    /// Java players in each dimension the rule's scope includes (default rules
+    /// are Overworld-only) at right-click item-use entry and after
+    /// `PlayerItemConsumeEvent` before preparation, plus the existing
+    /// potion-only post-interact, active-drink, throw, and water-to-mud routes in
+    /// the same dimension scope.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct DenyActions: u8 {
         /// Item-use action label. Enforced for Java players at right-click
@@ -96,7 +100,9 @@ bitflags! {
         /// throws, and water-to-mud use-on-block behavior. Other routes are not
         /// covered.
         const USE = 1 << 0;
-        /// Player item-pickup action label.
+        /// Player item-pickup action label. Enforced for Java players on direct
+        /// pickup of an item entity's top-level stack in each dimension the
+        /// rule's scope includes (default rules are Overworld-only).
         const PLAYER_PICKUP = 1 << 1;
         /// Crafting action label.
         const CRAFT = 1 << 2;
@@ -259,13 +265,13 @@ struct Inner {
 
 /// Server-owned registry of plugin-declared item deny rules.
 ///
-/// The registry is in memory only. The brewing stand output guard and the
-/// entry/post-consume item-use guard, together with its potion-only
-/// post-interact, active-drink, throw, and water-to-mud routes, consult it in
-/// each dimension a rule's scope includes for the player's or world's current
-/// dimension. The Java Overworld player crafting output guard, direct Java
-/// Overworld player pickup, and Java Overworld login carried-item cleanup remain
-/// Java Overworld scoped and match rules whose dimension scope includes the
+/// The registry is in memory only. The brewing stand output guard, the
+/// entry/post-consume item-use guard together with its potion-only
+/// post-interact, active-drink, throw, and water-to-mud routes, and the direct
+/// player pickup guard consult it in each dimension a rule's scope includes for
+/// the player's or world's current dimension. The Java Overworld player crafting
+/// output guard and Java Overworld login carried-item cleanup remain Java
+/// Overworld scoped and match rules whose dimension scope includes the
 /// Overworld. Other action labels and item-use routes are not enforced.
 #[derive(Default)]
 pub struct DenyRuleRegistry {
@@ -705,7 +711,9 @@ pub fn java_overworld_in_scope(player: &Player) -> bool {
     java_in_scope(player) && player.world().dimension == Dimension::OVERWORLD
 }
 
-fn java_in_scope(player: &Player) -> bool {
+/// Returns whether this player is in the Java scope of declarative rules.
+#[must_use]
+pub fn java_in_scope(player: &Player) -> bool {
     matches!(player.client.as_ref(), ClientPlatform::Java(_))
 }
 

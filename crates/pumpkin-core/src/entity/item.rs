@@ -34,7 +34,7 @@ use std::sync::{
 use super::{Entity, EntityBase, living::LivingEntity, player::Player};
 use crate::block::blocks::bubble_column::SURFACE_UPWARD_ACCELERATION;
 use crate::item::potion::PotionContents;
-use crate::plugin::{DenyActions, java_overworld_action_denied, java_overworld_in_scope};
+use crate::plugin::{DenyActions, java_in_scope};
 use crate::world::entity_islands::{self, AuditedReach};
 
 pub struct ItemEntity {
@@ -607,10 +607,14 @@ impl ItemEntity {
     }
 
     fn deny_registered_pickup(&self, player: &Player, stack: &ItemStack) -> bool {
+        if !java_in_scope(player) {
+            return false;
+        }
         let Some(server) = self.entity.world.load().server.upgrade() else {
             return false;
         };
-        java_overworld_action_denied(&server, player, stack, DenyActions::PLAYER_PICKUP)
+        let rules = server.deny_rules_read();
+        rules.java_action_denied(player, stack, DenyActions::PLAYER_PICKUP)
     }
 }
 
@@ -872,13 +876,13 @@ impl EntityBase for ItemEntity {
             let server = self.entity.world.load().server.upgrade();
             // Keep the rule read guard across the actual inventory insert so a
             // concurrent registration cannot slip between the check and transfer.
-            let rules = if java_overworld_in_scope(player) {
+            let rules = if java_in_scope(player) {
                 server.as_ref().map(|server| server.deny_rules_read())
             } else {
                 None
             };
             if rules.as_ref().is_some_and(|rules| {
-                rules.java_overworld_action_denied(player, &stack, DenyActions::PLAYER_PICKUP)
+                rules.java_action_denied(player, &stack, DenyActions::PLAYER_PICKUP)
             }) {
                 return;
             }

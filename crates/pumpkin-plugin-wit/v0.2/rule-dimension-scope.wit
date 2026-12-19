@@ -22,16 +22,19 @@ package pumpkin:plugin@0.2.0;
 /// synchronous, validates the whole rule before changing the registry, and runs
 /// no guest callback.
 ///
-/// The dimension scope is either `overworld` or `all-dimensions`. The item-use
-/// and brewing stand output guards honor the scope: an `overworld` rule applies
-/// only in the Overworld and an `all-dimensions` rule applies in every
-/// dimension. The item-use guard includes the Java entry and post-consume checks
-/// and the potion-only post-interact, active-use, throw, and water-to-mud routes,
-/// and still excludes Bedrock and simulated players. The other gameplay guards
-/// remain Java Overworld scoped and match rules whose dimension scope includes
-/// the Overworld, so an `all-dimensions` rule applies at those guards too, but no
-/// other dimension is enforced there. All other canonical `deny-rules` coverage
-/// and uncovered routes remain as documented on `deny-rules`.
+/// The dimension scope is either `overworld` or `all-dimensions`. The item-use,
+/// direct player pickup, and brewing stand output guards honor the scope: an
+/// `overworld` rule applies only in the Overworld and an `all-dimensions` rule
+/// applies in every dimension. The item-use guard includes the Java entry and
+/// post-consume checks and the potion-only post-interact, active-use, throw, and
+/// water-to-mud routes, and still excludes Bedrock and simulated players. The
+/// pickup guard covers direct Java player pickup of an item entity's top-level
+/// stack and still excludes Bedrock and simulated players. The crafting output
+/// and login carried-item cleanup guards remain Java Overworld scoped and match
+/// rules whose dimension scope includes the Overworld, so an `all-dimensions`
+/// rule applies at those guards too, but no other dimension is enforced there.
+/// All other canonical `deny-rules` coverage and uncovered routes remain as
+/// documented on `deny-rules`.
 interface deny-rules-with-dimension-scope {
     use deny-rules.{deny-rule, deny-rule-registration};
 
@@ -40,8 +43,9 @@ interface deny-rules-with-dimension-scope {
         /// Applies only in the Overworld.
         overworld,
         /// Applies in every dimension. Honored outside the Overworld by the
-        /// item-use and brewing stand output guards; other gameplay guards
-        /// remain Java Overworld scoped.
+        /// item-use, direct player pickup, and brewing stand output guards; the
+        /// crafting output and login carried-item cleanup guards remain Java
+        /// Overworld scoped.
         all-dimensions,
     }
 
@@ -53,10 +57,10 @@ interface deny-rules-with-dimension-scope {
     /// until the handle is dropped or the plugin store or server is torn down.
     /// Dropping a handle cannot remove another store's registration. The call is
     /// synchronous and runs no guest callback. The registered rule is consulted
-    /// by the item-use and brewing stand output guards in each dimension its
-    /// scope includes, and by the other canonical Java Overworld deny-rule guards
-    /// for rules whose scope includes the Overworld; other actions and routes
-    /// remain unchanged.
+    /// by the item-use, direct player pickup, and brewing stand output guards in
+    /// each dimension its scope includes, and by the other canonical Java
+    /// Overworld deny-rule guards for rules whose scope includes the Overworld;
+    /// other actions and routes remain unchanged.
     register-rule: func(
         rule: deny-rule,
         dimension-scope: rule-dimension-scope,

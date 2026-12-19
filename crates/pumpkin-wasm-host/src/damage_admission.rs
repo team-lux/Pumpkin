@@ -19,7 +19,7 @@ use crate::{
     state::PluginHostState,
 };
 
-const EXPORT: &str = "pumpkin:plugin/damage-admission@0.2.0";
+const EXPORT: &str = "pumpkin:plugin/damage-admission@0.2.1";
 const ADMIT: &str = "admit-damage";
 
 /// The typed WIT parameter list of `admit-damage`.

@@ -1,4 +1,4 @@
-package pumpkin:plugin@0.2.0;
+package pumpkin:plugin@0.2.1;
 
 interface loaded-blocks {
     use %world.{%world as world-resource};

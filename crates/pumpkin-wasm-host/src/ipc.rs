@@ -64,7 +64,7 @@ pub(super) fn native_post_preflight(
 }
 
 pub(super) fn add_post_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
-    linker.instance("pumpkin:plugin/ipc@0.2.0")?.func_wrap(
+    linker.instance("pumpkin:plugin/ipc@0.2.1")?.func_wrap(
         "post-message",
         |store: StoreContextMut<'_, PluginHostState>,
          (recipient, message): (WasmList<u8>, WasmList<u8>)| {

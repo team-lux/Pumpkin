@@ -20,7 +20,7 @@ use pumpkin_util::Hand;
 use rustc_hash::FxHashMap;
 use std::any::Any;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{
     Arc, LockResult, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
     TryLockResult,
@@ -359,6 +359,7 @@ pub struct PlayerInventory {
     pub equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
     /// The currently selected hotbar slot index (0-8).
     selected_slot: AtomicU8,
+    selection_generation: AtomicU64,
     selection_lock: std::sync::Mutex<()>,
     /// The entity equipment storage for armor and off-hand items.
     ///
@@ -388,6 +389,7 @@ impl PlayerInventory {
             main_inventory: MainInventory::new(),
             equipment_slots,
             selected_slot: AtomicU8::new(0),
+            selection_generation: AtomicU64::new(0),
             selection_lock: std::sync::Mutex::new(()),
             entity_equipment,
         }
@@ -475,9 +477,59 @@ impl PlayerInventory {
         }
     }
 
+    /// Returns whether `hand` still selects `slot` without any intervening
+    /// selection change since `expected_generation` was captured.
+    #[must_use]
+    pub fn hand_selection_matches(
+        &self,
+        hand: Hand,
+        slot: usize,
+        expected_generation: u64,
+    ) -> bool {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let selected_matches = match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => self.selected_slot.load(Ordering::Relaxed) as usize == slot,
+        };
+        selected_matches && self.selection_generation.load(Ordering::Relaxed) == expected_generation
+    }
+
+    /// Runs `action` while holding the selection lock only if `hand` still
+    /// selects `slot` with the same selection generation.
+    ///
+    /// The caller must hold the active-use lock first when used from active-use
+    /// transitions; `action` must not run guest callbacks or acquire locks in
+    /// the opposite order.
+    pub fn with_validated_hand_selection<R>(
+        &self,
+        hand: Hand,
+        slot: usize,
+        expected_generation: u64,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let selected_matches = match hand {
+            Hand::Left => slot == Self::OFF_HAND_SLOT,
+            Hand::Right => self.selected_slot.load(Ordering::Relaxed) as usize == slot,
+        };
+        if !selected_matches
+            || self.selection_generation.load(Ordering::Relaxed) != expected_generation
+        {
+            return None;
+        }
+        Some(action())
+    }
+
     /// Runs `action` while holding the selection lock and the captured slot's
     /// storage lock, only if `snapshot` still names the current hand slot and
-    /// that exact slot state.
+    /// that exact slot state. The captured selection generation is passed to
+    /// `action` so later transitions can reject away-and-back selection ABA.
     ///
     /// The caller must hold the active-use lock first, giving the consistent
     /// active-use -> selection -> slot lock order. `action` must not run guest
@@ -486,7 +538,7 @@ impl PlayerInventory {
         &self,
         hand: Hand,
         snapshot: &SlotSnapshot,
-        action: impl FnOnce() -> R,
+        action: impl FnOnce(u64) -> R,
     ) -> Option<R> {
         let _selection = self
             .selection_lock
@@ -499,6 +551,7 @@ impl PlayerInventory {
         if !selected_matches {
             return None;
         }
+        let selection_generation = self.selection_generation.load(Ordering::Relaxed);
         match &snapshot.target {
             SlotSnapshotTarget::Main => {
                 if snapshot.slot >= Self::MAIN_SIZE {
@@ -515,7 +568,7 @@ impl PlayerInventory {
                 {
                     return None;
                 }
-                Some(action())
+                Some(action(selection_generation))
             }
             SlotSnapshotTarget::Equipment(equipment_slot) => {
                 if self.equipment_slots.get(&snapshot.slot) != Some(equipment_slot) {
@@ -531,7 +584,7 @@ impl PlayerInventory {
                 {
                     return None;
                 }
-                Some(action())
+                Some(action(selection_generation))
             }
         }
     }
@@ -1345,7 +1398,16 @@ impl PlayerInventory {
                 .selection_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.selected_slot.store(slot, Ordering::Relaxed);
+            if self.selected_slot.load(Ordering::Relaxed) != slot {
+                let generation = self
+                    .selection_generation
+                    .load(Ordering::Relaxed)
+                    .checked_add(1)
+                    .unwrap_or_else(|| std::process::abort());
+                self.selection_generation
+                    .store(generation, Ordering::Relaxed);
+                self.selected_slot.store(slot, Ordering::Relaxed);
+            }
         }
     }
 

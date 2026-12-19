@@ -103,15 +103,16 @@ impl BowItem {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source_slot = if let Some(generation) = active_generation {
-            let Some(slot) = player.living_entity.active_source_slot_if_current(
+            match player.living_entity.active_release_source_for_generation(
                 player,
                 active_hand,
                 generation,
                 weapon,
-            ) else {
-                return;
-            };
-            Some(slot)
+            ) {
+                Some(crate::entity::living::ActiveReleaseSource::Unversioned) => None,
+                Some(crate::entity::living::ActiveReleaseSource::ExactSlot(slot)) => Some(slot),
+                None => return,
+            }
         } else {
             None
         };

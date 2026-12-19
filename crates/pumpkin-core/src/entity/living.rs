@@ -91,10 +91,18 @@ pub(crate) enum ActiveUseStart {
     Rejected,
 }
 
+/// Release-time active-use source classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveReleaseSource {
+    Unversioned,
+    ExactSlot(usize),
+}
+
 struct ActiveUseState {
     // Bumped on every start/clear so an old generation never names a later use.
     generation: u64,
     source: Option<ActiveUseSource>,
+    selection_generation: Option<u64>,
 }
 
 struct ActiveUseSnapshot {
@@ -103,6 +111,7 @@ struct ActiveUseSnapshot {
     hand: Option<Hand>,
     remaining_use_ticks: i32,
     source: Option<ActiveUseSource>,
+    selection_generation: Option<u64>,
 }
 
 pub(crate) struct ClearedActiveUse {
@@ -115,6 +124,7 @@ struct ExpiredActiveUse {
     item: ItemStack,
     hand: Option<Hand>,
     source: Option<ActiveUseSource>,
+    selection_generation: Option<u64>,
 }
 
 enum CompletionConsumption {
@@ -600,6 +610,7 @@ impl LivingEntity {
             active_use: std::sync::Mutex::new(ActiveUseState {
                 generation: 0,
                 source: None,
+                selection_generation: None,
             }),
             active_meta_version: AtomicU64::new(0),
             recent_kinetic_enemies: std::sync::Mutex::new(FxHashMap::default()),
@@ -1222,7 +1233,15 @@ impl LivingEntity {
                 .active_use
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.activate_hand_state_locked(&mut state, hand, stack, duration, source, is_blocking)
+            self.activate_hand_state_locked(
+                &mut state,
+                hand,
+                stack,
+                duration,
+                source,
+                None,
+                is_blocking,
+            )
         };
         self.finish_active_start(generation, &stack_for_vibration, is_blocking);
         generation
@@ -1249,9 +1268,10 @@ impl LivingEntity {
                 .active_use
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            player
-                .inventory
-                .with_validated_hand_snapshot(hand, snapshot, || {
+            player.inventory.with_validated_hand_snapshot(
+                hand,
+                snapshot,
+                |selection_generation| {
                     let source = bind_source.then(|| ActiveUseSource::PlayerSlot(snapshot.clone()));
                     self.activate_hand_state_locked(
                         &mut state,
@@ -1259,14 +1279,17 @@ impl LivingEntity {
                         snapshot.stack().clone(),
                         duration,
                         source,
+                        bind_source.then_some(selection_generation),
                         is_blocking,
                     )
-                })?
+                },
+            )?
         };
         self.finish_active_start(generation, &stack_for_vibration, is_blocking);
         Some(generation)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn activate_hand_state_locked(
         &self,
         state: &mut ActiveUseState,
@@ -1274,10 +1297,12 @@ impl LivingEntity {
         stack: ItemStack,
         duration: i32,
         source: Option<ActiveUseSource>,
+        selection_generation: Option<u64>,
         is_blocking: bool,
     ) -> u64 {
         let generation = Self::next_active_generation(state);
         state.source = source;
+        state.selection_generation = selection_generation;
         self.item_use_time.store(duration, Ordering::Relaxed);
         *self
             .item_in_use
@@ -1336,6 +1361,7 @@ impl LivingEntity {
     fn active_use_source_current(
         caller: &dyn EntityBase,
         hand: Option<Hand>,
+        selection_generation: Option<u64>,
         source: &ActiveUseSource,
         item: &ItemStack,
     ) -> bool {
@@ -1344,10 +1370,15 @@ impl LivingEntity {
                 let Some(player) = caller.get_player() else {
                     return false;
                 };
+                let (Some(hand), Some(selection_generation)) = (hand, selection_generation) else {
+                    return false;
+                };
                 snapshot.stack().are_equal(item)
-                    && hand.is_some_and(|hand| {
-                        player.inventory.slot_is_current_hand(hand, snapshot.slot())
-                    })
+                    && player.inventory.hand_selection_matches(
+                        hand,
+                        snapshot.slot(),
+                        selection_generation,
+                    )
                     && player.inventory.slot_matches_snapshot(snapshot)
             }
         }
@@ -1373,6 +1404,7 @@ impl LivingEntity {
             hand,
             remaining_use_ticks: self.item_use_time.load(Ordering::Relaxed),
             source: state.source.clone(),
+            selection_generation: state.selection_generation,
         })
     }
 
@@ -1511,10 +1543,16 @@ impl LivingEntity {
         let source_current = state.source.as_ref().is_none_or(|source| match source {
             ActiveUseSource::PlayerSlot(snapshot) => {
                 source_slot = Some(snapshot.slot());
+                let (Some(hand), Some(selection_generation)) = (hand, state.selection_generation)
+                else {
+                    return false;
+                };
                 snapshot.stack().are_equal(&item)
-                    && hand.is_some_and(|hand| {
-                        player.inventory.slot_is_current_hand(hand, snapshot.slot())
-                    })
+                    && player.inventory.hand_selection_matches(
+                        hand,
+                        snapshot.slot(),
+                        selection_generation,
+                    )
                     && player.inventory.slot_matches_snapshot(snapshot)
             }
         });
@@ -1525,15 +1563,17 @@ impl LivingEntity {
         ))
     }
 
-    /// Returns the exact player source slot while `generation` is current and
-    /// its bound source still matches the selected hand and slot state.
-    pub(crate) fn active_source_slot_if_current(
+    /// Classifies the release source while `generation` is current.
+    ///
+    /// Legacy source-less uses remain releasable. A bound source must still
+    /// match the selected hand generation and exact slot state.
+    pub(crate) fn active_release_source_for_generation(
         &self,
         player: &crate::entity::player::Player,
         hand: Option<Hand>,
         generation: u64,
         item: &ItemStack,
-    ) -> Option<usize> {
+    ) -> Option<ActiveReleaseSource> {
         let state = self
             .active_use
             .lock()
@@ -1541,14 +1581,23 @@ impl LivingEntity {
         if state.generation != generation {
             return None;
         }
-        let Some(ActiveUseSource::PlayerSlot(snapshot)) = state.source.as_ref() else {
-            return None;
-        };
-        (snapshot.stack().are_equal(item)
-            && hand
-                .is_some_and(|hand| player.inventory.slot_is_current_hand(hand, snapshot.slot()))
-            && player.inventory.slot_matches_snapshot(snapshot))
-        .then_some(snapshot.slot())
+        match state.source.as_ref() {
+            None => Some(ActiveReleaseSource::Unversioned),
+            Some(ActiveUseSource::PlayerSlot(snapshot)) => {
+                let (Some(hand), Some(selection_generation)) = (hand, state.selection_generation)
+                else {
+                    return None;
+                };
+                (snapshot.stack().are_equal(item)
+                    && player.inventory.hand_selection_matches(
+                        hand,
+                        snapshot.slot(),
+                        selection_generation,
+                    )
+                    && player.inventory.slot_matches_snapshot(snapshot))
+                .then_some(ActiveReleaseSource::ExactSlot(snapshot.slot()))
+            }
+        }
     }
 
     /// Commits durability damage against the captured slot snapshot and
@@ -1763,6 +1812,7 @@ impl LivingEntity {
     fn clear_active_use_state_locked(&self, state: &mut ActiveUseState) -> Option<ItemStack> {
         Self::next_active_generation(state);
         state.source = None;
+        state.selection_generation = None;
         let prev = self
             .item_in_use
             .lock()
@@ -1823,6 +1873,7 @@ impl LivingEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             source: state.source.clone(),
+            selection_generation: state.selection_generation,
         })
     }
 
@@ -1849,9 +1900,8 @@ impl LivingEntity {
                     slot: snapshot.slot(),
                 };
                 if let Some(player) = caller.get_player()
-                    && expired.hand.is_some_and(|hand| {
-                        player.inventory.slot_is_current_hand(hand, snapshot.slot())
-                    })
+                    && let Some(hand) = expired.hand
+                    && let Some(selection_generation) = expired.selection_generation
                     && snapshot.stack().are_equal(&item)
                 {
                     let mut extras = Vec::new();
@@ -1863,7 +1913,17 @@ impl LivingEntity {
                     );
                     if player
                         .inventory
-                        .commit_slot_if_unchanged_with_snapshot(&snapshot, replacement)
+                        .with_validated_hand_selection(
+                            hand,
+                            snapshot.slot(),
+                            selection_generation,
+                            || {
+                                player
+                                    .inventory
+                                    .commit_slot_if_unchanged_with_snapshot(&snapshot, replacement)
+                            },
+                        )
+                        .flatten()
                         .is_some()
                     {
                         consumption = CompletionConsumption::PlayerExact { item, extras };
@@ -5947,7 +6007,13 @@ impl EntityBase for LivingEntity {
                 ActiveUseSource::PlayerSlot(snapshot) => snapshot.slot(),
             });
             let source_current = active.source.as_ref().is_none_or(|source| {
-                Self::active_use_source_current(caller, active.hand, source, &active.item)
+                Self::active_use_source_current(
+                    caller,
+                    active.hand,
+                    active.selection_generation,
+                    source,
+                    &active.item,
+                )
             });
             if source_current {
                 let denied_hand = {

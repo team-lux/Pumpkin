@@ -27,7 +27,7 @@ use crate::plugin::{
     PluginManager, RemoveOnInteractionRule, RemoveOnInteractionRuleLease,
     RemoveOnInteractionRuleOwnerId, RemoveOnInteractionRuleReadGuard,
     RemoveOnInteractionRuleRegistrationError, RemoveOnInteractionRuleRegistrationId,
-    RemoveOnInteractionRuleRegistry, login_cleanup_match,
+    RemoveOnInteractionRuleRegistry, login_cleanup_match_in_dimension,
 };
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
@@ -294,7 +294,9 @@ fn remove_declarative_login_cleanup_from_carried(
     dimension: &Dimension,
 ) -> CarriedItemRemoval {
     clean_carried_items(player, |stack| {
-        remove_matching_carried_items(stack, |stack| login_cleanup_match(rules, stack, dimension))
+        remove_matching_carried_items(stack, |stack| {
+            login_cleanup_match_in_dimension(rules, stack, dimension)
+        })
     })
 }
 

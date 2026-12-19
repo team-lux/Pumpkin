@@ -614,6 +614,22 @@ impl Drop for DenyRuleLease {
 }
 
 /// Matches one carried stack against registered [`DenyActions::LOGIN_CLEANUP`]
+/// rules in the Overworld without running a guest callback.
+///
+/// Only rules whose dimension scope includes the Overworld match. A rule without
+/// a base potion matches the item key alone. A rule naming a vanilla base potion
+/// matches only the stack's effective named potion id; when that potion entry
+/// exists but its stored type cannot be inspected, the result is
+/// [`CarriedItemMatch::Uninspectable`] if a named-potion rule could apply, so
+/// cleanup preserves and reports the stack instead of guessing. Empty stacks
+/// never match.
+#[must_use]
+pub fn login_cleanup_match(server: &Server, stack: &ItemStack) -> CarriedItemMatch {
+    let rules = server.deny_rules_read();
+    login_cleanup_match_in_dimension(&rules, stack, &Dimension::OVERWORLD)
+}
+
+/// Matches one carried stack against registered [`DenyActions::LOGIN_CLEANUP`]
 /// rules in `dimension` without running a guest callback.
 ///
 /// Only rules whose dimension scope includes `dimension` match. A rule without
@@ -624,7 +640,7 @@ impl Drop for DenyRuleLease {
 /// cleanup preserves and reports the stack instead of guessing. Empty stacks
 /// never match.
 #[must_use]
-pub(crate) fn login_cleanup_match(
+pub(crate) fn login_cleanup_match_in_dimension(
     rules: &DenyRuleReadGuard<'_>,
     stack: &ItemStack,
     dimension: &Dimension,

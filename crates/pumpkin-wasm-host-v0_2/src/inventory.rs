@@ -144,7 +144,24 @@ fn insert_into_provider(
     if stack.is_empty() { None } else { Some(stack) }
 }
 
-impl InventoryHost for PluginHostState {}
+impl InventoryHost for PluginHostState {
+    fn revoke_shared_storage(
+        &mut self,
+        storage: Option<u64>,
+        player: Option<String>,
+    ) -> wasmtime::Result<bool> {
+        let (Some(server), Some(owner)) = (&self.server, &self.name) else {
+            return Ok(false);
+        };
+        let Ok(uuid) = player.as_deref().map(uuid::Uuid::parse_str).transpose() else {
+            return Ok(false);
+        };
+        Ok(server
+            .player_data_storage
+            .grants
+            .revoke(owner, storage, uuid))
+    }
+}
 
 impl HostInventory for PluginHostState {
     fn get_size(&mut self, res: Resource<WitInventory>) -> wasmtime::Result<u32> {
@@ -753,6 +770,43 @@ fn slot_owner(
 }
 
 impl HostPlayerInventory for PluginHostState {
+    fn shared_access_current(
+        &mut self,
+        res: Resource<WitPlayerInventory>,
+        grant: u64,
+    ) -> wasmtime::Result<bool> {
+        let player = self.get(&res)?;
+        let Some(delegate) = slot_owner(self, player) else {
+            return Ok(false);
+        };
+        Ok(self.server.as_ref().is_some_and(|server| {
+            server
+                .player_data_storage
+                .grants
+                .acquire(grant, &delegate, player)
+                .is_some()
+        }))
+    }
+    fn grant_shared_storage(
+        &mut self,
+        res: Resource<WitPlayerInventory>,
+        storage: u64,
+        delegate: String,
+    ) -> wasmtime::Result<Option<u64>> {
+        let player = self.get(&res)?;
+        let Some(owner) = slot_owner(self, player) else {
+            return Ok(None);
+        };
+        Ok(self.server.as_ref().and_then(|server| {
+            server.player_data_storage.grants.issue(
+                &owner,
+                &self.storage_issuer,
+                &delegate,
+                player,
+                storage,
+            )
+        }))
+    }
     fn plugin_slot(
         &mut self,
         res: Resource<WitPlayerInventory>,
@@ -992,6 +1046,90 @@ fn update_cursor_stack(
 }
 
 impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+    async fn shared_slots(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        grant: u64,
+        first: u32,
+        count: u8,
+    ) -> wasmtime::Result<Result<Vec<(i64, Option<Resource<WitHostItemStack>>)>, ()>> {
+        if !(1..=54).contains(&count) || first.checked_add(u32::from(count) - 1).is_none() {
+            return Ok(Err(()));
+        }
+        let player = accessor.get_res(&res)?;
+        let Some(delegate) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Err(()));
+        };
+        let server = accessor.server()?;
+        let Some(grant) = server
+            .player_data_storage
+            .grants
+            .acquire(grant, &delegate, &player)
+        else {
+            return Ok(Err(()));
+        };
+        let result = super::run_blocking(accessor, move || {
+            (0..u32::from(count))
+                .map(|i| server.player_data_storage.shared_slot(&grant, first + i))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await?;
+        let Ok(rows) = result else {
+            return Ok(Err(()));
+        };
+        let mut result = Vec::with_capacity(rows.len());
+        for (revision, item) in rows {
+            let handle = item
+                .map(|stack| accessor.add_res(Arc::new(Mutex::new(stack))))
+                .transpose()?;
+            result.push((revision, handle));
+        }
+        Ok(Ok(result))
+    }
+
+    async fn transfer_shared_slot(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        view: Resource<WitInventory>,
+        grant: u64,
+        slot: u32,
+        revision: i64,
+        main_slot: u8,
+        deposit: bool,
+        expected: Resource<WitHostItemStack>,
+    ) -> wasmtime::Result<Result<bool, ()>> {
+        let expected = accessor.take_res(expected)?.lock().await.clone();
+        let player = accessor.get_res(&res)?;
+        let Some(delegate) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Ok(false));
+        };
+        let InventoryProvider::Generic(view) = accessor.get_res(&view)? else {
+            return Ok(Ok(false));
+        };
+        let server = accessor.server()?;
+        let Some(grant) = server
+            .player_data_storage
+            .grants
+            .acquire(grant, &delegate, &player)
+        else {
+            return Ok(Ok(false));
+        };
+        let actor = player.clone();
+        let result = super::run_blocking(accessor, move || {
+            server.player_data_storage.transfer_plugin_slot(
+                &actor,
+                &view,
+                pumpkin_core::data::player_server::PluginSlot::Shared(&grant, slot, revision),
+                main_slot,
+                deposit,
+                &expected,
+            )
+        })
+        .await?;
+        player.sync_inventory_to_client();
+        Ok(result.map_err(|error| tracing::error!("Shared inventory checkpoint failed: {error}")))
+    }
+
     async fn transfer_plugin_slot(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

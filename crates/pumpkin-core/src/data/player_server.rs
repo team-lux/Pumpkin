@@ -16,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 use uuid::Uuid;
 
+mod grants;
+pub use grants::{StorageGrant, StorageGrants};
+
 #[derive(Default)]
 struct SaveQueue {
     sequence: u64,
@@ -47,7 +50,7 @@ struct Snapshot {
 #[derive(Clone, Copy)]
 pub enum PluginSlot<'a> {
     Personal(&'a str, u8),
-    Shared(SharedSlot<'a>, i64),
+    Shared(&'a StorageGrant, u32, i64),
 }
 
 impl Snapshot {
@@ -93,6 +96,7 @@ impl Snapshot {
 /// This struct provides server-wide access to the `PlayerDataStorage` and
 /// convenience methods for player handling.
 pub struct ServerPlayerData {
+    pub grants: StorageGrants,
     storage: Arc<PlayerDataStorage>,
     save_interval: Duration,
     last_save: AtomicCell<Instant>,
@@ -144,6 +148,7 @@ impl ServerPlayerData {
     /// Creates a new `ServerPlayerData` with specified configuration.
     pub fn new(data_path: impl Into<PathBuf>, save_interval: Duration, enabled: bool) -> Self {
         Self {
+            grants: StorageGrants::default(),
             storage: Arc::new(PlayerDataStorage::new(data_path, enabled)),
             save_interval,
             last_save: AtomicCell::new(Instant::now()),
@@ -277,6 +282,53 @@ impl ServerPlayerData {
         })
     }
 
+    pub fn shared_slot(
+        &self,
+        grant: &StorageGrant,
+        slot: u32,
+    ) -> Result<(i64, Option<pumpkin_data::item_stack::ItemStack>), PlayerDataError> {
+        let Some(data) = self.storage.load_shared_slot(grant.key(slot))? else {
+            return Ok((0, None));
+        };
+        let invalid = || PlayerDataError::Nbt("Unreadable shared slot".into());
+        let revision = data.get_long("Revision").ok_or_else(invalid)?;
+        let item = if data.get("Item").is_some() {
+            let raw = data.get_compound("Item").ok_or_else(invalid)?;
+            let item =
+                pumpkin_data::item_stack::ItemStack::read_item_stack(raw).ok_or_else(invalid)?;
+            if item.is_empty() || item.to_nbt().as_ref() != Some(raw) {
+                return Err(invalid());
+            }
+            Some(item)
+        } else {
+            None
+        };
+        Ok((revision, item))
+    }
+
+    fn transfer_source<'a>(
+        &self,
+        player: &Player,
+        target: PluginSlot<'a>,
+    ) -> Result<
+        Option<pumpkin_inventory::player::player_inventory::TransferSlot<'a>>,
+        PlayerDataError,
+    > {
+        use pumpkin_inventory::player::player_inventory::TransferSlot;
+        match target {
+            PluginSlot::Personal(owner, slot) => Ok(Some(TransferSlot::Personal(owner, slot))),
+            PluginSlot::Shared(grant, ..) if !grant.matches_player(player) => Ok(None),
+            PluginSlot::Shared(grant, slot, revision) => {
+                let data = self
+                    .storage
+                    .load_shared_slot(grant.key(slot))?
+                    .unwrap_or_default();
+                Ok((data.get_long("Revision").unwrap_or(0) == revision)
+                    .then_some(TransferSlot::Shared(data)))
+            }
+        }
+    }
+
     /// Called on a blocking worker. Acquire the screen only after extracting player data.
     pub fn transfer_plugin_slot(
         &self,
@@ -288,7 +340,7 @@ impl ServerPlayerData {
         expected: &pumpkin_data::item_stack::ItemStack,
     ) -> Result<bool, PlayerDataError> {
         use crate::plugin::api::gui::PluginScreenHandler;
-        use pumpkin_inventory::player::player_inventory::{PlayerInventory, TransferSlot};
+        use pumpkin_inventory::player::player_inventory::PlayerInventory;
         // Tick updates briefly lock the handler. Never wait indefinitely on a
         // screen that may itself be waiting for a plugin callback.
         fn acquire<T: ?Sized>(
@@ -308,15 +360,8 @@ impl ServerPlayerData {
         if !self.persists(player) {
             return Ok(false);
         }
-        let source = match target {
-            PluginSlot::Personal(owner, slot) => TransferSlot::Personal(owner, slot),
-            PluginSlot::Shared(key, revision) => {
-                let data = self.storage.load_shared_slot(key)?.unwrap_or_default();
-                if data.get_long("Revision").unwrap_or(0) != revision {
-                    return Ok(false);
-                }
-                TransferSlot::Shared(data)
-            }
+        let Some(source) = self.transfer_source(player, target)? else {
+            return Ok(false);
         };
         let Some(mut snapshot) = self.snapshot(player, false) else {
             return Ok(false);
@@ -374,8 +419,9 @@ impl ServerPlayerData {
                         outcome = snapshot.save(&self.storage);
                         matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
                     }
-                    (PluginSlot::Shared(key, revision), Some(data)) => {
-                        let result = snapshot.save_shared(&self.storage, key, revision, data);
+                    (PluginSlot::Shared(grant, slot, revision), Some(data)) => {
+                        let result =
+                            snapshot.save_shared(&self.storage, grant.key(slot), revision, data);
                         let published =
                             matches!(result, Ok(true) | Err(PlayerDataError::Published(_)));
                         outcome = result.map(|_| ());

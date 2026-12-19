@@ -32,4 +32,4 @@
 //! }
 //! ```
 
-pub use crate::wit::pumpkin::plugin::inventory::{Inventory, PlayerInventory};
+pub use crate::wit::pumpkin::plugin::inventory::{Inventory, PlayerInventory, revoke_shared_storage};

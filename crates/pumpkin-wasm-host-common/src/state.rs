@@ -184,6 +184,7 @@ impl Drop for ResourceCapacityReservation {
 }
 
 pub struct PluginHostState {
+    pub storage_issuer: Arc<()>,
     pub wasi_ctx: WasiCtx,
     pub wasi_http_ctx: WasiHttpCtx,
     pub wasi_http_hooks: PluginHttpHooks,
@@ -213,6 +214,7 @@ impl PluginHostState {
     pub fn new() -> Self {
         let resource_table = ResourceTable::new();
         Self {
+            storage_issuer: Arc::new(()),
             wasi_ctx: WasiCtxBuilder::new()
                 .inherit_stdout() // allow messages & errors to be printed
                 .inherit_stderr() // before `on_load`, e.g. during metadata retrieval

@@ -4,6 +4,10 @@ interface inventory {
     use item-stack.{item-stack};
     use common.{hand};
 
+    /// Revoke matching grants owned by this plugin. False means a grant is in use;
+    /// do not commit the access change until revocation succeeds.
+    revoke-shared-storage: func(storage: option<u64>, player: option<string>) -> bool;
+
     /// Common inventory resource used across GUIs, player inventories, and containers.
     resource inventory {
         /// Returns the number of slots in this inventory.
@@ -96,6 +100,15 @@ interface inventory {
 
     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
     resource player-inventory {
+        /// Bound to this player session, the issuer instance and the named delegate.
+        grant-shared-storage: func(storage: u64, delegate: string) -> option<u64>;
+        shared-access-current: func(grant: u64) -> bool;
+
+        /// At most 54 slots. Each revision applies only to its corresponding item.
+        shared-slots: async func(grant: u64, first: u32, count: u8) -> result<list<tuple<s64, option<item-stack>>>>;
+
+        /// As for transfer-plugin-slot, including its uncertain-save semantics.
+        transfer-shared-slot: async func(view: borrow<inventory>, grant: u64, slot: u32, revision: s64, main-slot: u8, deposit: bool, expected: item-stack) -> result<bool>;
         /// Read a snapshot from the calling plugin's persistent player slots.
         /// An empty slot is ok(none); unreadable or unavailable storage is err.
         plugin-slot: func(slot: u8) -> result<option<item-stack>>;

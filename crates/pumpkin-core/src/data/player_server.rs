@@ -22,7 +22,7 @@ pub use grants::{StorageGrant, StorageGrants};
 #[derive(Default)]
 struct SaveQueue {
     sequence: u64,
-    writers: HashMap<Uuid, Weak<Mutex<u64>>>,
+    writers: HashMap<Uuid, (Weak<Mutex<u64>>, u64)>,
     sessions: HashMap<Uuid, CancellationToken>,
 }
 
@@ -123,7 +123,10 @@ impl ServerPlayerData {
             }
             queue.sessions.insert(uuid, CancellationToken::new());
             (
-                queue.writers.get(&uuid).and_then(Weak::upgrade),
+                queue
+                    .writers
+                    .get(&uuid)
+                    .and_then(|(writer, _)| writer.upgrade()),
                 queue.sequence,
             )
         };
@@ -193,7 +196,7 @@ impl ServerPlayerData {
             self.last_save.store(now);
             self.queue()
                 .writers
-                .retain(|_, writer| writer.strong_count() != 0);
+                .retain(|_, (writer, _)| writer.strong_count() != 0);
             let mut snapshots = Vec::new();
             for world in server.worlds.load().iter() {
                 for player in world.players.load().iter() {
@@ -270,13 +273,15 @@ impl ServerPlayerData {
                 return None;
             }
             queue.sequence += 1;
-            let entry = queue.writers.entry(uuid).or_default();
+            let sequence = queue.sequence;
+            let (entry, reserved) = queue.writers.entry(uuid).or_default();
+            *reserved = sequence;
             let writer = entry.upgrade().unwrap_or_else(|| {
                 let writer = Arc::new(Mutex::new(0));
                 *entry = Arc::downgrade(&writer);
                 writer
             });
-            (queue.sequence, writer)
+            (sequence, writer)
         };
         let mut data = NbtCompound::new();
         player.write_nbt(&mut data);
@@ -411,18 +416,16 @@ impl ServerPlayerData {
             deposit,
             expected,
             |main, extra, shared| {
-                // A concurrent snapshot already extracted before the main lock could
-                // otherwise replace the transfer. New snapshots wait for that lock.
+                // Older queued saves are fenced by the writer sequence. A newer
+                // reservation may already have captured the pre-transfer inventory.
                 {
-                    let _queue = self.queue();
+                    let queue = self.queue();
                     if player.client.closed()
                         || player.living_entity.health.load() <= 0.0
-                        || Arc::strong_count(&snapshot.writer) != 1
-                        || *snapshot
-                            .writer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            >= snapshot.sequence
+                        || queue
+                            .writers
+                            .get(&snapshot.uuid)
+                            .is_none_or(|(_, reserved)| *reserved != snapshot.sequence)
                     {
                         return false;
                     }

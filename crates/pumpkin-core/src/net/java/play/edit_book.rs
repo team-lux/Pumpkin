@@ -1,7 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::net::java::play::use_item::force_inventory_slot;
-use crate::plugin::java_overworld_remove_on_interaction_stack_in_slot_from_snapshot;
+use crate::plugin::java_remove_on_interaction_stack_in_slot_from_snapshot;
 use pumpkin_config::BookSizeConfig;
 use pumpkin_inventory::player::player_inventory::SnapshotSlotRemoval;
 
@@ -42,7 +42,7 @@ impl JavaClient {
         if let Some(server) = &server
             && server.has_remove_on_interaction_rules()
         {
-            match java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
+            match java_remove_on_interaction_stack_in_slot_from_snapshot(
                 server,
                 player,
                 &snapshot,

@@ -12,45 +12,56 @@
 //! A rule without a base potion matches any stack with the exact item key; a rule
 //! naming a vanilla base potion matches only a stack whose effective named
 //! vanilla base potion is that potion. Custom-effect contents without a named
-//! potion id do not match a named rule. If a named-potion rule could apply to a
-//! stack whose `PotionContents` stored type is uninspectable, the lookup is
-//! [`RemoveOnInteractionMatch::Uninspectable`] and the removal helper fails
-//! closed by preserving the stack instead of guessing. Empty stacks never match.
-//! Existing gameplay helpers remain Java Overworld scoped and match only rules
-//! whose dimension scope includes the Overworld; the read guard exposes an
-//! explicit-dimension matcher for later routes.
+//! potion id do not match a named rule. If a named-potion rule that applies in
+//! the checked dimension could apply to a stack whose `PotionContents` stored
+//! type is uninspectable, the lookup is [`RemoveOnInteractionMatch::Uninspectable`]
+//! and destructive helpers fail closed by preserving the stack instead of
+//! guessing. Empty stacks never match.
 //!
-//! The removal helper is scoped to Java players in the Overworld and takes the
-//! exact supplied inventory slot index; it never resolves `selected_slot`, so a
-//! concurrent selected-slot change cannot redirect the removal to another slot.
-//! It inspects and removes the slot atomically under the appropriate inventory
-//! lock. A matched slot is replaced with an empty stack, discarding all stack
-//! data including bundle contents; no other slot is touched. The snapshot
-//! helper also cancels an active hand use only when that use is owned by the
-//! exact removed snapshot state (same storage slot, storage identity, mutation
+//! The Java current-dimension helpers and the writable-book route evaluate each
+//! rule's dimension scope in the Java player's current world dimension; rules
+//! constructed without an explicit scope remain Overworld-only, and Bedrock and
+//! simulated players never match. The preexisting
+//! [`java_overworld_remove_on_interaction_match`],
+//! [`java_overworld_remove_on_interaction_stack_in_slot`],
+//! [`java_overworld_remove_on_interaction_stack_in_slot_from_snapshot`], and
+//! [`remove_on_interaction_match_in`] helpers remain Java Overworld scoped and
+//! match only rules whose dimension scope includes the Overworld; the read guard
+//! and the current-dimension helpers evaluate explicit rule dimension scopes
+//! rather than only the Overworld. No other interaction routes are covered.
+//!
+//! The removal helpers are scoped to Java players and take the exact supplied
+//! inventory slot index; they never resolve `selected_slot`, so a concurrent
+//! selected-slot change cannot redirect the removal to another slot. They
+//! inspect and remove the slot atomically under the appropriate inventory lock.
+//! A matched slot is replaced with an empty stack, discarding all stack data
+//! including bundle contents; no other slot is touched. The snapshot helpers
+//! also cancel an active hand use only when that use is owned by the exact
+//! removed snapshot state (same storage slot, storage identity, mutation
 //! generation, and stack), leaving unrelated or newer active uses untouched.
-//! The helper runs no guest callback and performs no client synchronization;
-//! neither runs under its registry or inventory lock. Registration itself does
-//! not remove, scan, mutate, or cancel anything.
+//! The helpers run no guest callback and perform no client synchronization;
+//! neither runs under a registry or inventory lock. Registration itself does not
+//! remove, scan, mutate, or cancel anything.
 //!
-//! In this increment the Java Overworld writable-book edit/sign packet route
-//! consults the registry. It validates the packet's exact source slot (hotbar or
-//! off-hand), snapshots that slot, and atomically removes only that validated
-//! snapshot's writable-book stack when a rule matches. The snapshot's storage
-//! identity, equipment mapping, mutation generation, and stack contents are
-//! verified under the same slot lock as the rule match and removal, so a slot
-//! that changed after the snapshot is a conflict: nothing is removed and the
-//! exact slot is resynchronized instead of deleting a replacement stack. Removal
-//! runs before firing the edit event, synchronizes only that exact slot after the
-//! registry and inventory locks are released, and cancels the edit; it never
-//! scans the inventory and no host-side item list is involved. When no rule
-//! matches, the edit/sign event and replacement proceed as before, and the
-//! replacement is committed only while the pre-event slot snapshot's storage
-//! identity, mutation generation, and stack remain unchanged under the slot
-//! lock, so a plugin callback's inventory change is never overwritten and an ABA
-//! change cannot be committed over. Other interaction routes (item/block use,
-//! entity interact and attack, digging, swings, inventory UI actions, dropping,
-//! pickup, crafting, and signs) are not covered by this increment.
+//! In this increment the Java writable-book edit/sign packet route consults the
+//! registry in the player's current dimension. It validates the packet's exact
+//! source slot (hotbar or off-hand), snapshots that slot, and atomically removes
+//! only that validated snapshot's writable-book stack when a rule matches. The
+//! snapshot's storage identity, equipment mapping, mutation generation, and
+//! stack contents are verified under the same slot lock as the rule match and
+//! removal, so a slot that changed after the snapshot is a conflict: nothing is
+//! removed and the exact slot is resynchronized instead of deleting a
+//! replacement stack. Removal runs before firing the edit event, synchronizes
+//! only that exact slot after the registry and inventory locks are released, and
+//! cancels the edit; it never scans the inventory and no host-side item list is
+//! involved. When no rule matches, the edit/sign event and replacement proceed
+//! as before, and the replacement is committed only while the pre-event slot
+//! snapshot's storage identity, mutation generation, and stack remain unchanged
+//! under the slot lock, so a plugin callback's inventory change is never
+//! overwritten and an ABA change cannot be committed over. Other interaction
+//! routes (item/block use, entity interact and attack, digging, swings,
+//! inventory UI actions, dropping, pickup, crafting, and signs) are not covered
+//! by this increment.
 //!
 //! Active-use coverage in this increment: Java player uses started from exact
 //! hand snapshots (consume/shield/kinetic item-use preparation and bow, bundle,
@@ -109,7 +120,7 @@ use thiserror::Error;
 use super::rule_dimension_scope::RuleDimensionScope;
 use crate::entity::player::Player;
 use crate::item::potion::PotionContents;
-use crate::plugin::java_overworld_in_scope;
+use crate::plugin::{java_in_scope, java_overworld_in_scope};
 use crate::server::Server;
 
 /// Maximum UTF-8 byte length of a remove-on-interaction rule's item key.
@@ -267,9 +278,10 @@ pub enum RemoveOnInteractionMatch {
 
 /// Server-owned registry of plugin-declared remove-on-interaction rules.
 ///
-/// The registry is in memory only. The Java Overworld writable-book edit/sign
-/// packet route consults it in this increment and matches rules whose dimension
-/// scope includes the Overworld; other interaction routes and dimensions are not
+/// The registry is in memory only. The Java writable-book edit/sign packet route
+/// consults it in the player's current world dimension and matches rules whose
+/// dimension scope includes that dimension; rules constructed without an
+/// explicit scope remain Overworld-only. Other interaction routes are not
 /// enforced yet.
 #[derive(Default)]
 pub struct RemoveOnInteractionRuleRegistry {
@@ -514,11 +526,15 @@ impl Drop for RemoveOnInteractionRuleLease {
 /// Overworld match; other players or dimension scopes never match. Empty stacks
 /// never match. A rule without a base potion matches any stack with the exact
 /// item key; a rule naming a base potion matches only that effective named
-/// vanilla potion id. When named-potion rules exist for the item in this scope
-/// but the stack's potion contents cannot be inspected, the result is
-/// [`RemoveOnInteractionMatch::Uninspectable`], so destructive callers preserve
-/// the stack instead of guessing. The guard must not be held across plugin
-/// callbacks or client synchronization.
+/// vanilla potion id. When named-potion rules that apply to the Overworld exist
+/// for the item but the stack's potion contents cannot be inspected, the result
+/// is [`RemoveOnInteractionMatch::Uninspectable`], so destructive callers
+/// preserve the stack instead of guessing. The guard must not be held across
+/// plugin callbacks or client synchronization.
+///
+/// This legacy helper remains Java Overworld scoped; use
+/// [`remove_on_interaction_match_in_player_dimension`] for the Java player's
+/// current dimension.
 #[must_use]
 pub fn remove_on_interaction_match_in(
     rules: &RemoveOnInteractionRuleReadGuard<'_>,
@@ -531,13 +547,41 @@ pub fn remove_on_interaction_match_in(
     rules.match_stack_in_dimension(stack, &Dimension::OVERWORLD)
 }
 
+/// Matches one stack against registered remove-on-interaction rules in the Java
+/// player's current world dimension while the caller holds the registry read
+/// guard.
+///
+/// Only Java players and rules whose dimension scope includes the player's
+/// current dimension match; Bedrock and simulated players never match. Empty
+/// stacks never match. A rule without a base potion matches any stack with the
+/// exact item key; a rule naming a base potion matches only that effective named
+/// vanilla potion id. When named-potion rules that apply in the player's current
+/// dimension exist for the item but the stack's potion contents cannot be
+/// inspected, the result is [`RemoveOnInteractionMatch::Uninspectable`], so
+/// destructive callers preserve the stack instead of guessing. The guard must
+/// not be held across plugin callbacks or client synchronization.
+#[must_use]
+pub fn remove_on_interaction_match_in_player_dimension(
+    rules: &RemoveOnInteractionRuleReadGuard<'_>,
+    player: &Player,
+    stack: &ItemStack,
+) -> RemoveOnInteractionMatch {
+    if !java_in_scope(player) {
+        return RemoveOnInteractionMatch::NoMatch;
+    }
+    let world = player.world();
+    rules.match_stack_in_dimension(stack, &world.dimension)
+}
+
 /// Returns the point-in-time remove-on-interaction match for this Java Overworld
 /// player and stack.
 ///
-/// Only rules whose dimension scope includes the Overworld match. The registry
-/// read lock is released before returning. This does not remove or mutate
-/// anything; use [`java_overworld_remove_on_interaction_stack_in_slot`] for the
-/// exact-slot atomic removal.
+/// Only Java Overworld players and rules whose dimension scope includes the
+/// Overworld match. The registry read lock is released before returning. This
+/// does not remove or mutate anything; use
+/// [`java_overworld_remove_on_interaction_stack_in_slot`] for the exact-slot
+/// atomic removal. For the player's current dimension, use
+/// [`java_remove_on_interaction_match`].
 #[must_use]
 pub fn java_overworld_remove_on_interaction_match(
     server: &Server,
@@ -549,6 +593,27 @@ pub fn java_overworld_remove_on_interaction_match(
     }
     let rules = server.remove_on_interaction_rules_read();
     rules.match_stack_in_dimension(stack, &Dimension::OVERWORLD)
+}
+
+/// Returns the point-in-time remove-on-interaction match for this Java player
+/// and stack in the player's current world dimension.
+///
+/// Only Java players and rules whose dimension scope includes the player's
+/// current dimension match; Bedrock and simulated players never match. The
+/// registry read lock is released before returning. This does not remove or
+/// mutate anything; use [`java_remove_on_interaction_stack_in_slot`] for the
+/// exact-slot atomic removal.
+#[must_use]
+pub fn java_remove_on_interaction_match(
+    server: &Server,
+    player: &Player,
+    stack: &ItemStack,
+) -> RemoveOnInteractionMatch {
+    if !java_in_scope(player) {
+        return RemoveOnInteractionMatch::NoMatch;
+    }
+    let rules = server.remove_on_interaction_rules_read();
+    remove_on_interaction_match_in_player_dimension(&rules, player, stack)
 }
 
 /// Atomically inspects and removes the stack in the exact supplied inventory
@@ -566,6 +631,10 @@ pub fn java_overworld_remove_on_interaction_match(
 /// unknown slot, no match, or an uninspectable named-potion candidate is left
 /// unchanged. No guest callback and no client synchronization runs under these
 /// locks; the caller must synchronize the exact slot afterwards if needed.
+///
+/// This legacy helper remains Java Overworld scoped; use
+/// [`java_remove_on_interaction_stack_in_slot`] for the player's current
+/// dimension.
 #[must_use]
 pub fn java_overworld_remove_on_interaction_stack_in_slot(
     server: &Server,
@@ -580,6 +649,42 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
         .inventory
         .take_slot_if(slot_index, |stack| {
             remove_on_interaction_match_in(&rules, player, stack) == RemoveOnInteractionMatch::Match
+        })
+        .is_some()
+}
+
+/// Atomically inspects and removes the stack in the exact supplied inventory
+/// slot when a registered rule matches it in the Java player's current world
+/// dimension.
+///
+/// Scope is Java players and rules whose dimension scope includes the player's
+/// current dimension; Bedrock and simulated players and other scopes are left
+/// unchanged. `slot_index` is an exact player inventory slot (main inventory or
+/// equipment), never a selected-slot lookup, so a concurrent selected-slot
+/// change cannot redirect the removal. The registry read guard is taken first
+/// and then the inventory slot lock is held across the match and replacement; no
+/// other path holds an inventory lock while acquiring this registry. On a
+/// definite match the slot is replaced with an empty stack, discarding the
+/// entire stack data including any bundle contents; unrelated slots are
+/// untouched. An empty slot, unknown slot, no match, or an uninspectable
+/// named-potion candidate is left unchanged. No guest callback and no client
+/// synchronization runs under these locks; the caller must synchronize the exact
+/// slot afterwards if needed.
+#[must_use]
+pub fn java_remove_on_interaction_stack_in_slot(
+    server: &Server,
+    player: &Player,
+    slot_index: usize,
+) -> bool {
+    if !java_in_scope(player) {
+        return false;
+    }
+    let rules = server.remove_on_interaction_rules_read();
+    player
+        .inventory
+        .take_slot_if(slot_index, |stack| {
+            remove_on_interaction_match_in_player_dimension(&rules, player, stack)
+                == RemoveOnInteractionMatch::Match
         })
         .is_some()
 }
@@ -604,6 +709,10 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot(
 /// gap. Cancellation side effects run after the registry and active-use locks
 /// are released. No guest callback and no client synchronization runs under
 /// those locks; the caller must synchronize the exact slot afterwards.
+///
+/// This legacy helper remains Java Overworld scoped; use
+/// [`java_remove_on_interaction_stack_in_slot_from_snapshot`] for the player's
+/// current dimension.
 #[must_use]
 pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
     server: &Server,
@@ -622,6 +731,59 @@ pub fn java_overworld_remove_on_interaction_stack_in_slot_from_snapshot(
             |stack| {
                 predicate(stack)
                     && remove_on_interaction_match_in(&rules, player, stack)
+                        == RemoveOnInteractionMatch::Match
+            },
+        )
+    };
+    if let Some(cleared) = cleared {
+        player
+            .living_entity
+            .finish_active_use_cancellation(&cleared);
+    }
+    result
+}
+
+/// Atomically inspects and removes the exact slot of `snapshot` when the slot
+/// still matches that snapshot and a registered rule matches its stack in the
+/// Java player's current world dimension.
+///
+/// Scope and replacement semantics are the same as
+/// [`java_remove_on_interaction_stack_in_slot`]: only Java players and rules
+/// whose dimension scope includes the player's current dimension match, while
+/// Bedrock and simulated players and other scopes are left unchanged. The
+/// snapshot's storage identity, equipment mapping, mutation generation, and
+/// stack contents are verified under the same slot lock as the predicate and
+/// removal, so a stack that replaced the validated snapshot is reported as
+/// [`SnapshotSlotRemoval::Conflict`] and left untouched instead of being
+/// deleted. `NotMatched` means the slot still matched the snapshot but the
+/// predicate or registry rejected it; `Removed` carries the discarded stack.
+///
+/// On [`SnapshotSlotRemoval::Removed`], an active hand use is cancelled
+/// atomically with the removal only when its versioned Java source is the exact
+/// removed snapshot state; a newer or different-slot active use is left
+/// untouched. Cancellation shares the active-use -> inventory lock order and
+/// holds the active-use lock across both, so no new active use can start in the
+/// gap. Cancellation side effects run after the registry and active-use locks
+/// are released. No guest callback and no client synchronization runs under
+/// those locks; the caller must synchronize the exact slot afterwards.
+#[must_use]
+pub fn java_remove_on_interaction_stack_in_slot_from_snapshot(
+    server: &Server,
+    player: &Player,
+    snapshot: &SlotSnapshot,
+    predicate: impl FnOnce(&ItemStack) -> bool,
+) -> SnapshotSlotRemoval {
+    if !java_in_scope(player) {
+        return SnapshotSlotRemoval::NotMatched;
+    }
+    let (result, cleared) = {
+        let rules = server.remove_on_interaction_rules_read();
+        player.living_entity.remove_slot_and_cancel_active_use(
+            &player.inventory,
+            snapshot,
+            |stack| {
+                predicate(stack)
+                    && remove_on_interaction_match_in_player_dimension(&rules, player, stack)
                         == RemoveOnInteractionMatch::Match
             },
         )

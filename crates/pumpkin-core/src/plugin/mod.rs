@@ -66,7 +66,9 @@ pub use remove_on_interaction_rules::{
     RemoveOnInteractionRuleRegistrationId, RemoveOnInteractionRuleRegistry,
     java_overworld_remove_on_interaction_match, java_overworld_remove_on_interaction_stack_in_slot,
     java_overworld_remove_on_interaction_stack_in_slot_from_snapshot,
-    remove_on_interaction_match_in,
+    java_remove_on_interaction_match, java_remove_on_interaction_stack_in_slot,
+    java_remove_on_interaction_stack_in_slot_from_snapshot, remove_on_interaction_match_in,
+    remove_on_interaction_match_in_player_dimension,
 };
 pub use rule_dimension_scope::RuleDimensionScope;
 use unload::{UnloadGuard, release_library};

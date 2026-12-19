@@ -9,6 +9,18 @@ pub(super) type SlotIndex = HashMap<String, BTreeSet<u32>>;
 
 const JOURNAL: &str = "shared-transfer.pending";
 
+pub(super) enum Recovery {
+    Unknown,
+    Player(Uuid),
+    Clean,
+}
+
+impl Recovery {
+    fn unrelated(&self, player: Option<Uuid>) -> bool {
+        matches!((self, player), (Self::Player(owner), Some(id)) if *owner != id)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct SharedSlot<'a> {
     pub owner: &'a str,
@@ -46,27 +58,41 @@ fn revision(data: &NbtCompound) -> Result<i64, Error> {
 }
 
 impl PlayerDataStorage {
-    pub(super) fn ready(&self) -> Result<RwLockReadGuard<'_, bool>, Error> {
+    pub(super) fn ready(
+        &self,
+        player: Option<Uuid>,
+    ) -> Result<RwLockReadGuard<'_, Recovery>, Error> {
         loop {
             let guard = self.recovery_pending.read().map_err(|_| invalid())?;
-            if !*guard {
+            if matches!(*guard, Recovery::Clean) || guard.unrelated(player) {
                 return Ok(guard);
             }
             drop(guard);
             let mut pending = self.recovery_pending.write().map_err(|_| invalid())?;
-            self.recover(&mut pending)?;
+            if let Err(error) = self.recover(&mut pending)
+                && !pending.unrelated(player)
+            {
+                return Err(error);
+            }
         }
     }
 
-    fn recover(&self, pending: &mut bool) -> Result<(), Error> {
-        if *pending {
+    fn recover(&self, pending: &mut Recovery) -> Result<(), Error> {
+        if !matches!(pending, Recovery::Clean) {
             // A previous transfer's directory error must never signal that a new save committed.
             if let Some(record) = Self::read_data(&self.data_path.join(JOURNAL))? {
+                let owner = Uuid::parse_str(record.get_string("Player").ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                if matches!(pending, Recovery::Player(id) if *id != owner) {
+                    *pending = Recovery::Unknown;
+                    return Err(invalid());
+                }
+                *pending = Recovery::Player(owner);
                 self.apply(&record, None).map_err(io::Error::other)?;
             } else if self.data_path.try_exists()? {
                 self.sync_directory()?;
             }
-            *pending = false;
+            *pending = Recovery::Clean;
         }
         Ok(())
     }
@@ -119,7 +145,7 @@ impl PlayerDataStorage {
         if !self.save_enabled {
             return Err(invalid());
         }
-        let _guard = self.ready()?;
+        let _guard = self.ready(None)?;
         let data = Self::read_data(&key.path(self)?)?;
         if let Some(slot) = &data {
             revision(slot)?;
@@ -137,7 +163,7 @@ impl PlayerDataStorage {
         if !self.save_enabled || width == 0 {
             return Err(invalid());
         }
-        let _guard = self.ready()?;
+        let _guard = self.ready(None)?;
         let mut cache = self.shared_index.lock().map_err(|_| invalid())?;
         if cache.is_none() {
             let mut index = SlotIndex::new();
@@ -228,10 +254,10 @@ impl PlayerDataStorage {
         staged
             .persist_noclobber(self.data_path.join(JOURNAL))
             .map_err(|e| e.error)?;
-        *pending = true;
+        *pending = Recovery::Player(uuid);
         self.apply(&record, Some(prepared))
             .map_err(|e| Error::Published(Box::new(e)))?;
-        *pending = false;
+        *pending = Recovery::Clean;
         Ok(true)
     }
 }

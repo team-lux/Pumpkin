@@ -18,7 +18,7 @@ pub struct PlayerDataStorage {
     data_path: PathBuf,
     /// Whether player data saving is enabled
     save_enabled: bool,
-    recovery_pending: RwLock<bool>,
+    recovery_pending: RwLock<shared::Recovery>,
     shared_index: std::sync::Mutex<Option<shared::SlotIndex>>,
 }
 
@@ -50,7 +50,7 @@ impl PlayerDataStorage {
         Self {
             data_path: path,
             save_enabled: enabled,
-            recovery_pending: RwLock::new(true),
+            recovery_pending: RwLock::new(shared::Recovery::Unknown),
             shared_index: std::sync::Mutex::default(),
         }
     }
@@ -93,7 +93,7 @@ impl PlayerDataStorage {
             return Ok((false, NbtCompound::new()));
         }
 
-        let _guard = self.ready()?;
+        let _guard = self.ready(Some(*uuid))?;
         let path = self.get_player_data_path(uuid);
         let data = Self::read_data(&path)?;
         Ok((data.is_some(), data.unwrap_or_default()))
@@ -141,7 +141,7 @@ impl PlayerDataStorage {
 
         create_dir_all(&self.data_path)?;
         let staged = self.stage(data)?;
-        let _guard = self.ready()?;
+        let _guard = self.ready(Some(*uuid))?;
         self.install(&self.get_player_data_path(uuid), staged)?;
         debug!("Saved player data for {uuid} to disk");
         Ok(())

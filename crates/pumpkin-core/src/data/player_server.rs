@@ -6,12 +6,42 @@ use crossbeam::atomic::AtomicCell;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 use tracing::{debug, error};
+use uuid::Uuid;
+
+#[derive(Default)]
+struct SaveQueue {
+    sequence: u64,
+    writers: HashMap<Uuid, Weak<Mutex<u64>>>,
+}
+
+struct Snapshot {
+    uuid: Uuid,
+    sequence: u64,
+    writer: Arc<Mutex<u64>>,
+    data: NbtCompound,
+}
+
+impl Snapshot {
+    fn save(self, storage: &PlayerDataStorage) -> Result<(), PlayerDataError> {
+        let mut latest = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sequence <= *latest {
+            return Ok(());
+        }
+        // A directory sync can fail after replacement. Never retry an older image.
+        *latest = self.sequence;
+        storage.save_player_data(&self.uuid, self.data)
+    }
+}
 
 /// Helper for managing player data in the server context.
 ///
@@ -21,6 +51,7 @@ pub struct ServerPlayerData {
     storage: Arc<PlayerDataStorage>,
     save_interval: Duration,
     last_save: AtomicCell<Instant>,
+    saves: Mutex<SaveQueue>,
 }
 
 impl ServerPlayerData {
@@ -30,6 +61,7 @@ impl ServerPlayerData {
             storage: Arc::new(PlayerDataStorage::new(data_path, enabled)),
             save_interval,
             last_save: AtomicCell::new(Instant::now()),
+            saves: Mutex::default(),
         }
     }
 
@@ -68,16 +100,20 @@ impl ServerPlayerData {
 
         if should_save && self.storage.is_save_enabled() {
             self.last_save.store(now);
-            // Snapshot all online players periodically across all worlds
+            self.saves
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .writers
+                .retain(|_, writer| writer.strong_count() != 0);
             let mut snapshots = Vec::new();
             for world in server.worlds.load().iter() {
                 for player in world.players.load().iter() {
                     if !player.client.should_persist_player_data() {
                         continue;
                     }
-                    let mut nbt = NbtCompound::new();
-                    player.write_nbt(&mut nbt);
-                    snapshots.push((player.gameprofile.id, nbt));
+                    if let Some(snapshot) = self.snapshot(player, false) {
+                        snapshots.push(snapshot);
+                    }
                 }
             }
 
@@ -89,8 +125,9 @@ impl ServerPlayerData {
             // The tick runs on a simulation thread with no Tokio context, so use the
             // server's runtime handle instead of `tokio::task::spawn_blocking`.
             server.runtime.spawn_blocking(move || {
-                for (uuid, nbt) in snapshots {
-                    if let Err(e) = storage.save_player_data(&uuid, nbt) {
+                for snapshot in snapshots {
+                    let uuid = snapshot.uuid;
+                    if let Err(e) = snapshot.save(&storage) {
                         error!("Failed to save player data for {uuid}: {e}");
                     }
                 }
@@ -160,6 +197,36 @@ impl ServerPlayerData {
         }
     }
 
+    fn snapshot(&self, player: &Player, include_closed: bool) -> Option<Snapshot> {
+        let uuid = player.gameprofile.id;
+        // Reserve before extraction without waiting for disk I/O on the tick thread.
+        let (sequence, writer) = {
+            let mut queue = self
+                .saves
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !include_closed && player.client.closed() {
+                return None;
+            }
+            queue.sequence += 1;
+            let entry = queue.writers.entry(uuid).or_default();
+            let writer = entry.upgrade().unwrap_or_else(|| {
+                let writer = Arc::new(Mutex::new(0));
+                *entry = Arc::downgrade(&writer);
+                writer
+            });
+            (queue.sequence, writer)
+        };
+        let mut data = NbtCompound::new();
+        player.write_nbt(&mut data);
+        Some(Snapshot {
+            uuid,
+            sequence,
+            writer,
+            data,
+        })
+    }
+
     /// Extracts and saves data from a player.
     ///
     /// This function extracts NBT data from a player and saves it to disk.
@@ -176,11 +243,9 @@ impl ServerPlayerData {
             return Ok(());
         }
 
-        let uuid = player.gameprofile.id;
-        let mut nbt = NbtCompound::new();
-        player.write_nbt(&mut nbt);
-
-        self.storage.save_player_data(&uuid, nbt)?;
+        if let Some(snapshot) = self.snapshot(player, true) {
+            snapshot.save(&self.storage)?;
+        }
         Ok(())
     }
 }

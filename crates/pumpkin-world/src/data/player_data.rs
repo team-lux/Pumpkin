@@ -139,18 +139,27 @@ impl PlayerDataStorage {
             return Ok(());
         }
 
-        let _guard = self.ready()?;
         create_dir_all(&self.data_path)?;
-        self.replace(&self.get_player_data_path(uuid), data)?;
+        let staged = self.stage(data)?;
+        let _guard = self.ready()?;
+        self.install(&self.get_player_data_path(uuid), staged)?;
         debug!("Saved player data for {uuid} to disk");
         Ok(())
     }
 
-    fn replace(&self, path: &Path, data: NbtCompound) -> Result<(), PlayerDataError> {
+    fn stage(&self, data: NbtCompound) -> Result<tempfile::NamedTempFile, PlayerDataError> {
         let mut pending = tempfile::NamedTempFile::new_in(&self.data_path)?;
         pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, &mut pending)
             .map_err(|e| PlayerDataError::Nbt(e.to_string()))?;
         pending.as_file().sync_all()?;
+        Ok(pending)
+    }
+
+    fn install(
+        &self,
+        path: &Path,
+        pending: tempfile::NamedTempFile,
+    ) -> Result<(), PlayerDataError> {
         pending.persist(path).map_err(|e| e.error)?;
         self.sync_directory()
             .map_err(PlayerDataError::DirectorySync)

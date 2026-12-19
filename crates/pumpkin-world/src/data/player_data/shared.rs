@@ -2,6 +2,7 @@ use super::{PlayerDataError as Error, PlayerDataStorage};
 use pumpkin_nbt::compound::NbtCompound;
 use std::collections::{BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf, sync::RwLockReadGuard};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub(super) type SlotIndex = HashMap<String, BTreeSet<u32>>;
@@ -61,7 +62,7 @@ impl PlayerDataStorage {
         if *pending {
             // A previous transfer's directory error must never signal that a new save committed.
             if let Some(record) = Self::read_data(&self.data_path.join(JOURNAL))? {
-                self.apply(&record).map_err(io::Error::other)?;
+                self.apply(&record, None).map_err(io::Error::other)?;
             } else if self.data_path.try_exists()? {
                 self.sync_directory()?;
             }
@@ -70,7 +71,11 @@ impl PlayerDataStorage {
         Ok(())
     }
 
-    fn apply(&self, record: &NbtCompound) -> Result<(), Error> {
+    fn apply(
+        &self,
+        record: &NbtCompound,
+        prepared: Option<(NamedTempFile, NamedTempFile)>,
+    ) -> Result<(), Error> {
         let uuid = Uuid::parse_str(record.get_string("Player").ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
         let key = SharedSlot {
@@ -85,9 +90,18 @@ impl PlayerDataStorage {
         let player = record.get_compound("Data").ok_or_else(invalid)?;
         let slot = record.get_compound("Shared").ok_or_else(invalid)?;
         revision(slot)?;
+        let (player_file, slot_file) = match prepared {
+            Some(files) => files,
+            None => (self.stage(player.clone())?, self.stage(slot.clone())?),
+        };
         self.sync_directory()?;
-        self.replace(&self.get_player_data_path(&uuid), player.clone())?;
-        self.replace(&path, slot.clone())?;
+        // Both replacements share the journal directory. Keep the durable
+        // record until one directory sync has covered both renames.
+        player_file
+            .persist(self.get_player_data_path(&uuid))
+            .map_err(|e| e.error)?;
+        slot_file.persist(&path).map_err(|e| e.error)?;
+        self.sync_directory()?;
         if let Some(index) = self.shared_index.lock().map_err(|_| invalid())?.as_mut() {
             let slots = index.entry(key.prefix()?).or_default();
             if slot.get("Item").is_some() {
@@ -182,10 +196,25 @@ impl PlayerDataStorage {
         expected: i64,
         mut slot: NbtCompound,
     ) -> Result<bool, Error> {
-        if !self.save_enabled || !cfg!(unix) {
+        if !self.save_enabled || !cfg!(unix) || expected < 0 {
             return Err(invalid());
         }
         let path = key.path(self)?;
+        slot.put_long("Revision", expected.checked_add(1).ok_or_else(invalid)?);
+        // Stage privately before serializing publication; only a matching revision may install.
+        let prepared = (self.stage(player.clone())?, self.stage(slot.clone())?);
+        let mut record = NbtCompound::new();
+        record.put_string("Player", uuid.to_string());
+        record.put_string("Owner", key.owner.to_owned());
+        record.put_long("Storage", key.storage.cast_signed());
+        record.put_int("Slot", key.slot.cast_signed());
+        record.put_compound("Data", player);
+        record.put_compound("Shared", slot);
+        let staged = self.stage(record.clone())?;
+        // Check the combined depth and size against the actual recovery reader.
+        if Self::read_data(staged.path())?.as_ref() != Some(&record) {
+            return Err(invalid());
+        }
         let mut pending = self.recovery_pending.write().map_err(|_| invalid())?;
         self.recover(&mut pending)?;
         let current = Self::read_data(&path)?
@@ -196,27 +225,11 @@ impl PlayerDataStorage {
         if current != expected {
             return Ok(false);
         }
-        slot.put_long("Revision", current.checked_add(1).ok_or_else(invalid)?);
-        let mut record = NbtCompound::new();
-        record.put_string("Player", uuid.to_string());
-        record.put_string("Owner", key.owner.to_owned());
-        record.put_long("Storage", key.storage.cast_signed());
-        record.put_int("Slot", key.slot.cast_signed());
-        record.put_compound("Data", player);
-        record.put_compound("Shared", slot);
-        let mut staged = tempfile::NamedTempFile::new_in(&self.data_path)?;
-        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(record.clone(), &mut staged)
-            .map_err(|e| Error::Nbt(e.to_string()))?;
-        staged.as_file().sync_all()?;
-        // Check the combined depth and size against the actual recovery reader.
-        if Self::read_data(staged.path())?.as_ref() != Some(&record) {
-            return Err(invalid());
-        }
         staged
             .persist_noclobber(self.data_path.join(JOURNAL))
             .map_err(|e| e.error)?;
         *pending = true;
-        self.apply(&record)
+        self.apply(&record, Some(prepared))
             .map_err(|e| Error::Published(Box::new(e)))?;
         *pending = false;
         Ok(true)

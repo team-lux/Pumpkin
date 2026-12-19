@@ -39,6 +39,9 @@ impl JavaClient {
         // atomically before the edit event runs. The snapshot's identity,
         // generation, and stack are verified under the same slot lock as the
         // rule match and removal; a changed slot is a conflict, not a deletion.
+        // The pure, side-effect-free is_writable_book_stack predicate runs on
+        // the captured snapshot before snapshot validation, so it can run for a
+        // stale or foreign snapshot and the removal may still conflict.
         if let Some(server) = &server
             && server.has_remove_on_interaction_rules()
         {

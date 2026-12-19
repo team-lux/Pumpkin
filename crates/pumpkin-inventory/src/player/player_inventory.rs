@@ -1142,11 +1142,12 @@ impl PlayerInventory {
     /// Removes and returns the stack in `slot` when `predicate` accepts it.
     ///
     /// The check and removal happen under the same slot lock, so the inspected
-    /// stack is exactly the stack removed. `predicate` runs synchronously while
-    /// that lock is held; it must not run plugin callbacks or client sync. This
-    /// takes an exact inventory slot index and never reads `selected_slot`, so
-    /// a concurrent selected-slot change cannot redirect the removal. A removed
-    /// slot is replaced with an empty stack, discarding all of its data. Returns
+    /// stack is exactly the stack removed. `predicate` must be pure and
+    /// side-effect-free and runs synchronously while that lock is held; it must
+    /// not run plugin callbacks or client sync. This takes an exact inventory
+    /// slot index and never reads `selected_slot`, so a concurrent selected-slot
+    /// change cannot redirect the removal. A removed slot is replaced with an
+    /// empty stack, discarding all of its data. Returns
     /// `None` for an empty slot, a rejected stack, or an unknown slot index.
     #[must_use]
     pub fn take_slot_if(
@@ -1188,10 +1189,11 @@ impl PlayerInventory {
     /// being deleted. On [`SnapshotSlotRemoval::Removed`] the slot is replaced
     /// with an empty stack, discarding all stack data; no other slot is touched.
     /// [`SnapshotSlotRemoval::Conflict`] and [`SnapshotSlotRemoval::NotMatched`]
-    /// write nothing. `predicate` runs synchronously under the slot lock and
-    /// must not run plugin callbacks or client synchronization. This takes only
-    /// the target slot's existing lock, never reads `selected_slot`, and runs no
-    /// callbacks; the caller synchronizes the exact slot afterwards.
+    /// write nothing. `predicate` must be pure and side-effect-free and runs
+    /// synchronously under the slot lock; it must not run plugin callbacks or
+    /// client synchronization. This takes only the target slot's existing lock,
+    /// never reads `selected_slot`, and runs no callbacks; the caller
+    /// synchronizes the exact slot afterwards.
     #[must_use]
     pub fn take_slot_if_snapshot(
         &self,

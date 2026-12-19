@@ -1870,6 +1870,12 @@ impl LivingEntity {
     /// state is cleared; a newer or different-slot use is left untouched.
     /// Side effects are returned for the caller to finish after releasing the
     /// active-use lock and any outer registry guard.
+    ///
+    /// `predicate` runs synchronously under the active-use and inventory locks
+    /// and must be pure and side-effect-free; it must not run guest callbacks,
+    /// synchronize clients, or acquire locks in the opposite order. Callers
+    /// accepting a caller-supplied predicate must evaluate it before entering
+    /// this helper.
     pub(crate) fn remove_slot_and_cancel_active_use(
         &self,
         inventory: &PlayerInventory,

@@ -55,9 +55,11 @@
 //! to those starts and verifies captured item identity, failing and resyncing
 //! the captured slot when rejected. Selecting another hotbar slot invalidates
 //! bound tick, completion, and release validation, including away-and-back
-//! selection history via a selection generation; source-less Bedrock/mob
-//! release keeps the legacy path. Completion holds the selection lock through
-//! its exact source commit. Source-bound bow release validates its exact source
+//! selection history via a selection generation captured atomically with the
+//! initial right-hand snapshot; offhand active uses ignore hotbar selection
+//! generation while still validating the offhand snapshot. Source-less
+//! Bedrock/mob release keeps the legacy path. Completion holds the selection
+//! lock through its exact source commit. Source-bound bow release validates its exact source
 //! slot for damage, but its projectile spawn/ammo consumption/bow damage span guest
 //! callbacks and remain an uncovered blocker requiring an exact source+ammo
 //! snapshot transaction with cancellation-safe publication. Durability changes

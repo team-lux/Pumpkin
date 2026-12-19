@@ -293,6 +293,7 @@ pub struct SlotSnapshot {
     storage_identity: StorageIdentity,
     stack: ItemStack,
     generation: u64,
+    selection_generation: Option<u64>,
 }
 
 /// Result of conditionally removing a slot through a [`SlotSnapshot`].
@@ -422,6 +423,7 @@ impl PlayerInventory {
                 storage_identity: self.main_inventory.identity(),
                 stack,
                 generation,
+                selection_generation: None,
             })
         } else if let Some(equipment_slot) = self.equipment_slots.get(&slot) {
             let equipment = self
@@ -435,6 +437,7 @@ impl PlayerInventory {
                 storage_identity: equipment_snapshot.storage_identity(),
                 stack: equipment_snapshot.stack().clone(),
                 generation: equipment_snapshot.generation(),
+                selection_generation: None,
             })
         } else {
             None
@@ -457,7 +460,10 @@ impl PlayerInventory {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 let slot = self.selected_slot.load(Ordering::Relaxed) as usize;
-                self.snapshot_slot(slot)
+                let selection_generation = self.selection_generation.load(Ordering::Relaxed);
+                let mut snapshot = self.snapshot_slot(slot)?;
+                snapshot.selection_generation = Some(selection_generation);
+                Some(snapshot)
             }
         }
     }
@@ -484,17 +490,21 @@ impl PlayerInventory {
         &self,
         hand: Hand,
         slot: usize,
-        expected_generation: u64,
+        expected_generation: Option<u64>,
     ) -> bool {
         let _selection = self
             .selection_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let selected_matches = match hand {
+        match hand {
             Hand::Left => slot == Self::OFF_HAND_SLOT,
-            Hand::Right => self.selected_slot.load(Ordering::Relaxed) as usize == slot,
-        };
-        selected_matches && self.selection_generation.load(Ordering::Relaxed) == expected_generation
+            Hand::Right => {
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+                    && expected_generation.is_some_and(|expected| {
+                        self.selection_generation.load(Ordering::Relaxed) == expected
+                    })
+            }
+        }
     }
 
     /// Runs `action` while holding the selection lock only if `hand` still
@@ -507,7 +517,7 @@ impl PlayerInventory {
         &self,
         hand: Hand,
         slot: usize,
-        expected_generation: u64,
+        expected_generation: Option<u64>,
         action: impl FnOnce() -> R,
     ) -> Option<R> {
         let _selection = self
@@ -516,11 +526,14 @@ impl PlayerInventory {
             .unwrap_or_else(PoisonError::into_inner);
         let selected_matches = match hand {
             Hand::Left => slot == Self::OFF_HAND_SLOT,
-            Hand::Right => self.selected_slot.load(Ordering::Relaxed) as usize == slot,
+            Hand::Right => {
+                self.selected_slot.load(Ordering::Relaxed) as usize == slot
+                    && expected_generation.is_some_and(|expected| {
+                        self.selection_generation.load(Ordering::Relaxed) == expected
+                    })
+            }
         };
-        if !selected_matches
-            || self.selection_generation.load(Ordering::Relaxed) != expected_generation
-        {
+        if !selected_matches {
             return None;
         }
         Some(action())
@@ -538,20 +551,30 @@ impl PlayerInventory {
         &self,
         hand: Hand,
         snapshot: &SlotSnapshot,
-        action: impl FnOnce(u64) -> R,
+        action: impl FnOnce(Option<u64>) -> R,
     ) -> Option<R> {
         let _selection = self
             .selection_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let selected_matches = match hand {
-            Hand::Left => snapshot.slot == Self::OFF_HAND_SLOT,
-            Hand::Right => self.selected_slot.load(Ordering::Relaxed) as usize == snapshot.slot,
+        let selection_generation = match hand {
+            Hand::Left => {
+                if snapshot.slot != Self::OFF_HAND_SLOT {
+                    return None;
+                }
+                None
+            }
+            Hand::Right => {
+                if self.selected_slot.load(Ordering::Relaxed) as usize != snapshot.slot {
+                    return None;
+                }
+                let generation = self.selection_generation.load(Ordering::Relaxed);
+                if snapshot.selection_generation != Some(generation) {
+                    return None;
+                }
+                Some(generation)
+            }
         };
-        if !selected_matches {
-            return None;
-        }
-        let selection_generation = self.selection_generation.load(Ordering::Relaxed);
         match &snapshot.target {
             SlotSnapshotTarget::Main => {
                 if snapshot.slot >= Self::MAIN_SIZE {
@@ -670,6 +693,7 @@ impl PlayerInventory {
                     storage_identity: self.main_inventory.identity(),
                     stack: replacement,
                     generation,
+                    selection_generation: snapshot.selection_generation,
                 })
             }
             SlotSnapshotTarget::Equipment(equipment_slot) => {
@@ -703,6 +727,7 @@ impl PlayerInventory {
                     storage_identity: snapshot.storage_identity,
                     stack: replacement,
                     generation,
+                    selection_generation: snapshot.selection_generation,
                 })
             }
         }

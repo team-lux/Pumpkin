@@ -1279,7 +1279,11 @@ impl LivingEntity {
                         snapshot.stack().clone(),
                         duration,
                         source,
-                        bind_source.then_some(selection_generation),
+                        if bind_source {
+                            selection_generation
+                        } else {
+                            None
+                        },
                         is_blocking,
                     )
                 },
@@ -1370,7 +1374,7 @@ impl LivingEntity {
                 let Some(player) = caller.get_player() else {
                     return false;
                 };
-                let (Some(hand), Some(selection_generation)) = (hand, selection_generation) else {
+                let Some(hand) = hand else {
                     return false;
                 };
                 snapshot.stack().are_equal(item)
@@ -1543,15 +1547,14 @@ impl LivingEntity {
         let source_current = state.source.as_ref().is_none_or(|source| match source {
             ActiveUseSource::PlayerSlot(snapshot) => {
                 source_slot = Some(snapshot.slot());
-                let (Some(hand), Some(selection_generation)) = (hand, state.selection_generation)
-                else {
+                let Some(hand) = hand else {
                     return false;
                 };
                 snapshot.stack().are_equal(&item)
                     && player.inventory.hand_selection_matches(
                         hand,
                         snapshot.slot(),
-                        selection_generation,
+                        state.selection_generation,
                     )
                     && player.inventory.slot_matches_snapshot(snapshot)
             }
@@ -1584,15 +1587,12 @@ impl LivingEntity {
         match state.source.as_ref() {
             None => Some(ActiveReleaseSource::Unversioned),
             Some(ActiveUseSource::PlayerSlot(snapshot)) => {
-                let (Some(hand), Some(selection_generation)) = (hand, state.selection_generation)
-                else {
-                    return None;
-                };
+                let hand = hand?;
                 (snapshot.stack().are_equal(item)
                     && player.inventory.hand_selection_matches(
                         hand,
                         snapshot.slot(),
-                        selection_generation,
+                        state.selection_generation,
                     )
                     && player.inventory.slot_matches_snapshot(snapshot))
                 .then_some(ActiveReleaseSource::ExactSlot(snapshot.slot()))
@@ -1901,7 +1901,6 @@ impl LivingEntity {
                 };
                 if let Some(player) = caller.get_player()
                     && let Some(hand) = expired.hand
-                    && let Some(selection_generation) = expired.selection_generation
                     && snapshot.stack().are_equal(&item)
                 {
                     let mut extras = Vec::new();
@@ -1916,7 +1915,7 @@ impl LivingEntity {
                         .with_validated_hand_selection(
                             hand,
                             snapshot.slot(),
-                            selection_generation,
+                            expired.selection_generation,
                             || {
                                 player
                                     .inventory

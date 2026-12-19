@@ -1015,8 +1015,8 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
             server.player_data_storage.transfer_plugin_slot(
                 &actor,
                 &view,
-                &owner,
-                (slot, main_slot),
+                pumpkin_core::data::player_server::PluginSlot::Personal(&owner, slot),
+                main_slot,
                 deposit,
                 &expected,
             )

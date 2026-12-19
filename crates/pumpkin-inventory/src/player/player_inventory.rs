@@ -24,6 +24,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tracing::warn;
 
+pub enum TransferSlot<'a> {
+    Personal(&'a str, u8),
+    Shared(NbtCompound),
+}
+
 /// The player's inventory.
 ///
 /// Contains 36 main inventory slots (hotbar + main storage) plus
@@ -140,12 +145,11 @@ impl PlayerInventory {
     #[must_use]
     pub fn transfer_plugin_slot(
         &self,
-        owner: &str,
-        slot: u8,
+        target: TransferSlot<'_>,
         main_slot: usize,
         deposit: bool,
         expected: &ItemStack,
-        commit: impl FnOnce(&[ItemStack], &NbtTag) -> bool,
+        commit: impl FnOnce(&[ItemStack], Option<&NbtTag>, Option<NbtCompound>) -> bool,
     ) -> bool {
         if expected.is_empty() || main_slot >= Self::MAIN_SIZE {
             return false;
@@ -167,10 +171,16 @@ impl PlayerInventory {
             .plugin_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = format!("{owner}:{slot}");
-        let mut next = slots
-            .clone()
-            .unwrap_or_else(|| NbtTag::Compound(NbtCompound::new()));
+        let (key, mut next, shared) = match target {
+            TransferSlot::Personal(owner, slot) => (
+                format!("{owner}:{slot}"),
+                slots
+                    .clone()
+                    .unwrap_or_else(|| NbtTag::Compound(NbtCompound::new())),
+                false,
+            ),
+            TransferSlot::Shared(data) => ("Item".to_owned(), NbtTag::Compound(data), true),
+        };
         let NbtTag::Compound(map) = &mut next else {
             return false;
         };
@@ -194,15 +204,25 @@ impl PlayerInventory {
         };
         let mut proposed = main.clone();
         proposed[main_slot] = replacement;
-        if !commit(&proposed, &next) {
-            return false;
+        if shared {
+            if !commit(&proposed, slots.as_ref(), Some(std::mem::take(map))) {
+                return false;
+            }
+        } else {
+            if !commit(&proposed, Some(&next), None) {
+                return false;
+            }
+            *slots = Some(next);
         }
         *main = proposed;
-        *slots = Some(next);
         true
     }
 
-    pub fn update_main_snapshot(nbt: &mut NbtCompound, main: &[ItemStack], slots: &NbtTag) -> bool {
+    pub fn update_main_snapshot(
+        nbt: &mut NbtCompound,
+        main: &[ItemStack],
+        slots: Option<&NbtTag>,
+    ) -> bool {
         let Some(NbtTag::List(items)) = nbt.child_tags.get_mut("Inventory") else {
             return false;
         };
@@ -213,7 +233,11 @@ impl PlayerInventory {
                 .is_some_and(|i| (0..36).contains(&i))
         });
         Self::append_main(main, items);
-        nbt.put(Self::PLUGIN_SLOTS, slots.clone());
+        if let Some(slots) = slots {
+            nbt.put(Self::PLUGIN_SLOTS, slots.clone());
+        } else {
+            nbt.child_tags.remove(Self::PLUGIN_SLOTS);
+        }
         true
     }
 

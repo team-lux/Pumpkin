@@ -5,7 +5,7 @@ use crate::{
 use crossbeam::atomic::AtomicCell;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
+use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage, SharedSlot};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::{
@@ -44,7 +44,34 @@ struct Snapshot {
     data: NbtCompound,
 }
 
+#[derive(Clone, Copy)]
+pub enum PluginSlot<'a> {
+    Personal(&'a str, u8),
+    Shared(SharedSlot<'a>, i64),
+}
+
 impl Snapshot {
+    fn save_shared(
+        self,
+        storage: &PlayerDataStorage,
+        key: SharedSlot<'_>,
+        revision: i64,
+        data: NbtCompound,
+    ) -> Result<bool, PlayerDataError> {
+        let mut latest = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sequence <= *latest {
+            return Ok(false);
+        }
+        let result = storage.save_shared_slot(self.uuid, self.data, key, revision, data);
+        if matches!(result, Ok(true) | Err(PlayerDataError::Published(_))) {
+            *latest = self.sequence;
+        }
+        result
+    }
+
     fn save(self, storage: &PlayerDataStorage) -> Result<(), PlayerDataError> {
         let mut latest = self
             .writer
@@ -255,13 +282,13 @@ impl ServerPlayerData {
         &self,
         player: &Player,
         view: &Arc<dyn pumpkin_inventory::Inventory>,
-        owner: &str,
-        slots: (u8, u8),
+        target: PluginSlot<'_>,
+        main_slot: u8,
         deposit: bool,
         expected: &pumpkin_data::item_stack::ItemStack,
     ) -> Result<bool, PlayerDataError> {
         use crate::plugin::api::gui::PluginScreenHandler;
-        use pumpkin_inventory::player::player_inventory::PlayerInventory;
+        use pumpkin_inventory::player::player_inventory::{PlayerInventory, TransferSlot};
         // Tick updates briefly lock the handler. Never wait indefinitely on a
         // screen that may itself be waiting for a plugin callback.
         fn acquire<T: ?Sized>(
@@ -281,6 +308,16 @@ impl ServerPlayerData {
         if !self.persists(player) {
             return Ok(false);
         }
+        let source = match target {
+            PluginSlot::Personal(owner, slot) => TransferSlot::Personal(owner, slot),
+            PluginSlot::Shared(key, revision) => {
+                let data = self.storage.load_shared_slot(key)?.unwrap_or_default();
+                if data.get_long("Revision").unwrap_or(0) != revision {
+                    return Ok(false);
+                }
+                TransferSlot::Shared(data)
+            }
+        };
         let Some(mut snapshot) = self.snapshot(player, false) else {
             return Ok(false);
         };
@@ -308,17 +345,17 @@ impl ServerPlayerData {
         }
         let mut outcome = Ok(());
         let moved = player.inventory().transfer_plugin_slot(
-            owner,
-            slots.0,
-            usize::from(slots.1),
+            source,
+            usize::from(main_slot),
             deposit,
             expected,
-            |main, extra| {
+            |main, extra, shared| {
                 // A concurrent snapshot already extracted before the main lock could
                 // otherwise replace the transfer. New snapshots wait for that lock.
                 {
                     let _queue = self.queue();
                     if player.client.closed()
+                        || player.living_entity.health.load() <= 0.0
                         || Arc::strong_count(&snapshot.writer) != 1
                         || *snapshot
                             .writer
@@ -332,8 +369,20 @@ impl ServerPlayerData {
                 if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
                     return false;
                 }
-                outcome = snapshot.save(&self.storage);
-                matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
+                match (target, shared) {
+                    (PluginSlot::Personal(..), None) => {
+                        outcome = snapshot.save(&self.storage);
+                        matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
+                    }
+                    (PluginSlot::Shared(key, revision), Some(data)) => {
+                        let result = snapshot.save_shared(&self.storage, key, revision, data);
+                        let published =
+                            matches!(result, Ok(true) | Err(PlayerDataError::Published(_)));
+                        outcome = result.map(|_| ());
+                        published
+                    }
+                    _ => false,
+                }
             },
         );
         outcome.map(|()| moved)

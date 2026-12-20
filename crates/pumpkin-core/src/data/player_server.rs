@@ -436,6 +436,19 @@ impl ServerPlayerData {
         let mut keys = Vec::new();
         let mut cells = Vec::new();
         let mut single = None;
+        let cloning = matches!(&request, Transfer::Single(_, _, SlotMove::Cursor(action)) if action.creative_clone);
+        if cloning
+            && (player.gamemode.load() != pumpkin_util::GameMode::Creative
+                || (crate::item::potion::PotionContents::is_banned_potion_variant(expected)
+                    && player.world().server.upgrade().is_none_or(|server| {
+                        server
+                            .advanced_config
+                            .restrictions
+                            .deny_banned_potion_creative_slot
+                    })))
+        {
+            return Ok(false);
+        }
         match &request {
             Transfer::Single(target, index, movement) => {
                 let (target, movement) = (*target, *movement);
@@ -595,6 +608,7 @@ impl ServerPlayerData {
             {
                 let queue = self.queue();
                 if player.client.closed()
+                    || (cloning && player.gamemode.load() != pumpkin_util::GameMode::Creative)
                     || player.living_entity.health.load() <= 0.0
                     || queue
                         .writers
@@ -603,6 +617,19 @@ impl ServerPlayerData {
                 {
                     return false;
                 }
+            }
+            let server = cloning.then(|| player.world().server.upgrade()).flatten();
+            let rules = server.as_ref().map(|server| server.deny_rules_read());
+            if cloning
+                && rules.as_ref().is_none_or(|rules| {
+                    rules.java_action_denied(
+                        player,
+                        expected,
+                        crate::plugin::DenyActions::PLAYER_PICKUP,
+                    )
+                })
+            {
+                return false;
             }
             if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra, offhand) {
                 return false;

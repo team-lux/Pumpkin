@@ -1285,6 +1285,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
                 0
             };
             let movement = SlotMove::Cursor(CursorMove {
+                creative_clone: action.creative_clone,
                 carried: &carried,
                 right: action.right,
                 withdraw_only: action.withdraw_only,

@@ -19,6 +19,7 @@ pub struct SpreadResult {
 
 #[derive(Clone, Copy)]
 pub struct CursorMove<'a> {
+    pub creative_clone: bool,
     pub carried: &'a ItemStack,
     pub right: bool,
     pub withdraw_only: bool,
@@ -57,7 +58,16 @@ impl CursorMove<'_> {
     pub fn result(self, cell: &ItemStack) -> Option<(ItemStack, ItemStack)> {
         let mut cell = cell.clone();
         let mut hand = self.carried.clone();
-        if hand.is_empty() {
+        if self.creative_clone {
+            if !hand.is_empty()
+                || cell.is_empty()
+                || self.withdraw_only
+                || self.distribute.is_some()
+            {
+                return None;
+            }
+            hand = cell.copy_with_count(cell.get_max_stack_size());
+        } else if hand.is_empty() {
             if cell.is_empty() || self.distribute.is_some() {
                 return None;
             }
@@ -150,6 +160,7 @@ impl PlayerInventory {
         {
             let next = if let Some(share) = share {
                 let (next, left) = CursorMove {
+                    creative_clone: false,
                     carried: &hand,
                     right: false,
                     withdraw_only: false,

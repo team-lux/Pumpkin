@@ -44,7 +44,10 @@ impl JavaClient {
         if let Some(server) = &server {
             creative_event = server.plugin_manager.fire_blocking(server, creative_event);
         }
-        if creative_event.cancelled || player.protected_plugin_screen() {
+        if player.correct_plugin_prediction() {
+            return Ok(());
+        }
+        if creative_event.cancelled {
             player.sync_inventory_to_client();
             return Ok(());
         }

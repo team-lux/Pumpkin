@@ -143,11 +143,69 @@ impl Inventory for PluginInventory {
 }
 
 pub struct PluginScreenHandler {
+    prediction: Option<std::time::Instant>,
+    pub(crate) storage_cursor: bool,
+    pub(crate) closed: bool,
     pub inventory: Arc<PluginInventory>,
     behaviour: ScreenHandlerBehaviour,
 }
 
 impl PluginScreenHandler {
+    pub fn storage_prediction(&mut self, view: &Arc<dyn Inventory>, pending: bool) {
+        let actual: Arc<dyn Inventory> = self.inventory.clone();
+        if self.closed || !Self::protected(self) || !Arc::ptr_eq(&actual, view) {
+            return;
+        }
+        if pending {
+            if self.prediction.is_some() {
+                self.cancel();
+                return;
+            }
+            self.prediction =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        } else if self.prediction.take().is_some() {
+            self.enable_sync();
+            self.send_content_updates();
+        }
+    }
+
+    pub(crate) fn reconcile_click(
+        &mut self,
+        packet: pumpkin_protocol::java::server::play::SClickSlot,
+    ) {
+        if self.prediction.is_none()
+            || self.behaviour.disable_sync
+            || packet.sync_id.0 != i32::from(self.sync_id())
+            || packet.revision.0
+                != self
+                    .behaviour
+                    .revision
+                    .load(std::sync::atomic::Ordering::Relaxed) as i32
+            || packet
+                .array_of_changed_slots
+                .iter()
+                .any(|(i, _)| *i < 0 || *i as usize >= self.behaviour.slots.len())
+        {
+            self.cancel();
+            return;
+        }
+        // Predictions only change the sync baseline, never the actual slots or cursor.
+        self.disable_sync();
+        for (slot, hash) in packet.array_of_changed_slots {
+            self.set_received_hash(slot as usize, hash);
+        }
+        self.set_received_cursor_hash(packet.carried_item);
+    }
+
+    pub(crate) fn expire_prediction(&mut self) {
+        if self
+            .prediction
+            .is_some_and(|until| std::time::Instant::now() >= until)
+        {
+            self.cancel();
+        }
+    }
+
     pub(crate) fn protected(handler: &dyn ScreenHandler) -> bool {
         let state = handler.get_behaviour();
         !state.allow_grab_items && !state.allow_put_items && handler.as_any().is::<Self>()
@@ -168,6 +226,9 @@ impl PluginScreenHandler {
         behaviour.container_slots = inventory.size();
 
         let mut handler = Self {
+            prediction: None,
+            storage_cursor: false,
+            closed: false,
             inventory: inventory.clone(),
             behaviour,
         };
@@ -220,8 +281,28 @@ impl Slot for PluginPreviewSlot {
 }
 
 impl ScreenHandler for PluginScreenHandler {
+    fn cancel(&mut self) {
+        if self.prediction.take().is_some() {
+            self.enable_sync();
+        }
+        self.sync_state();
+    }
+
     fn on_closed(&mut self, player: &dyn InventoryPlayer) {
-        self.default_on_closed(player);
+        self.closed = true;
+        if self.storage_cursor {
+            // The visible cursor mirrors player NBT; vanilla offer/drop would duplicate it.
+            *self
+                .behaviour
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+        } else {
+            self.default_on_closed(player);
+        }
+        if Self::protected(self) {
+            player.get_inventory().return_storage_cursor();
+        }
         self.inventory.on_close();
     }
 

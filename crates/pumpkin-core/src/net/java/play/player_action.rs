@@ -21,10 +21,7 @@ impl JavaClient {
         match Status::try_from(player_action.status.0) {
             Ok(status) => match status {
                 Status::DropItem | Status::DropItemStack | Status::SwapItem
-                    if player.protected_plugin_screen() =>
-                {
-                    player.sync_inventory_to_client()
-                }
+                    if player.correct_plugin_prediction() => {}
                 Status::StartedDigging => {
                     if !player.can_interact_with_block_at(&player_action.position, 1.0) {
                         warn!(

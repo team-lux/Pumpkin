@@ -1105,6 +1105,7 @@ impl ToFromWasmEvent
             player,
             item_name: self.item_name.clone(),
             count: self.count,
+            storage: self.storage,
             cancelled: self.cancelled,
         }
     }
@@ -1114,6 +1115,7 @@ impl ToFromWasmEvent
             player: consume_player(state, &data.player),
             item_name: data.item_name,
             count: data.count,
+            storage: data.storage,
             cancelled: data.cancelled,
         }
     }

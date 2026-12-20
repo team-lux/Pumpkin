@@ -1082,6 +1082,7 @@ interface event {
     }
 
     record player-drop-item-event {
+        storage: bool,
         player: player,
         item-name: string,
         count: u8,

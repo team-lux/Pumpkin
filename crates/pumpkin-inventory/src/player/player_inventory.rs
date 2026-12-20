@@ -29,9 +29,50 @@ use std::sync::{
 
 use tracing::warn;
 
+mod storage_cursor;
+pub use storage_cursor::{CursorMove, SpreadCell, SpreadResult, StorageThrow};
+
 pub enum TransferSlot<'a> {
+    Main,
     Personal(&'a str, u8),
     Shared(NbtCompound),
+}
+
+#[derive(Clone, Copy)]
+pub enum SlotMove<'a> {
+    Cursor(CursorMove<'a>),
+    Deposit,
+    Withdraw,
+    QuickWithdraw,
+    Exchange(&'a ItemStack),
+    MergeDeposit(&'a ItemStack),
+}
+
+fn quick_withdraw(main: &mut [ItemStack], source: &mut ItemStack) {
+    let order = (0..9).rev().chain((9..36).rev());
+    let limit = source.get_max_stack_size();
+    if source.is_stackable() {
+        for index in order.clone() {
+            let dest = &mut main[index];
+            if dest.is_empty() || !dest.are_items_and_components_equal(source) {
+                continue;
+            }
+            let amount = source.item_count.min(limit.saturating_sub(dest.item_count));
+            dest.set_count(dest.item_count + amount);
+            source.decrement(amount);
+            if source.is_empty() {
+                return;
+            }
+        }
+    }
+    for index in order {
+        if main[index].is_empty() {
+            main[index] = source.split(limit.min(source.item_count));
+            if source.is_empty() {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -423,6 +464,8 @@ impl PlayerInventory {
             .plugin_slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = nbt.get(Self::PLUGIN_SLOTS).cloned();
+        drop(main);
+        self.return_storage_cursor();
     }
 
     pub fn write_main_slots(&self, nbt: &mut NbtCompound, items: &mut Vec<NbtTag>) {
@@ -472,17 +515,39 @@ impl PlayerInventory {
         }
     }
 
-    /// Move a reviewed whole stack to an empty slot, under the same locks as saving.
+    /// Move or exchange reviewed stacks under the same locks as saving.
     #[must_use]
     pub fn transfer_plugin_slot(
         &self,
         target: TransferSlot<'_>,
         main_slot: usize,
-        deposit: bool,
+        movement: SlotMove<'_>,
         expected: &ItemStack,
-        commit: impl FnOnce(&[ItemStack], Option<&NbtTag>, Option<NbtCompound>) -> bool,
+        commit: impl FnOnce(
+            &[ItemStack],
+            Option<&NbtTag>,
+            Option<NbtCompound>,
+            Option<&ItemStack>,
+        ) -> bool,
     ) -> bool {
-        if expected.is_empty() || main_slot >= Self::MAIN_SIZE {
+        if let SlotMove::Cursor(action) = movement {
+            return self.move_storage_cursor(
+                target,
+                main_slot,
+                expected,
+                action,
+                |main, extra, shared| commit(main, extra, shared, None),
+            );
+        }
+        let offhand = main_slot == Self::OFF_HAND_SLOT;
+        if expected.is_empty()
+            || (main_slot >= Self::MAIN_SIZE && !offhand)
+            || (offhand
+                && !matches!(
+                    movement,
+                    SlotMove::Deposit | SlotMove::Withdraw | SlotMove::Exchange(_)
+                ))
+        {
             return false;
         }
         let Some(encoded) = expected.to_nbt() else {
@@ -503,6 +568,7 @@ impl PlayerInventory {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (key, mut next, shared) = match target {
+            TransferSlot::Main => return false,
             TransferSlot::Personal(owner, slot) => (
                 format!("{owner}:{slot}"),
                 slots
@@ -515,9 +581,38 @@ impl PlayerInventory {
         let NbtTag::Compound(map) = &mut next else {
             return false;
         };
-        let replacement = if deposit {
-            if !main[main_slot].are_equal(expected)
-                || main[main_slot].to_nbt().as_ref() != Some(&encoded)
+        let mut proposed = main.to_vec();
+        let mut equipment = if offhand {
+            let guard = match self.entity_equipment.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return false,
+            };
+            proposed.push(guard.get(&EquipmentSlot::OFF_HAND));
+            Some(guard)
+        } else {
+            None
+        };
+        let main_slot = if offhand { Self::MAIN_SIZE } else { main_slot };
+        if matches!(movement, SlotMove::QuickWithdraw) {
+            if map.get_compound(&key) != Some(&encoded) {
+                return false;
+            }
+            let mut leftover = decoded;
+            quick_withdraw(&mut proposed, &mut leftover);
+            if leftover.item_count == expected.item_count {
+                return false;
+            }
+            if leftover.is_empty() {
+                map.child_tags.remove(key.as_str());
+            } else if let Some(tag) = leftover.to_nbt() {
+                map.put_compound(&key, tag);
+            } else {
+                return false;
+            }
+        } else if matches!(movement, SlotMove::Deposit) {
+            if !proposed[main_slot].are_equal(expected)
+                || proposed[main_slot].to_nbt().as_ref() != Some(&encoded)
             {
                 return false;
             }
@@ -525,27 +620,83 @@ impl PlayerInventory {
                 return false;
             }
             map.put_compound(&key, encoded);
-            ItemStack::EMPTY.clone()
+            proposed[main_slot] = ItemStack::EMPTY.clone();
         } else {
-            if !main[main_slot].is_empty() || map.get_compound(&key) != Some(&encoded) {
+            if map.get_compound(&key) != Some(&encoded) {
                 return false;
             }
-            map.child_tags.remove(key.as_str());
-            decoded
-        };
-        let mut proposed = main.to_vec();
-        proposed[main_slot] = replacement.clone();
+            if let SlotMove::Exchange(other) | SlotMove::MergeDeposit(other) = movement {
+                let Some(tag) = other.to_nbt() else {
+                    return false;
+                };
+                if other.is_empty()
+                    || !proposed[main_slot].are_equal(other)
+                    || proposed[main_slot].to_nbt().as_ref() != Some(&tag)
+                    || !ItemStack::read_item_stack(&tag).is_some_and(|stack| {
+                        stack.are_equal(other) && stack.to_nbt().as_ref() == Some(&tag)
+                    })
+                {
+                    return false;
+                }
+                if matches!(movement, SlotMove::MergeDeposit(_)) {
+                    if !decoded.is_stackable() || !decoded.are_items_and_components_equal(other) {
+                        return false;
+                    }
+                    let amount = decoded
+                        .get_max_stack_size()
+                        .saturating_sub(decoded.item_count)
+                        .min(other.item_count);
+                    if amount == 0 {
+                        return false;
+                    }
+                    let Some(merged) = decoded
+                        .copy_with_count(decoded.item_count + amount)
+                        .to_nbt()
+                    else {
+                        return false;
+                    };
+                    map.put_compound(&key, merged);
+                    proposed[main_slot] = if amount == other.item_count {
+                        ItemStack::EMPTY.clone()
+                    } else {
+                        other.copy_with_count(other.item_count - amount)
+                    };
+                } else {
+                    map.put_compound(&key, tag);
+                    proposed[main_slot] = decoded;
+                }
+            } else {
+                if !proposed[main_slot].is_empty() {
+                    return false;
+                }
+                map.child_tags.remove(key.as_str());
+                proposed[main_slot] = decoded;
+            }
+        }
+        let replacement = if offhand { proposed.pop() } else { None };
         if shared {
-            if !commit(&proposed, slots.as_ref(), Some(std::mem::take(map))) {
+            if !commit(
+                &proposed,
+                slots.as_ref(),
+                Some(std::mem::take(map)),
+                replacement.as_ref(),
+            ) {
                 return false;
             }
         } else {
-            if !commit(&proposed, Some(&next), None) {
+            if !commit(&proposed, Some(&next), None, replacement.as_ref()) {
                 return false;
             }
             *slots = Some(next);
         }
-        main[main_slot] = replacement;
+        if let (Some(guard), Some(stack)) = (&mut equipment, replacement) {
+            guard.put(&EquipmentSlot::OFF_HAND, stack);
+        }
+        for (index, replacement) in proposed.into_iter().enumerate() {
+            if !main[index].are_equal(&replacement) {
+                main[index] = replacement;
+            }
+        }
         true
     }
 
@@ -553,6 +704,7 @@ impl PlayerInventory {
         nbt: &mut NbtCompound,
         main: &[ItemStack],
         slots: Option<&NbtTag>,
+        offhand: Option<&ItemStack>,
     ) -> bool {
         let Some(NbtTag::List(items)) = nbt.child_tags.get_mut("Inventory") else {
             return false;
@@ -564,6 +716,30 @@ impl PlayerInventory {
                 .is_some_and(|i| (0..36).contains(&i))
         });
         Self::append_main(main, items);
+        if let Some(stack) = offhand {
+            // Loading reads the inventory list first and then overlays equipment.
+            items.retain(|item| {
+                !matches!(
+                    item.extract_compound().and_then(|c| c.get_byte("Slot")),
+                    Some(-106 | 40)
+                )
+            });
+            let tag = stack.to_nbt();
+            if !stack.is_empty() && tag.is_none() {
+                return false;
+            }
+            if let Some(mut item) = tag.clone() {
+                item.put_byte("Slot", -106);
+                items.push(NbtTag::Compound(item));
+            }
+            let Some(NbtTag::Compound(equipment)) = nbt.child_tags.get_mut("equipment") else {
+                return false;
+            };
+            equipment.child_tags.remove("offhand");
+            if let Some(item) = tag {
+                equipment.put_compound("offhand", item);
+            }
+        }
         if let Some(slots) = slots {
             nbt.put(Self::PLUGIN_SLOTS, slots.clone());
         } else {

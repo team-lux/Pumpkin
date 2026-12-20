@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct PlayerDropItemEvent {
+    pub storage: bool,
     /// The player dropping the item.
     pub player: Arc<Player>,
 
@@ -20,6 +21,7 @@ impl PlayerDropItemEvent {
     #[must_use]
     pub const fn new(player: Arc<Player>, item_name: String, count: u8) -> Self {
         Self {
+            storage: false,
             player,
             item_name,
             count,

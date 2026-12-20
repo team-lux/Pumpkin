@@ -1,5 +1,6 @@
 use super::{PlayerDataError as Error, PlayerDataStorage};
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_nbt::tag::NbtTag;
 use std::collections::{BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf, sync::RwLockReadGuard};
 use tempfile::NamedTempFile;
@@ -57,6 +58,51 @@ fn revision(data: &NbtCompound) -> Result<i64, Error> {
         .ok_or_else(invalid)
 }
 
+fn decode_entry<'a>(
+    source: &'a NbtCompound,
+    store: &PlayerDataStorage,
+) -> Result<(SharedSlot<'a>, &'a NbtCompound, PathBuf), Error> {
+    let key = SharedSlot {
+        owner: source.get_string("Owner").ok_or_else(invalid)?,
+        storage: source
+            .get_long("Storage")
+            .ok_or_else(invalid)?
+            .cast_unsigned(),
+        slot: source.get_int("Slot").ok_or_else(invalid)?.cast_unsigned(),
+    };
+    let path = key.path(store)?;
+    let slot = source.get_compound("Shared").ok_or_else(invalid)?;
+    revision(slot)?;
+    Ok((key, slot, path))
+}
+
+fn decode_entries<'a>(
+    record: &'a NbtCompound,
+    store: &PlayerDataStorage,
+) -> Result<Vec<(SharedSlot<'a>, &'a NbtCompound, PathBuf)>, Error> {
+    let mut entries = Vec::new();
+    if let Some(updates) = record.get("Updates") {
+        let updates = updates.extract_list().ok_or_else(invalid)?;
+        if updates.is_empty() || updates.len() > 54 {
+            return Err(invalid());
+        }
+        for update in updates {
+            let update = update.extract_compound().ok_or_else(invalid)?;
+            entries.push(decode_entry(update, store)?);
+        }
+    } else {
+        entries.push(decode_entry(record, store)?);
+    }
+    let first = entries[0].0;
+    let mut seen = BTreeSet::new();
+    for (key, ..) in &entries {
+        if key.owner != first.owner || key.storage != first.storage || !seen.insert(key.slot) {
+            return Err(invalid());
+        }
+    }
+    Ok(entries)
+}
+
 impl PlayerDataStorage {
     pub(super) fn ready(
         &self,
@@ -100,40 +146,42 @@ impl PlayerDataStorage {
     fn apply(
         &self,
         record: &NbtCompound,
-        prepared: Option<(NamedTempFile, NamedTempFile)>,
+        prepared: Option<(NamedTempFile, Vec<NamedTempFile>)>,
     ) -> Result<(), Error> {
         let uuid = Uuid::parse_str(record.get_string("Player").ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
-        let key = SharedSlot {
-            owner: record.get_string("Owner").ok_or_else(invalid)?,
-            storage: record
-                .get_long("Storage")
-                .ok_or_else(invalid)?
-                .cast_unsigned(),
-            slot: record.get_int("Slot").ok_or_else(invalid)?.cast_unsigned(),
-        };
-        let path = key.path(self)?;
+        let entries = decode_entries(record, self)?;
         let player = record.get_compound("Data").ok_or_else(invalid)?;
-        let slot = record.get_compound("Shared").ok_or_else(invalid)?;
-        revision(slot)?;
-        let (player_file, slot_file) = match prepared {
-            Some(files) => files,
-            None => (self.stage(player.clone())?, self.stage(slot.clone())?),
+        let (player_file, slot_files) = if let Some(files) = prepared {
+            files
+        } else {
+            let mut slot_files = Vec::with_capacity(entries.len());
+            for (_, slot, _) in &entries {
+                slot_files.push(self.stage((*slot).clone())?);
+            }
+            (self.stage(player.clone())?, slot_files)
         };
+        if slot_files.len() != entries.len() {
+            return Err(invalid());
+        }
         self.sync_directory()?;
-        // Both replacements share the journal directory. Keep the durable
-        // record until one directory sync has covered both renames.
+        // All replacements share the journal directory. Keep the durable
+        // record until one directory sync has covered every rename.
         player_file
             .persist(self.get_player_data_path(&uuid))
             .map_err(|e| e.error)?;
-        slot_file.persist(&path).map_err(|e| e.error)?;
+        for (slot_file, (_, _, path)) in slot_files.into_iter().zip(&entries) {
+            slot_file.persist(path).map_err(|e| e.error)?;
+        }
         self.sync_directory()?;
         if let Some(index) = self.shared_index.lock().map_err(|_| invalid())?.as_mut() {
-            let slots = index.entry(key.prefix()?).or_default();
-            if slot.get("Item").is_some() {
-                slots.insert(key.slot);
-            } else {
-                slots.remove(&key.slot);
+            for (key, slot, _) in &entries {
+                let slots = index.entry(key.prefix()?).or_default();
+                if slot.get("Item").is_some() {
+                    slots.insert(key.slot);
+                } else {
+                    slots.remove(&key.slot);
+                }
             }
         }
         fs::remove_file(self.data_path.join(JOURNAL))?;
@@ -213,29 +261,61 @@ impl PlayerDataStorage {
         Ok((count, requested))
     }
 
-    /// A published record owns both after-images, even if installation must finish on restart.
-    pub fn save_shared_slot(
+    /// A published record owns every after-image, even if installation must finish on restart.
+    pub fn save_shared_slots(
         &self,
         uuid: Uuid,
         player: NbtCompound,
-        key: SharedSlot<'_>,
-        expected: i64,
-        mut slot: NbtCompound,
+        updates: Vec<(SharedSlot<'_>, i64, NbtCompound)>,
     ) -> Result<bool, Error> {
-        if !self.save_enabled || !cfg!(unix) || expected < 0 {
+        if !self.save_enabled || !cfg!(unix) || updates.is_empty() || updates.len() > 54 {
             return Err(invalid());
         }
-        let path = key.path(self)?;
-        slot.put_long("Revision", expected.checked_add(1).ok_or_else(invalid)?);
-        // Stage privately before serializing publication; only a matching revision may install.
-        let prepared = (self.stage(player.clone())?, self.stage(slot.clone())?);
+        let owner = updates[0].0.owner;
+        let storage = updates[0].0.storage;
+        let mut seen = BTreeSet::new();
+        for (key, expected, _) in &updates {
+            if key.owner != owner
+                || key.storage != storage
+                || *expected < 0
+                || !seen.insert(key.slot)
+            {
+                return Err(invalid());
+            }
+            key.path(self)?;
+        }
+        let legacy = updates.len() == 1;
+        let player_file = self.stage(player.clone())?;
+        let mut paths = Vec::with_capacity(updates.len());
+        let mut expecteds = Vec::with_capacity(updates.len());
+        let mut slot_files = Vec::with_capacity(updates.len());
+        let mut entries = Vec::with_capacity(updates.len());
+        for (key, expected, mut slot) in updates {
+            // Stage privately before serializing publication; only matching revisions may install.
+            slot.put_long("Revision", expected.checked_add(1).ok_or_else(invalid)?);
+            paths.push(key.path(self)?);
+            expecteds.push(expected);
+            slot_files.push(self.stage(slot.clone())?);
+            let mut entry = NbtCompound::new();
+            entry.put_string("Owner", key.owner.to_owned());
+            entry.put_long("Storage", key.storage.cast_signed());
+            entry.put_int("Slot", key.slot.cast_signed());
+            entry.put_compound("Shared", slot);
+            entries.push(entry);
+        }
         let mut record = NbtCompound::new();
         record.put_string("Player", uuid.to_string());
-        record.put_string("Owner", key.owner.to_owned());
-        record.put_long("Storage", key.storage.cast_signed());
-        record.put_int("Slot", key.slot.cast_signed());
         record.put_compound("Data", player);
-        record.put_compound("Shared", slot);
+        if legacy {
+            record
+                .child_tags
+                .extend(entries.pop().ok_or_else(invalid)?.child_tags);
+        } else {
+            record.put_list(
+                "Updates",
+                entries.into_iter().map(NbtTag::Compound).collect(),
+            );
+        }
         let staged = self.stage(record.clone())?;
         // Check the combined depth and size against the actual recovery reader.
         if Self::read_data(staged.path())?.as_ref() != Some(&record) {
@@ -243,21 +323,34 @@ impl PlayerDataStorage {
         }
         let mut pending = self.recovery_pending.write().map_err(|_| invalid())?;
         self.recover(&mut pending)?;
-        let current = Self::read_data(&path)?
-            .as_ref()
-            .map(revision)
-            .transpose()?
-            .unwrap_or(0);
-        if current != expected {
-            return Ok(false);
+        for (path, expected) in paths.iter().zip(&expecteds) {
+            let current = Self::read_data(path)?
+                .as_ref()
+                .map(revision)
+                .transpose()?
+                .unwrap_or(0);
+            if current != *expected {
+                return Ok(false);
+            }
         }
         staged
             .persist_noclobber(self.data_path.join(JOURNAL))
             .map_err(|e| e.error)?;
         *pending = Recovery::Player(uuid);
-        self.apply(&record, Some(prepared))
+        self.apply(&record, Some((player_file, slot_files)))
             .map_err(|e| Error::Published(Box::new(e)))?;
         *pending = Recovery::Clean;
         Ok(true)
+    }
+
+    pub fn save_shared_slot(
+        &self,
+        uuid: Uuid,
+        player: NbtCompound,
+        key: SharedSlot<'_>,
+        expected: i64,
+        slot: NbtCompound,
+    ) -> Result<bool, Error> {
+        self.save_shared_slots(uuid, player, vec![(key, expected, slot)])
     }
 }

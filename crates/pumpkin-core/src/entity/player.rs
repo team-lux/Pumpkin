@@ -3923,6 +3923,12 @@ impl Player {
                     p.close_handled_screen();
                 }
             } else if let Ok(mut screen_handler) = current_screen_handler.try_lock() {
+                if let Some(gui) = screen_handler
+                    .as_any_mut()
+                    .downcast_mut::<crate::plugin::api::gui::PluginScreenHandler>()
+                {
+                    gui.expire_prediction();
+                }
                 screen_handler.send_content_updates();
             }
         }
@@ -7700,6 +7706,51 @@ impl Player {
     }
 
     pub fn drop_item(&self, item_stack: ItemStack) {
+        self.record_drop(&item_stack);
+        let item = self.thrown_item(item_stack);
+        self.world().spawn_entity(item);
+    }
+
+    pub(crate) fn drop_storage_item(&self, stack: ItemStack, commit: impl FnOnce() -> bool) {
+        let world = self.world();
+        let Some(server) = world.server.upgrade() else {
+            return;
+        };
+        let Some(player) = world.get_player_by_uuid(self.gameprofile.id) else {
+            return;
+        };
+        if !std::ptr::eq(self, player.as_ref()) {
+            return;
+        }
+        let mut event =
+            crate::plugin::api::events::player::player_drop_item::PlayerDropItemEvent::new(
+                player,
+                stack.item.registry_key.to_string(),
+                stack.item_count,
+            );
+        event.storage = true;
+        if server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled
+        {
+            return;
+        }
+        let item = self.thrown_item(stack.clone());
+        if !world.fire_item_spawn_event(item.get_entity(), &stack) {
+            return;
+        }
+        // Reserve the UUID and finish cancellable callbacks before debiting the source.
+        if world.spawn_entity_with(item, || {
+            Arc::ptr_eq(&world, &self.world())
+                && self.gamemode.load() != GameMode::Spectator
+                && commit()
+        }) {
+            self.record_drop(&stack);
+        }
+    }
+
+    fn record_drop(&self, item_stack: &ItemStack) {
         self.increment_stat(
             statistics::StatisticCategory::Dropped,
             item_stack.item.id as i32,
@@ -7709,6 +7760,9 @@ impl Player {
             statistics::CustomStatistic::Drop,
             item_stack.item_count as i32,
         );
+    }
+
+    fn thrown_item(&self, item_stack: ItemStack) -> Arc<ItemEntity> {
         let item_pos = self.living_entity.entity.pos.load()
             + Vector3::new(0.0, self.living_entity.entity.get_eye_height() - 0.3, 0.0);
         let entity = Entity::new(self.world(), item_pos, &EntityType::ITEM);
@@ -7730,10 +7784,9 @@ impl Player {
         );
 
         // TODO: Merge stacks together
-        let item_entity = Arc::new(ItemEntity::new_with_velocity(
+        Arc::new(ItemEntity::new_with_velocity(
             entity, item_stack, velocity, 40,
-        ));
-        self.world().spawn_entity(item_entity);
+        ))
     }
 
     pub fn drop_held_item(&self, drop_stack: bool) {
@@ -8394,15 +8447,56 @@ impl Player {
     }
 
     pub(crate) fn protected_plugin_screen(&self) -> bool {
+        self.check_plugin_screen(false)
+    }
+
+    pub(crate) fn correct_plugin_prediction(&self) -> bool {
+        self.check_plugin_screen(true)
+    }
+
+    pub(crate) fn cancelled_click(&self, packet: SClickSlot, packet_guard: bool) {
+        use crate::plugin::api::gui::PluginScreenHandler;
         let current = self
             .current_screen_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let handler = current
+        let mut handler = current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::plugin::api::gui::PluginScreenHandler::protected(&*handler)
+        if PluginScreenHandler::protected(&*handler) {
+            if packet_guard
+                && packet.mode == SlotActionType::QuickCraft
+                && matches!(packet.button, 0 | 1 | 4 | 5)
+                && packet.array_of_changed_slots.is_empty()
+                && packet.sync_id.0 == i32::from(handler.sync_id())
+            {
+                // Selection stages do not place items. Correct the completed drag instead.
+                return;
+            }
+            if let Some(gui) = handler.as_any_mut().downcast_mut::<PluginScreenHandler>() {
+                gui.reconcile_click(packet);
+            }
+        } else if !packet_guard {
+            handler.cancel();
+        }
+    }
+
+    fn check_plugin_screen(&self, correct: bool) -> bool {
+        let current = self
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut handler = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let protected = crate::plugin::api::gui::PluginScreenHandler::protected(&*handler);
+        if protected && correct {
+            // Predicted client changes are invisible to incremental server-side diffs.
+            handler.cancel();
+        }
+        protected
     }
 
     pub fn on_handled_screen_closed(&self) {
@@ -8956,13 +9050,15 @@ impl Player {
                 click_type,
                 slot,
                 raw_slot,
-                clicked_item.clone(),
+                if slot == -999 && packet.mode==SlotActionType::Pickup && self.protected_plugin_screen() {
+                    Some(ItemStack::EMPTY.clone())
+                }else{clicked_item.clone()},
                 cursor_item,
                 i32::from(hotbar_button),
             );
             'after: {}
             'cancelled: {
-                cancel_screen();
+                self.cancelled_click(packet,false);
                 return;
             }
         }}

@@ -99,8 +99,34 @@ interface inventory {
         has-space-for: async func(item: item-stack) -> bool;
     }
 
+    /// True drops the whole stack; false drops one.
+    variant storage-throw { cursor(bool), cell(bool) }
+    record storage-click {
+        throw: option<storage-throw>,
+        creative-clone: bool,
+        slot: u32,
+        display: u8,
+        main: bool,
+        shared: option<tuple<u64,s64>>,
+        right: bool,
+        withdraw-only: bool,
+        window: option<u8>,
+        distribute: option<u8>,
+    }
+
     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
     resource player-inventory {
+        /// Bracket a deferred, cancelled click on this protected inventory.
+        /// Reconcile client hashes when pending becomes false or resync on timeout.
+        storage-prediction: func(view: borrow<inventory>, pending: bool);
+        /// Distribute from a main slot (quick deposit) or the saved cursor.
+        /// Without a share, collect compatible stacks into the saved cursor.
+        /// Zero fills targets from a Creative cursor without consuming it.
+        /// All targets share one checkpoint. Never replay on error.
+        spread-storage: async func(view: borrow<inventory>, targets: list<tuple<storage-click,option<item-stack>>>, source: option<u8>, stack: item-stack, share: option<u8>, window: option<u8>) -> result<bool>;
+        /// Checkpoint a protected screen cursor and its cell together. An error
+        /// may follow publication; never replay the click automatically.
+        click-storage: async func(view: borrow<inventory>, action: storage-click, cell: option<item-stack>, carried: option<item-stack>) -> result<bool>;
         /// Bound to this player session, the issuer instance and the named delegate.
         grant-shared-storage: func(storage: u64, delegate: string) -> option<u64>;
         shared-access-current: func(grant: u64) -> bool;
@@ -110,14 +136,20 @@ interface inventory {
         /// At most 54 slots. Each revision applies only to its corresponding item.
         shared-slots: async func(grant: u64, first: u32, count: u8) -> result<list<tuple<s64, option<item-stack>>>>;
 
-        /// As for transfer-plugin-slot, including its uncertain-save semantics.
+        /// As for transfer-plugin-slot, including slot 40 and uncertain-save semantics.
         transfer-shared-slot: async func(view: borrow<inventory>, grant: u64, slot: u32, revision: s64, main-slot: u8, deposit: bool, expected: item-stack) -> result<bool>;
+        /// Without a player stack, withdraw in chest order. With one, either
+        /// exchange occupied stacks or merge the player stack into storage.
+        /// Index 40 selects the offhand for exchanges only.
+        /// Shared storage requires (grant, revision). Never retry on err.
+        move-storage-stack: async func(view: borrow<inventory>, shared: option<tuple<u64, s64>>, slot: u32, stored: item-stack, player-stack: option<tuple<u8, borrow<item-stack>, bool>>) -> result<bool>;
         /// Read a snapshot from the calling plugin's persistent player slots.
         /// An empty slot is ok(none); unreadable or unavailable storage is err.
         plugin-slot: func(slot: u8) -> result<option<item-stack>>;
 
         /// Move an entire matching stack into an empty slot. Deposit moves from
         /// main to plugin storage; otherwise the direction is reversed.
+        /// Player indices 0..35 select main inventory and 40 selects offhand.
         /// False means rejected without mutation. Err means durability was not
         /// confirmed. Refresh both inventories; never replay a transfer on error.
         /// The supplied read-only GUI inventory must still be open with an empty cursor.

@@ -383,7 +383,7 @@ impl ServerPlayerData {
             return Ok(false);
         }
         // Deferred transfers never reach the native container-take policy.
-        if !matches!(movement, SlotMove::Deposit)
+        if !matches!(movement, SlotMove::Deposit | SlotMove::MergeDeposit(_))
             && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
             && player.world().server.upgrade().is_none_or(|server| {
                 server

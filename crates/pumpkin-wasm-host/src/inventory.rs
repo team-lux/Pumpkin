@@ -1115,20 +1115,24 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         Ok(Ok(result))
     }
 
-    async fn take_storage_slot(
+    async fn move_storage_stack(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,
         view: Resource<WitInventory>,
         shared: Option<(u64, i64)>,
         slot: u32,
         stored: Resource<WitHostItemStack>,
-        exchange: Option<(u8, Resource<WitHostItemStack>)>,
+        player_stack: Option<(u8, Resource<WitHostItemStack>, bool)>,
     ) -> wasmtime::Result<Result<bool, ()>> {
         use pumpkin_core::data::player_server::PluginSlot;
         let stored = accessor.take_res(stored)?.lock().await.clone();
-        let (main_slot, held) = match exchange {
-            Some((slot, held)) => (slot, Some(accessor.get_res(&held)?.lock().await.clone())),
-            None => (0, None),
+        let (main_slot, held, merge) = match player_stack {
+            Some((slot, held, merge)) => (
+                slot,
+                Some(accessor.get_res(&held)?.lock().await.clone()),
+                merge,
+            ),
+            None => (0, None, false),
         };
         let player = accessor.get_res(&res)?;
         let Some(owner) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
@@ -1162,8 +1166,11 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
                 &view,
                 target,
                 main_slot,
-                held.as_ref()
-                    .map_or(SlotMove::QuickWithdraw, SlotMove::Exchange),
+                match &held {
+                    Some(stack) if merge => SlotMove::MergeDeposit(stack),
+                    Some(stack) => SlotMove::Exchange(stack),
+                    None => SlotMove::QuickWithdraw,
+                },
                 &stored,
             )
         })

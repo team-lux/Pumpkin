@@ -40,6 +40,7 @@ pub enum SlotMove<'a> {
     Withdraw,
     QuickWithdraw,
     Exchange(&'a ItemStack),
+    MergeDeposit(&'a ItemStack),
 }
 
 fn quick_withdraw(main: &mut [ItemStack], source: &mut ItemStack) {
@@ -582,7 +583,7 @@ impl PlayerInventory {
             if map.get_compound(&key) != Some(&encoded) {
                 return false;
             }
-            if let SlotMove::Exchange(other) = movement {
+            if let SlotMove::Exchange(other) | SlotMove::MergeDeposit(other) = movement {
                 let Some(tag) = other.to_nbt() else {
                     return false;
                 };
@@ -595,14 +596,40 @@ impl PlayerInventory {
                 {
                     return false;
                 }
-                map.put_compound(&key, tag);
+                if matches!(movement, SlotMove::MergeDeposit(_)) {
+                    if !decoded.is_stackable() || !decoded.are_items_and_components_equal(other) {
+                        return false;
+                    }
+                    let amount = decoded
+                        .get_max_stack_size()
+                        .saturating_sub(decoded.item_count)
+                        .min(other.item_count);
+                    if amount == 0 {
+                        return false;
+                    }
+                    let Some(merged) = decoded
+                        .copy_with_count(decoded.item_count + amount)
+                        .to_nbt()
+                    else {
+                        return false;
+                    };
+                    map.put_compound(&key, merged);
+                    proposed[main_slot] = if amount == other.item_count {
+                        ItemStack::EMPTY.clone()
+                    } else {
+                        other.copy_with_count(other.item_count - amount)
+                    };
+                } else {
+                    map.put_compound(&key, tag);
+                    proposed[main_slot] = decoded;
+                }
             } else {
                 if !main[main_slot].is_empty() {
                     return false;
                 }
                 map.child_tags.remove(key.as_str());
+                proposed[main_slot] = decoded;
             }
-            proposed[main_slot] = decoded;
         }
         if shared {
             if !commit(&proposed, slots.as_ref(), Some(std::mem::take(map))) {

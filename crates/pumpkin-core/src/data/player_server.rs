@@ -663,7 +663,7 @@ impl ServerPlayerData {
             let carrying = !cursor.is_empty();
             drop(cursor);
             gui.storage_cursor = carrying;
-            gui.sync_state();
+            gui.send_content_updates();
         }
         outcome.map(|()| moved)
     }

@@ -770,6 +770,26 @@ fn slot_owner(
 }
 
 impl HostPlayerInventory for PluginHostState {
+    fn storage_prediction(
+        &mut self,
+        res: Resource<WitPlayerInventory>,
+        view: Resource<WitInventory>,
+        pending: bool,
+    ) -> wasmtime::Result<()> {
+        use pumpkin_core::plugin::api::gui::PluginScreenHandler;
+        let player = self.get(&res)?;
+        let InventoryProvider::Generic(view) = self.get(&view)? else {
+            return Ok(());
+        };
+        if let Ok(current) = player.current_screen_handler.try_lock()
+            && let Ok(mut handler) = current.try_lock()
+            && let Some(gui) = handler.as_any_mut().downcast_mut::<PluginScreenHandler>()
+        {
+            gui.storage_prediction(view, pending);
+        }
+        Ok(())
+    }
+
     fn shared_access_current(
         &mut self,
         res: Resource<WitPlayerInventory>,

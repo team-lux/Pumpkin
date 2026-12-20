@@ -112,6 +112,9 @@ interface inventory {
 
     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
     resource player-inventory {
+        /// Bracket a deferred, cancelled click on this protected inventory.
+        /// Reconcile client hashes when pending becomes false or resync on timeout.
+        storage-prediction: func(view: borrow<inventory>, pending: bool);
         /// Distribute from a main slot (quick deposit) or the saved cursor.
         /// All targets share one checkpoint. Never replay on error.
         spread-storage: async func(view: borrow<inventory>, targets: list<tuple<storage-click,option<item-stack>>>, source: option<u8>, stack: item-stack, share: u8, window: option<u8>) -> result<bool>;

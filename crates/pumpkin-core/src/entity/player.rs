@@ -3923,6 +3923,12 @@ impl Player {
                     p.close_handled_screen();
                 }
             } else if let Ok(mut screen_handler) = current_screen_handler.try_lock() {
+                if let Some(gui) = screen_handler
+                    .as_any_mut()
+                    .downcast_mut::<crate::plugin::api::gui::PluginScreenHandler>()
+                {
+                    gui.expire_prediction();
+                }
                 screen_handler.send_content_updates();
             }
         }
@@ -8401,6 +8407,34 @@ impl Player {
         self.check_plugin_screen(true)
     }
 
+    pub(crate) fn cancelled_click(&self, packet: SClickSlot, packet_guard: bool) {
+        use crate::plugin::api::gui::PluginScreenHandler;
+        let current = self
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut handler = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if PluginScreenHandler::protected(&*handler) {
+            if packet_guard
+                && packet.mode == SlotActionType::QuickCraft
+                && matches!(packet.button, 0 | 1 | 4 | 5)
+                && packet.array_of_changed_slots.is_empty()
+                && packet.sync_id.0 == i32::from(handler.sync_id())
+            {
+                // Selection stages do not place items. Correct the completed drag instead.
+                return;
+            }
+            if let Some(gui) = handler.as_any_mut().downcast_mut::<PluginScreenHandler>() {
+                gui.reconcile_click(packet);
+            }
+        } else if !packet_guard {
+            handler.cancel();
+        }
+    }
+
     fn check_plugin_screen(&self, correct: bool) -> bool {
         let current = self
             .current_screen_handler
@@ -8975,7 +9009,7 @@ impl Player {
             );
             'after: {}
             'cancelled: {
-                cancel_screen();
+                self.cancelled_click(packet,false);
                 return;
             }
         }}

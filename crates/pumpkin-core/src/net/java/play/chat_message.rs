@@ -1,3 +1,4 @@
+use super::chat_command::{compose, highlight, nation_chat_message, prose, value, warning_line};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use pumpkin_data::world::RAW;
@@ -56,11 +57,27 @@ impl JavaClient {
                 );
             } else {
                 let locale: Locale = player.config.load().locale.parse().unwrap_or(Locale::EnUs);
-                player.send_system_message(&TextComponent::text(Self::nation_chat_line(
+                let body = nation_chat_message(
                     locale,
-                    "Nation chat is unavailable right now, so your message was not sent.",
-                    "현재 국가 채팅을 사용할 수 없어 메시지가 전송되지 않았습니다.",
-                )));
+                    compose([
+                        highlight("Nation chat"),
+                        prose(" is "),
+                        value("unavailable"),
+                        prose(" right now, so your message was "),
+                        value("not sent"),
+                        prose("."),
+                    ]),
+                    compose([
+                        prose("현재 "),
+                        highlight("국가 채팅"),
+                        prose("을 "),
+                        value("사용할 수 없어"),
+                        prose(" 메시지가 "),
+                        value("전송되지 않았습니다"),
+                        prose("."),
+                    ]),
+                );
+                player.send_system_message(&warning_line(body));
             }
             return;
         }

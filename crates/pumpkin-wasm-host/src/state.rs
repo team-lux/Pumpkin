@@ -209,6 +209,9 @@ pub struct PluginHostState {
     pub name: Option<String>,
     /// Unique owner identity for this plugin store, scoping waypoint lease records.
     pub waypoint_owner: u64,
+    /// Whether this plugin store may create tracked-waypoint leases under the configured
+    /// `plugins.waypoint_owner` restriction. Set from plugin metadata during `on_load`.
+    pub waypoint_leases_allowed: bool,
     /// Unique owner identity for this plugin store, scoping declarative deny rules.
     pub deny_rule_owner: DenyRuleOwnerId,
     /// Unique owner identity for this plugin store, scoping declarative entity
@@ -256,6 +259,7 @@ impl PluginHostState {
             permissions: Vec::new(),
             name: None,
             waypoint_owner: NEXT_WAYPOINT_OWNER.fetch_add(1, Ordering::Relaxed),
+            waypoint_leases_allowed: true,
             deny_rule_owner: DenyRuleOwnerId::new(
                 NEXT_DENY_RULE_OWNER.fetch_add(1, Ordering::Relaxed),
             ),

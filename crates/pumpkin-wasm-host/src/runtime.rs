@@ -692,6 +692,9 @@ pub async fn on_load(
         plugin_config.glow_leases_per_store,
         plugin_override.and_then(|limit| limit.glow_leases_per_store),
     );
+    let waypoint_leases_allowed = plugin_config
+        .waypoint_owner_name()
+        .is_none_or(|owner| owner == metadata.name.as_str());
     let wasi_ctx = builder.build();
     let server = context.server.clone();
     let name = metadata.name.clone();
@@ -714,6 +717,7 @@ pub async fn on_load(
                     store.data_mut().wasi_http_hooks.allow_outbound = allow_http_outbound;
                     store.data_mut().server = Some(server);
                     store.data_mut().name = Some(name);
+                    store.data_mut().waypoint_leases_allowed = waypoint_leases_allowed;
                     store.data_mut().native_data_folder = native_data_folder;
                     let _ = store
                         .data_mut()

@@ -271,6 +271,13 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                     .plugins
                     .waypoint_leases_per_connection,
             );
+            java_client.configure_waypoint_owner_filter(
+                server
+                    .advanced_config
+                    .plugins
+                    .waypoint_owner_name()
+                    .is_some(),
+            );
             java_client.start_outgoing_packet_task();
 
             if let Some((player, world)) = server.add_player(

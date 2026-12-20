@@ -37,6 +37,9 @@
 //! store-limit rejection happens before queueing and drops its reservation; a connection-limit
 //! rejection returns the connection-limit error without creating a lease; a full bounded
 //! in-flight transition set returns a retryable transition-limit error until queued packets drain.
+//! When `plugins.waypoint_owner` names a plugin, only that plugin's store may create leases; all
+//! other stores' track calls are refused before reserving capacity or queueing a packet. Generic
+//! and stateless waypoint sends are suppressed separately in the Java connection queue.
 //!
 //! In the stateless path, a guest passes one tracked-waypoint packet and gets the result of the
 //! connection's actual enqueue attempt. True means the host accepted the packet into the outbound
@@ -255,15 +258,21 @@ fn track_waypoint_impl(
             "waypoint leases require a Java play connection".to_string()
         ));
     }
-    let (capacity, owner) = accessor.with(|mut access| {
+    let (capacity, owner, allowed) = accessor.with(|mut access| {
         let state = access.get();
         (
             Arc::clone(state.waypoint_lease_capacity.get_or_init(|| {
                 Arc::new(ResourceCapacity::new(DEFAULT_WAYPOINT_LEASES_PER_STORE))
             })),
             state.waypoint_owner,
+            state.waypoint_leases_allowed,
         )
     });
+    if !allowed {
+        return Ok(Err(
+            "waypoint leases are reserved for the configured locator owner plugin".to_string(),
+        ));
+    }
 
     let identifier = identifier.unwrap_or_else(uuid::Uuid::new_v4);
     let Some(bytes) = serialize_lease_packet(identifier, WitOperation::Track, icon, target) else {

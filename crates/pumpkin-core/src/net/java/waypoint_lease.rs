@@ -17,6 +17,10 @@
 //! as generic sends; malformed, conflicting, or over-bound extras are dropped, and an accepted
 //! extra's transition commits or rolls back with its final writer output.
 //!
+//! When the server configures `plugins.waypoint_owner`, generic and unleased waypoint packets are
+//! dropped on every connection, including handled `PacketSentEvent` replacements and extras.
+//! The named plugin's admitted leases keep their direct track, update, untrack, and cleanup paths.
+//!
 //! Registry changes for one identity happen under the registry lock, and the lock order is always
 //! Play gate then registry when the gate is needed. A Play-state transition takes the gate's write
 //! side. Final output transitions apply under the registry lock from the writer, without holding
@@ -331,6 +335,9 @@ pub(super) struct WaypointShared {
     /// Whether the connection is a current-version Play connection where leases can be active.
     /// Updated on Play transitions and whenever a lease commit is accepted.
     protocol_active: AtomicBool,
+    /// Whether the server configured a single plugin as the locator waypoint owner, which blocks
+    /// generic and unleased waypoint packets on this connection.
+    generic_waypoints_blocked: AtomicBool,
     /// Effective per-connection active-or-pending lease limit, fixed before lease admission.
     lease_limit: AtomicUsize,
 }
@@ -342,8 +349,18 @@ impl WaypointShared {
             has_pending_untracks: AtomicBool::new(false),
             play_gate: RwLock::new(()),
             protocol_active: AtomicBool::new(protocol_active),
+            generic_waypoints_blocked: AtomicBool::new(false),
             lease_limit: AtomicUsize::new(MAX_WAYPOINT_LEASES_PER_CONNECTION),
         }
+    }
+
+    fn generic_waypoints_blocked(&self) -> bool {
+        self.generic_waypoints_blocked.load(Ordering::Acquire)
+    }
+
+    fn set_generic_waypoints_blocked(&self, blocked: bool) {
+        self.generic_waypoints_blocked
+            .store(blocked, Ordering::Release);
     }
 
     fn lease_limit(&self) -> usize {
@@ -386,8 +403,16 @@ impl WaypointShared {
         self.protocol_active.load(Ordering::Acquire)
     }
 
-    /// Returns true when a framed outgoing packet would touch a lease-reserved identity.
+    /// Returns true when a framed outgoing packet would touch a lease-reserved identity, or when
+    /// generic waypoints are blocked by the configured locator owner.
     pub(super) fn rejects_waypoint_packet(&self, data: &[u8]) -> bool {
+        let target = waypoint_packet_target(data);
+        if matches!(&target, WaypointPacketTarget::NotWaypoint) {
+            return false;
+        }
+        if self.generic_waypoints_blocked() {
+            return true;
+        }
         if !self.protocol_active() {
             return false;
         }
@@ -395,7 +420,6 @@ impl WaypointShared {
         if !self.protocol_active() {
             return false;
         }
-        let target = waypoint_packet_target(data);
         let leases = self.leases();
         match target {
             WaypointPacketTarget::NotWaypoint => false,
@@ -413,6 +437,9 @@ impl WaypointShared {
         self: &Arc<Self>,
         data: &[u8],
     ) -> Result<Option<WaypointOutput>, ()> {
+        if self.generic_waypoints_blocked() {
+            return Err(());
+        }
         let _gate = self.play_gate();
         let active = self.protocol_active();
         let record = {
@@ -746,6 +773,11 @@ impl JavaClient {
         let OutgoingPacket::Data { data, .. } = &packet else {
             return self.queue_outgoing_raw(packet, packet_len);
         };
+        if self.waypoint.generic_waypoints_blocked() {
+            decrement_pending_bytes(&self.pending_bytes, packet_len);
+            self.notify_capacity_released();
+            return false;
+        }
         let gate = self.play_gate();
         let record = {
             let mut leases = self.waypoint_leases();
@@ -782,6 +814,12 @@ impl JavaClient {
             .unwrap_or(MAX_WAYPOINT_LEASES_PER_CONNECTION)
             .min(MAX_SUPPORTED_WAYPOINT_LEASES_PER_CONNECTION);
         self.waypoint.set_lease_limit(limit);
+    }
+
+    /// When active, generic and unleased waypoint packets are dropped on this connection while
+    /// admitted leases keep their direct track, update, untrack, and cleanup paths.
+    pub(crate) fn configure_waypoint_owner_filter(&self, active: bool) {
+        self.waypoint.set_generic_waypoints_blocked(active);
     }
 
     /// Leases target only current-version Java play connections, where the direct queue cannot

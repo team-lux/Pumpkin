@@ -68,6 +68,15 @@ pub struct PluginsConfig {
     /// setting is server-wide; per-plugin overrides cannot change a shared connection bound.
     #[toml(default = Self::default().waypoint_leases_per_connection)]
     pub waypoint_leases_per_connection: Option<u32>,
+    /// Name of the single plugin allowed to own Java locator-bar waypoints.
+    ///
+    /// When set to a non-empty plugin name, generic and unleased Java waypoint packets are
+    /// suppressed on every connection, including vanilla command waypoints, raw or generic plugin
+    /// sends, and `PacketSentEvent` replacements or extras. Only tracked-waypoint leases admitted
+    /// for the named plugin can then reach clients; its existing track, update, untrack, and
+    /// cleanup operations are unaffected. Omitted or empty disables the restriction.
+    #[toml(default = Self::default().waypoint_owner)]
+    pub waypoint_owner: Option<String>,
     /// Maximum waypoint-lease resources one plugin store may retain.
     ///
     /// This also covers resources retained by cancelled calls until store teardown. Omitted or 0
@@ -103,9 +112,23 @@ impl Default for PluginsConfig {
             overrides: HashMap::new(),
             verify_signatures: true,
             waypoint_leases_per_connection: None,
+            waypoint_owner: None,
             waypoint_leases_per_store: None,
             glow_leases_per_store: None,
         }
+    }
+}
+
+impl PluginsConfig {
+    /// Returns the configured locator-waypoint owner plugin name, if any.
+    ///
+    /// Omitted, empty, and whitespace-only values disable ownership restriction.
+    #[must_use]
+    pub fn waypoint_owner_name(&self) -> Option<&str> {
+        self.waypoint_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
     }
 }
 

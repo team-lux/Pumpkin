@@ -55,10 +55,9 @@ impl JavaClient {
 
                 // Bare `/nc` toggles routed chat only when the host enables it; arguments keep
                 // going to the registered `nc` command.
-                if server.advanced_config.restrictions.enable_nation_chat_toggle
-                    && command.trim() == Self::NATION_CHAT_COMMAND
+                if command.trim() == Self::NATION_CHAT_COMMAND
+                    && toggle_nation_chat(player, server)
                 {
-                    toggle_nation_chat(player, server);
                     return;
                 }
 
@@ -92,7 +91,19 @@ impl JavaClient {
     }
 }
 
-fn toggle_nation_chat(player: &Player, server: &Server) {
+/// Toggles routed nation chat for a Java player when the toggle setting is enabled.
+///
+/// Returns `false` when the setting is disabled so bare `/nc` still falls through to the
+/// command dispatcher. Refusals due to chat reports or unavailable routing are handled with
+/// localized feedback and return `true`.
+pub fn toggle_nation_chat(player: &Player, server: &Server) -> bool {
+    if !server
+        .advanced_config
+        .restrictions
+        .enable_nation_chat_toggle
+    {
+        return false;
+    }
     let locale: Locale = player.config.load().locale.parse().unwrap_or(Locale::EnUs);
     let enabled = player.nation_chat_enabled.load(Ordering::Relaxed);
 
@@ -102,7 +113,7 @@ fn toggle_nation_chat(player: &Player, server: &Server) {
             "Nation chat toggle is unavailable while chat reports are enabled. Use /nc <message> directly.",
             "채팅 신고가 켜져 있는 동안에는 국가 채팅 전환을 사용할 수 없습니다. /nc <메시지>를 직접 사용하세요.",
         )));
-        return;
+        return true;
     }
     if !enabled && !JavaClient::nation_chat_routing_available(server) {
         player.send_system_message(&TextComponent::text(JavaClient::nation_chat_line(
@@ -110,7 +121,7 @@ fn toggle_nation_chat(player: &Player, server: &Server) {
             "Nation chat is unavailable right now, so the toggle was not enabled.",
             "현재 국가 채팅을 사용할 수 없어 전환이 켜지지 않았습니다.",
         )));
-        return;
+        return true;
     }
 
     player
@@ -129,4 +140,5 @@ fn toggle_nation_chat(player: &Player, server: &Server) {
             "국가 채팅이 켜졌습니다: 채팅이 국가로 전송됩니다. /nc를 다시 입력하면 꺼집니다.",
         )
     }));
+    true
 }

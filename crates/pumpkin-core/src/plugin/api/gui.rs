@@ -148,9 +148,79 @@ pub struct PluginScreenHandler {
     pub(crate) closed: bool,
     pub inventory: Arc<PluginInventory>,
     behaviour: ScreenHandlerBehaviour,
+    owner: Option<Arc<()>>,
 }
 
 impl PluginScreenHandler {
+    /// Binds this handler to the plugin store that opened it.
+    pub fn set_owner(&mut self, owner: Arc<()>) {
+        self.owner = Some(owner);
+    }
+
+    #[must_use]
+    fn is_owned_by(&self, owner: &Arc<()>) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+    }
+
+    const fn is_generic_chest(window_type: WindowType) -> bool {
+        matches!(
+            window_type,
+            WindowType::Generic9x1
+                | WindowType::Generic9x2
+                | WindowType::Generic9x3
+                | WindowType::Generic9x4
+                | WindowType::Generic9x5
+                | WindowType::Generic9x6
+        )
+    }
+
+    /// Replaces a read-only generic chest's contents in place without reopening its screen.
+    ///
+    /// Keeps the existing sync ID, window type, title, slots and empty cursor; sends a full
+    /// content resync with a new state ID only after every precondition holds.
+    pub fn redraw_in_place(
+        &mut self,
+        owner: &Arc<()>,
+        window_type: WindowType,
+        stacks: Vec<ItemStack>,
+    ) -> bool {
+        if self.closed
+            || self.storage_cursor
+            || self.prediction.is_some()
+            || self.behaviour.disable_sync
+            || !Self::protected(self)
+            || !self.is_owned_by(owner)
+            || !Self::is_generic_chest(window_type)
+            || self.behaviour.window_type != Some(window_type)
+            || stacks.len() != self.inventory.size()
+            || self.behaviour.container_slots != stacks.len()
+            || !self
+                .behaviour
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        {
+            return false;
+        }
+
+        {
+            let mut slots = self
+                .inventory
+                .slots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slots.len() != stacks.len() {
+                return false;
+            }
+            *slots = stacks;
+        }
+        self.sync_state();
+        true
+    }
+
     pub fn storage_prediction(&mut self, view: &Arc<dyn Inventory>, pending: bool) {
         let actual: Arc<dyn Inventory> = self.inventory.clone();
         if self.closed || !Self::protected(self) || !Arc::ptr_eq(&actual, view) {
@@ -231,6 +301,7 @@ impl PluginScreenHandler {
             closed: false,
             inventory: inventory.clone(),
             behaviour,
+            owner: None,
         };
 
         for i in 0..inventory.size() {

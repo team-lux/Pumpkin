@@ -904,6 +904,14 @@ interface player {
         /// Overwrites all custom chat completions for this player's client.
         set-custom-chat-completions: func (completions: list<string>);
 
+        /// Returns whether routed nation chat is currently enabled for this Java player.
+        /// Returns false for plugins other than the scoped Lux GUI plugin.
+        nation-chat-enabled: func () -> bool;
+
+        /// Toggles routed nation chat for a Java player using the host `/nc` toggle path.
+        /// Returns whether the host handled the toggle; returns false when unavailable.
+        toggle-nation-chat: async func () -> bool;
+
         /// Sends a system message to the player's chat.
         send-system-message: func (text: text-component, overlay: bool);
         /// Deletes a signed chat message from the player's chat window using its 256-byte signature.
@@ -1046,6 +1054,13 @@ interface player {
 
         /// Opens a GUI for the player.
         open-gui: async func (gui-ref: gui);
+        /// Replaces the contents of the player's existing read-only generic chest GUI in place.
+        ///
+        /// Requires an empty cursor and the same generic chest size, keeps the current sync ID
+        /// and title, and sends a full content resync with a new state ID. Returns whether the
+        /// existing screen was updated; other screens, editable GUIs and missing screens are
+        /// left untouched.
+        update-gui: async func (gui-ref: gui) -> bool;
         /// Closes the player's currently open container or GUI screen.
         close-inventory: async func ();
         /// Returns whether the player currently has an external container or GUI screen open.

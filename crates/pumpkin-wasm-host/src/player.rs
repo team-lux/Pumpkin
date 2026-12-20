@@ -1,6 +1,7 @@
 use super::{AccessorExt, in_active_context, run_blocking};
 use crate::LockIgnorePoison;
 use crate::RequireServer;
+use crate::RwLockIgnorePoison;
 
 use crate::forms::FormsHostStateExt;
 use pumpkin_protocol::bedrock::client::PackIdVersion;
@@ -52,6 +53,9 @@ use pumpkin_protocol::bedrock::client::set_actor_data::{
 };
 use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_util::version::{BedrockMinecraftVersion, JavaMinecraftVersion};
+
+/// Plugin-owned host calls scoped to the Lux GUI plugin.
+const LUX_GUI_PLUGIN_NAME: &str = "lux-gui";
 
 const fn from_wit_client_game_event(
     event: pumpkin::plugin::player::ClientGameEvent,
@@ -2480,6 +2484,14 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(!Arc::ptr_eq(&current, &player_screen_handler))
     }
 
+    fn nation_chat_enabled(&mut self, player: Resource<Player>) -> wasmtime::Result<bool> {
+        if self.name.as_deref() != Some(LUX_GUI_PLUGIN_NAME) {
+            return Ok(false);
+        }
+        let player = self.get(&player)?;
+        Ok(player.nation_chat_enabled.load(Ordering::Relaxed))
+    }
+
     fn get_health(&mut self, player: Resource<Player>) -> wasmtime::Result<f32> {
         let player = self.get(&player)?;
         Ok(player.living_entity.health.load())
@@ -3721,10 +3733,14 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         player: Resource<Player>,
         gui: Resource<pumpkin::plugin::gui::Gui>,
     ) -> wasmtime::Result<()> {
-        let (player, gui) = accessor.with(|mut host| -> wasmtime::Result<_> {
+        let (player, gui, owner) = accessor.with(|mut host| -> wasmtime::Result<_> {
             let state = host.get();
             let gui = state.take(gui)?;
-            Ok((state.get(&player)?.clone(), gui))
+            Ok((
+                state.get(&player)?.clone(),
+                gui,
+                Arc::clone(&state.storage_issuer),
+            ))
         })?;
 
         let (window_type, inventory, allow_grab_items, allow_put_items, title) = (async move {
@@ -3742,19 +3758,82 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         run_blocking(accessor, move || {
             player.increment_screen_handler_sync_id();
             let sync_id = player.screen_handler_sync_id.load(Ordering::Relaxed);
-            let screen_handler: Arc<
-                std::sync::Mutex<dyn pumpkin_inventory::screen_handler::ScreenHandler>,
-            > = Arc::new(std::sync::Mutex::new(PluginScreenHandler::new(
+            let mut handler = PluginScreenHandler::new(
                 sync_id,
                 window_type,
                 player.inventory(),
                 &inventory,
                 allow_grab_items,
                 allow_put_items,
-            )));
+            );
+            handler.set_owner(owner);
+            let screen_handler: Arc<
+                std::sync::Mutex<dyn pumpkin_inventory::screen_handler::ScreenHandler>,
+            > = Arc::new(std::sync::Mutex::new(handler));
             player.open_handled_screen_direct(screen_handler, &title);
         })
         .await
+    }
+
+    async fn update_gui(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<Player>,
+        gui: Resource<pumpkin::plugin::gui::Gui>,
+    ) -> wasmtime::Result<bool> {
+        let (player, gui, owner, allowed) = accessor.with(|mut host| -> wasmtime::Result<_> {
+            let state = host.get();
+            let gui = state.take(gui)?;
+            Ok((
+                state.get(&player)?.clone(),
+                gui,
+                Arc::clone(&state.storage_issuer),
+                state.name.as_deref() == Some(LUX_GUI_PLUGIN_NAME),
+            ))
+        })?;
+        if !allowed {
+            return Ok(false);
+        }
+
+        let (window_type, stacks) = {
+            let gui = gui.lock().await;
+            (
+                gui.window_type,
+                gui.inventory.slots.read_ignore_poison().clone(),
+            )
+        };
+
+        run_blocking(accessor, move || {
+            // Keep the current-handler slot pinned while updating the open screen.
+            let current = player.current_screen_handler.lock_ignore_poison();
+            let current_arc = Arc::clone(&current);
+            let mut handler = current_arc.lock_ignore_poison();
+            handler
+                .as_any_mut()
+                .downcast_mut::<PluginScreenHandler>()
+                .is_some_and(|handler| handler.redraw_in_place(&owner, window_type, stacks))
+        })
+        .await
+    }
+
+    async fn toggle_nation_chat(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<Player>,
+    ) -> wasmtime::Result<bool> {
+        let (player, server, allowed) = accessor.with(|mut host| -> wasmtime::Result<_> {
+            let state = host.get();
+            Ok((
+                state.get(&player)?.clone(),
+                state.server.clone(),
+                state.name.as_deref() == Some(LUX_GUI_PLUGIN_NAME),
+            ))
+        })?;
+        let Some(server) = server else {
+            return Ok(false);
+        };
+        if !allowed || player.client.java().is_none() || player.client.closed() {
+            return Ok(false);
+        }
+        Ok(pumpkin_core::net::java::play::chat_command::toggle_nation_chat(&player, &server))
     }
 
     async fn close_inventory(

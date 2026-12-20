@@ -902,7 +902,19 @@ async fn teleport_entity(
         let entity = state.get(&entity)?.clone();
         Ok((entity, world))
     })?;
-    if entity.get_player().is_none() && !Arc::ptr_eq(&entity.get_entity().world.load(), &world) {
+    let base = entity.get_entity();
+    if base.is_runtime_only() {
+        // A prepared body's position selects the chunk guarded during publication.
+        if !Arc::ptr_eq(&base.world.load(), &world)
+            || !world
+                .get_entity_by_id(base.entity_id)
+                .is_some_and(|live| Arc::ptr_eq(&live, &entity))
+        {
+            return Err(wasmtime::Error::msg(
+                "Runtime displays can only teleport within their world after publication",
+            ));
+        }
+    } else if entity.get_player().is_none() && !Arc::ptr_eq(&base.world.load(), &world) {
         return Err(wasmtime::Error::msg(
             "Cross-world teleport is not supported for non-player entities",
         ));
@@ -978,6 +990,9 @@ impl HostEntityWithStore<PluginHostState> for HasSelf<PluginHostState> {
             Ok((entity, vehicle))
         })?;
         run_blocking(accessor, move || {
+            if !entity.get_entity().can_set_vehicle(vehicle.as_deref()) {
+                return;
+            }
             if let Some(current_vehicle) = entity.get_entity().get_vehicle() {
                 current_vehicle
                     .get_entity()

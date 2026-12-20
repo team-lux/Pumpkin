@@ -64,7 +64,7 @@ use crate::{
     },
     command::client_suggestions,
     entity::{
-        Entity, EntityBase, RemovalReason,
+        Entity, EntityBase, RemovalReason, is_core_slime, is_unpersisted,
         player::Player,
         r#type::{
             entity_type_from_nbt_id, load_entity_from_nbt, load_static_entity_from_nbt,
@@ -1378,7 +1378,7 @@ impl World {
             let base_entity = entity.get_entity();
             if base_entity.is_removed()
                 || is_saved_as_passenger(entity.as_ref())
-                || is_core_slime(entity.as_ref())
+                || is_unpersisted(entity.as_ref())
             {
                 continue;
             }
@@ -7142,16 +7142,54 @@ impl World {
             return false;
         }
 
-        // The entity stays live-only: it is written to its chunk's saved data on
-        // unload (see `save_entities_by_chunk`), never at spawn, so it can't be both live and
-        // serialized at once (which would double it on the next reload).
-        self.spawn_state.load().add_entity(self, entity.as_ref());
-        self.entity_tracker.add_entity(&entity, self);
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.push(entity.clone());
-            new_entities
-        });
+        let insert = || {
+            self.entities.rcu(|current_entities| {
+                let mut new_entities = (**current_entities).clone();
+                new_entities.push(entity.clone());
+                new_entities
+            });
+        };
+        if base_entity.is_runtime_only() {
+            // Publish under the chunk guard, but pair viewers afterwards: packet
+            // callbacks can re-enter the level and need the same locks.
+            let chunk = base_entity.chunk_pos.load();
+            let Some(tracked) = self.level.with_loaded_retained_chunk(&chunk, || {
+                let tracked = self.entity_tracker.register(&entity);
+                insert();
+                tracked
+            }) else {
+                return false;
+            };
+            if let Some(tracked) = tracked
+                && !base_entity.is_removed()
+            {
+                tracked.update_players(self.players.load().as_ref(), self);
+            }
+        } else {
+            self.spawn_state.load().add_entity(self, entity.as_ref());
+            self.entity_tracker.add_entity(&entity, self);
+            insert();
+        }
+
+        // A guest can remove a runtime-only body while its publication is inserting it.
+        // Re-check after insertion and undo the registration so a removed entity cannot
+        // stay live; ordinary entities keep their existing spawn path.
+        if base_entity.is_runtime_only() && base_entity.is_removed() {
+            base_entity.detach_passenger_links();
+            self.entity_tracker.remove_entity(entity.as_ref(), self);
+            self.entities.rcu(|current_entities| {
+                let mut new_entities = (**current_entities).clone();
+                new_entities
+                    .retain(|current| current.get_entity().entity_id != base_entity.entity_id);
+                new_entities
+            });
+            if let Some(mob) = entity.get_mob() {
+                mob.get_mob_entity().finish_removal(mob);
+            }
+            drop(pending_guard);
+            return false;
+        }
+
         drop(pending_guard);
         self.record_tick_spawn(base_entity.entity_id);
         self.add_pending_riders(&entity);
@@ -7258,20 +7296,20 @@ impl World {
             return;
         }
         let mut entities_to_remove = Vec::new();
-        let mut core_candidates = Vec::new();
+        let mut guarded_candidates = Vec::new();
 
         self.entities.rcu(|current_entities| {
             entities_to_remove.clear();
-            core_candidates.clear();
+            guarded_candidates.clear();
             let mut new_entities = (**current_entities).clone();
             new_entities.retain(|entity| {
                 let pos = saved_chunk_pos(entity.as_ref());
                 if chunks_set.contains(&pos) {
-                    if is_core_slime(entity.as_ref()) {
-                        // Keep cores until the guarded removal below. A core published
-                        // after the candidate snapshot is not in this list, so that
-                        // removal cannot catch it.
-                        core_candidates.push(entity.clone());
+                    if is_unpersisted(entity.as_ref()) {
+                        // Keep unpersisted bodies until the guarded removal below. A body
+                        // published after the candidate snapshot is not in this list, so
+                        // that removal cannot catch it.
+                        guarded_candidates.push(entity.clone());
                         true
                     } else {
                         entities_to_remove.push(entity.clone());
@@ -7288,22 +7326,24 @@ impl World {
             .await;
         drop(save_guard);
 
-        // Remove cores inside the same retention serialization as publication. The
-        // watcher entry guard holds the shard even when the key is absent, so retention
-        // cannot return between the decision and the exact-body removal. Tracker cleanup
-        // runs after the guard, keyed by this body's id, which is never reused.
-        for core in core_candidates {
-            let pos = saved_chunk_pos(core.as_ref());
+        // Remove unpersisted bodies inside the same retention serialization as
+        // publication. The watcher entry guard holds the shard even when the key is
+        // absent, so retention cannot return between the decision and the exact-body
+        // removal. Tracker cleanup runs after the guard, keyed by this body's id, which
+        // is never reused.
+        for candidate in guarded_candidates {
+            let pos = saved_chunk_pos(candidate.as_ref());
             let removed = self.level.with_chunk_retention(&pos, |retained| {
                 if retained {
                     return false;
                 }
                 self.entities.rcu(|current_entities| {
                     let mut new_entities = (**current_entities).clone();
-                    new_entities.retain(|entity| !Arc::ptr_eq(entity, &core));
+                    new_entities.retain(|entity| !Arc::ptr_eq(entity, &candidate));
                     new_entities
                 });
-                let base = core.get_entity();
+                let base = candidate.get_entity();
+                base.detach_passenger_links();
                 if base
                     .removal_reason
                     .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
@@ -7317,15 +7357,23 @@ impl World {
             if !removed {
                 continue;
             }
-            self.entity_tracker.remove_entity(core.as_ref(), self);
-            self.spawn_state.load().remove_entity(self, core.as_ref());
-            if let Some(mob) = core.get_mob() {
+            self.entity_tracker.remove_entity(candidate.as_ref(), self);
+            self.spawn_state
+                .load()
+                .remove_entity(self, candidate.as_ref());
+            if let Some(mob) = candidate.get_mob() {
                 mob.get_mob_entity().finish_removal(mob);
             }
         }
 
         for entity in entities_to_remove {
             let base = entity.get_entity();
+            if base
+                .get_vehicle()
+                .is_some_and(|vehicle| is_unpersisted(vehicle.as_ref()))
+            {
+                base.detach_passenger_links();
+            }
             if base
                 .removal_reason
                 .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
@@ -11200,27 +11248,26 @@ pub fn calculate_celestial_angle(time_of_day: i64) -> f32 {
     y_curve.sample(t)
 }
 
+/// The vehicle that carries an entity's saved record, or none when it must save alone.
+///
+/// Unpersisted vehicles are never written, so following one would drop its passenger;
+/// such a passenger is saved at its own position instead.
 fn saving_vehicle(entity: &dyn EntityBase) -> Option<Arc<dyn EntityBase>> {
-    entity
-        .get_entity()
-        .get_vehicle()
-        .filter(|vehicle| vehicle.get_player().is_none() && !vehicle.get_entity().is_removed())
+    entity.get_entity().get_vehicle().filter(|vehicle| {
+        vehicle.get_player().is_none()
+            && !vehicle.get_entity().is_removed()
+            && !is_unpersisted(vehicle.as_ref())
+    })
 }
 
 fn is_saved_as_passenger(entity: &dyn EntityBase) -> bool {
     saving_vehicle(entity).is_some()
 }
 
-/// Core slimes are disposable live-only hitboxes: never written to chunk data and not
-/// removed by a Peaceful difficulty sweep.
-fn is_core_slime(entity: &dyn EntityBase) -> bool {
-    entity
-        .cast_any()
-        .downcast_ref::<crate::entity::mob::slime::SlimeEntity>()
-        .is_some_and(crate::entity::mob::slime::SlimeEntity::is_core)
-}
-
 fn saved_chunk_pos(entity: &dyn EntityBase) -> Vector2<i32> {
+    if is_unpersisted(entity) {
+        return entity.get_entity().chunk_pos.load();
+    }
     saving_vehicle(entity).map_or_else(
         || entity.get_entity().chunk_pos.load(),
         |vehicle| saved_chunk_pos(vehicle.as_ref()),

@@ -174,9 +174,10 @@ pub use block::{BlockStateTypeExt, BlockTypeExt, IntoBlockKey};
 pub use damage_types_wit::DamageType;
 pub use datapack::{DatapackInfo, DatapackManager, EnablePosition};
 pub use display::{
-    BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayEntityExt, DisplayTransformation,
-    EntityDisplayExt, InteractionEntity, ItemDisplayEntity, ItemDisplayMode, Quaternionf,
-    TextAlignment, TextDisplayEntity, TextDisplayEntityExt, TransformationBuilder, Vector3f,
+    BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayEntityExt, DisplayKind,
+    DisplayTransformation, EntityDisplayExt, InteractionEntity, ItemDisplayEntity, ItemDisplayMode,
+    Quaternionf, RuntimeDisplay, TextAlignment, TextDisplayEntity, TextDisplayEntityExt,
+    TransformationBuilder, Vector3f,
 };
 pub use enchantment::{
     AttributeModifierSlot, CustomEnchantment, CustomEnchantmentValue, Enchantment,

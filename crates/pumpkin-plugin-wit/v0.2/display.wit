@@ -1,9 +1,10 @@
 @since(version = 0.1.0)
 interface display {
-    use %world.{entity};
+    use %world.{entity, %world as world-resource};
     use text.{text-component};
     use item-stack.{item-stack};
     use uuid.{uuid};
+    use common.{position};
 
     /// Billboard rendering constraints for display entities.
     enum billboard-mode {
@@ -31,6 +32,13 @@ interface display {
         center,
         left,
         right,
+    }
+
+    /// Entity kind created by `prepare`.
+    enum display-kind {
+        text,
+        block,
+        item,
     }
 
     /// 3D single-precision vector.
@@ -169,4 +177,82 @@ interface display {
         get-last-attacker: func() -> option<uuid>;
         get-last-interaction: func() -> option<uuid>;
     }
+
+    /// A prepared or published runtime-only display entity.
+    ///
+    /// The host creates one dedicated text, block, or item display. It behaves like an
+    /// ordinary display entity while it is live, but it is owned by this handle and is
+    /// never persisted: no autosave, world save, chunk unload, or shutdown writes it to
+    /// chunk data. A chunk that stops being retained removes it instead, so a plugin
+    /// recreates the body after a reload or unload.
+    ///
+    /// `prepare` creates the entity without adding it to the world. Bind the entity id
+    /// or configure the display through `get-entity` first, then call `publish`. A
+    /// published body stops existing when its handle is dropped, the plugin store is
+    /// torn down, its chunk stops being retained, or the entity is removed by other
+    /// means. Releasing a body never removes a different entity that reused the runtime
+    /// id: ownership is checked against the exact entity instance and UUID.
+    ///
+    /// Runtime bodies do not participate in passenger relationships: a mount is
+    /// refused when either side is a runtime body, so a body is never written through a
+    /// vehicle and a persistent passenger is never stranded on one.
+    ///
+    /// No entity spawn event is fired for a body, and no entity-removal callback is
+    /// delivered when the host removes it. World chunk events are unaffected. A guest
+    /// that needs spawn admission must use `world.spawn-entity` instead, which creates
+    /// a persisted entity.
+    resource runtime-display {
+        /// Returns the runtime entity id of the display.
+        ///
+        /// This is the native runtime id and is available before the body is published.
+        get-id: func() -> s32;
+
+        /// Returns a handle to the underlying entity, or none once no live entity
+        /// remains for the body.
+        ///
+        /// The returned handle is owned by the guest and keeps the entity alive, but
+        /// dropping it neither publishes nor removes the body. Use it with the text,
+        /// block, or item display resources to configure content before publication;
+        /// later changes sync through the normal display setters.
+        get-entity: func() -> option<entity>;
+
+        /// Returns whether `publish` has completed for this body.
+        is-published: func() -> bool;
+
+        /// Returns whether the exact display entity is currently present in its world.
+        ///
+        /// This is false while prepared and after the body is removed, for example by a
+        /// chunk unload. A body can become present before `publish` returns; use
+        /// `is-published` to distinguish completion from presence. A published body
+        /// that is no longer alive is not repaired by `publish`; prepare a replacement.
+        is-alive: func() -> bool;
+
+        /// Adds the prepared body to its world.
+        ///
+        /// Succeeds only while the body's chunk is loaded and retained by a watcher or
+        /// loading ticket; otherwise it returns a retryable error and releases the
+        /// prepared body. Idempotent once published: later calls return ok without
+        /// spawning again. Returns an error while another publication is in progress,
+        /// after the body was released or removed before registration, or when the spawn
+        /// fails. A failed publication releases the prepared body, so prepare a
+        /// replacement.
+        publish: async func() -> result<_, string>;
+    }
+
+    /// Prepares one runtime-only display at `pos` without adding it to the world.
+    /// A block display uses the block model's minimum corner as its origin.
+    ///
+    /// `kind` selects a `minecraft:text_display`, `minecraft:block_display`, or
+    /// `minecraft:item_display` entity with its vanilla defaults. The position must be
+    /// finite and within the world coordinate limit. The body is inert for its type:
+    /// displays have no physics or collision and cannot be pushed or take damage. This
+    /// is supported in every dimension.
+    ///
+    /// The body is marked runtime-only before it is returned. Creation does not fire an
+    /// entity spawn event, and neither the handle nor the store teardown writes the
+    /// entity to chunk data. Keep the returned handle alive for as long as the display
+    /// should exist: dropping it before publication discards the prepared entity, and
+    /// dropping it after publication removes the exact entity. Tearing down the plugin
+    /// store does the same.
+    prepare: func(world-ref: borrow<world-resource>, kind: display-kind, pos: position) -> result<runtime-display, string>;
 }

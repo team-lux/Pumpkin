@@ -2083,10 +2083,16 @@ impl EntityTracker {
     }
 
     pub fn add_entity(&self, entity: &Arc<dyn EntityBase>, world: &World) {
+        if let Some(tracked) = self.register(entity) {
+            tracked.update_players(world.players.load().as_ref(), world);
+        }
+    }
+
+    pub(super) fn register(&self, entity: &Arc<dyn EntityBase>) -> Option<Arc<TrackedEntity>> {
         let entity_type = entity.get_entity().entity_type;
         let range = entity_type.client_tracking_range;
         if range == 0 {
-            return;
+            return None;
         }
         let update_interval = entity_type.update_interval;
         let track_deltas = entity_type.track_deltas;
@@ -2099,9 +2105,7 @@ impl EntityTracker {
             track_deltas,
         ));
         self.entity_map.insert(entity_id, tracked.clone());
-
-        let players = world.players.load();
-        tracked.update_players(players.as_ref(), world);
+        Some(tracked)
     }
 
     /// Must only be called after the player's own `CLogin` packet has been sent.

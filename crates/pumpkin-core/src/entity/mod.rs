@@ -573,7 +573,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     /// Vanilla `Entity.canUsePortal(false)`: whether this entity may enter a portal.
     fn can_use_portal(&self) -> bool {
         let entity = self.get_entity();
-        if entity.is_removed() || entity.has_vehicle() {
+        if entity.is_removed() || entity.has_vehicle() || entity.is_runtime_only() {
             return false;
         }
         // Vanilla takes a player out of the level while the credits roll.
@@ -1656,6 +1656,21 @@ impl RemovalReason {
     }
 }
 
+/// Returns whether this entity is a disposable core hitbox rather than an ordinary slime.
+pub(crate) fn is_core_slime(entity: &dyn EntityBase) -> bool {
+    entity
+        .cast_any()
+        .downcast_ref::<mob::slime::SlimeEntity>()
+        .is_some_and(mob::slime::SlimeEntity::is_core)
+}
+
+/// Unpersisted entities are never written to chunk data and are removed with their
+/// chunk when it stops being retained. This covers core hitboxes and host-owned display
+/// bodies.
+pub(crate) fn is_unpersisted(entity: &dyn EntityBase) -> bool {
+    entity.get_entity().is_runtime_only() || is_core_slime(entity)
+}
+
 // IMPORTANT: have that 1 and not 0 because fetch_add returns previous value and 0 would be invalid
 static CURRENT_ID: AtomicI32 = AtomicI32::new(1);
 
@@ -2045,6 +2060,9 @@ pub struct Entity {
     pub push_impulse: AtomicCell<Vector3<f64>>,
     /// Set when an Entity is to be removed but could still be referenced
     pub removed: AtomicBool,
+    /// Runtime-only entity: never written to chunk data and removed when its chunk
+    /// stops being retained. Set by host-owned runtime bodies such as plugin displays.
+    pub runtime_only: AtomicBool,
     /// The last sent yaw value (encoded as u8) for change detection
     pub last_sent_yaw: AtomicU8,
     /// The last sent pitch value (encoded as u8) for change detection
@@ -2393,6 +2411,7 @@ impl Entity {
             sync_velocity: AtomicBool::new(false),
             push_impulse: AtomicCell::new(Vector3::default()),
             removed: AtomicBool::new(false),
+            runtime_only: AtomicBool::new(false),
             last_sent_yaw: AtomicU8::new(0),
             last_sent_pitch: AtomicU8::new(0),
             last_sent_head_yaw: AtomicU8::new(0),
@@ -5622,6 +5641,8 @@ impl Entity {
         Some(position)
     }
 
+    /// Moves the entity. A runtime-only entity is refused a cross-world transfer and
+    /// stays in its current world.
     pub fn teleport(
         &self,
         position: Vector3<f64>,
@@ -5718,6 +5739,16 @@ impl Entity {
         cause: TeleportCause,
         as_passenger: bool,
     ) -> Option<Arc<dyn EntityBase>> {
+        // A runtime-only body is never written to chunk data; recreating it in another
+        // world from NBT would silently make it persistent. Refuse before any mutation.
+        if self.is_runtime_only() {
+            tracing::debug!(
+                entity_id = self.entity_id,
+                "Refusing cross-world transfer of a runtime-only entity"
+            );
+            return None;
+        }
+
         if self.is_removed()
             || self.entity_type == &EntityType::PLAYER
             || self.entity_type == &EntityType::ENDER_DRAGON
@@ -5953,6 +5984,17 @@ impl Entity {
 
     pub fn is_alive(&self) -> bool {
         !self.is_removed()
+    }
+
+    /// Marks this entity as runtime-only: save paths skip it and a chunk that stops being
+    /// retained removes it.
+    pub fn mark_runtime_only(&self) {
+        self.runtime_only.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_runtime_only(&self) -> bool {
+        self.runtime_only.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -6915,6 +6957,15 @@ impl Entity {
         let _ = self.add_passenger(vehicle, passenger);
     }
 
+    /// Whether this entity may be attached to `vehicle`. `None` always admits clearing
+    /// the current vehicle; a runtime-only body cannot be a vehicle or a passenger.
+    #[must_use]
+    pub fn can_set_vehicle(&self, vehicle: Option<&dyn EntityBase>) -> bool {
+        vehicle.is_none_or(|vehicle| {
+            !self.is_runtime_only() && !vehicle.get_entity().is_runtime_only()
+        })
+    }
+
     pub fn add_passenger(
         &self,
         vehicle: Arc<dyn EntityBase>,
@@ -6947,6 +6998,12 @@ impl Entity {
             None => vehicle,
         };
         let vehicle_entity = vehicle.get_entity();
+        if self.is_runtime_only()
+            || vehicle_entity.is_runtime_only()
+            || passenger.get_entity().is_runtime_only()
+        {
+            return false;
+        }
         let passenger_id = passenger.get_entity().entity_id;
         let mut carrier = Some(vehicle.clone());
         while let Some(current) = carrier {
@@ -7133,6 +7190,14 @@ impl Entity {
         vehicle: Arc<dyn EntityBase>,
         passenger: Arc<dyn EntityBase>,
     ) {
+        // The silent boundary is used by loads and teleports; it refuses runtime-only
+        // bodies for the same reason as `add_passenger_with_force`.
+        if self.is_runtime_only()
+            || vehicle.get_entity().is_runtime_only()
+            || passenger.get_entity().is_runtime_only()
+        {
+            return;
+        }
         let passenger_entity = passenger.get_entity();
         if let Some(old_vehicle) = passenger_entity.get_vehicle() {
             if old_vehicle.get_entity().entity_id == self.entity_id {
@@ -7161,6 +7226,47 @@ impl Entity {
         drop(passengers);
     }
 
+    /// Clears passenger links in both directions without events or broadcasts.
+    ///
+    /// Used when an unpersisted body is removed without the normal discard path, which
+    /// would otherwise leave a removed entity in another vehicle's passenger list.
+    pub(crate) fn detach_passenger_links(&self) {
+        let vehicle = self
+            .vehicle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .and_then(|vehicle| vehicle.upgrade());
+        if let Some(vehicle) = vehicle {
+            vehicle
+                .get_entity()
+                .passengers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|passenger| passenger.get_entity().entity_id != self.entity_id);
+        }
+
+        let mut passengers = self
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for passenger in passengers.iter() {
+            let mut link = passenger
+                .get_entity()
+                .vehicle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if link
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|current| current.get_entity().entity_id == self.entity_id)
+            {
+                *link = None;
+            }
+        }
+        passengers.clear();
+    }
+
     fn write_passengers(&self, nbt: &mut NbtCompound) {
         let passengers = self
             .passengers
@@ -7170,7 +7276,9 @@ impl Entity {
         let passengers: Vec<NbtTag> = passengers
             .iter()
             .filter(|passenger| {
-                passenger.get_player().is_none() && !passenger.get_entity().is_removed()
+                passenger.get_player().is_none()
+                    && !passenger.get_entity().is_removed()
+                    && !is_unpersisted(passenger.as_ref())
             })
             .map(|passenger| {
                 let mut tag = NbtCompound::new();

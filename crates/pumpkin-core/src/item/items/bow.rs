@@ -87,6 +87,10 @@ impl BowItem {
     const MAX_DRAW_DURATION: f32 = 20.0;
     pub const ARROW_SPEED_MULTIPLIER: f32 = 3.0;
 
+    const fn shot_rotation(pitch: f32, yaw: f32, angle: f32) -> (f32, f32) {
+        (pitch, yaw + angle)
+    }
+
     /// Called when the player releases the bow
     pub fn release_bow(player: &Player, weapon: &ItemStack) {
         Self::release_bow_with_generation(player, weapon, None);
@@ -252,6 +256,7 @@ impl BowItem {
             uncertainty,
             is_crit,
             is_creative,
+            Self::shot_rotation,
         );
 
         let sound_pitch = 1.0 / (rand::random::<f32>() * 0.4 + 1.2) + power * 0.5;

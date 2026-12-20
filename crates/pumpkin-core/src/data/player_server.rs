@@ -381,6 +381,18 @@ impl ServerPlayerData {
         if !self.persists(player) {
             return Ok(false);
         }
+        // Deferred transfers never reach the native container-take policy.
+        if !deposit
+            && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
+            && player.world().server.upgrade().is_none_or(|server| {
+                server
+                    .advanced_config
+                    .restrictions
+                    .deny_banned_potion_container_take
+            })
+        {
+            return Ok(false);
+        }
         let Some(source) = self.transfer_source(player, target)? else {
             return Ok(false);
         };

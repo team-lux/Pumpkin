@@ -66,7 +66,7 @@ pub struct SpreadTarget<'a> {
 pub struct Spread<'a> {
     pub targets: Vec<SpreadTarget<'a>>,
     pub source: Option<u8>,
-    pub share: u8,
+    pub share: Option<u8>,
     pub window: Option<u8>,
 }
 
@@ -457,7 +457,17 @@ impl ServerPlayerData {
             Transfer::Spread(batch) => {
                 if batch.targets.is_empty()
                     || batch.targets.len() > 90
-                    || batch.source.is_some_and(|i| i >= 36)
+                    || batch
+                        .source
+                        .is_some_and(|i| i >= 36 || batch.share.is_none())
+                    || (batch.share.is_none()
+                        && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
+                        && player.world().server.upgrade().is_none_or(|server| {
+                            server
+                                .advanced_config
+                                .restrictions
+                                .deny_banned_potion_container_take
+                        }))
                 {
                     return Ok(false);
                 }

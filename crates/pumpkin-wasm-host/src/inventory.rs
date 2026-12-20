@@ -1145,7 +1145,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         )>,
         source: Option<u8>,
         stack: Resource<WitHostItemStack>,
-        share: u8,
+        share: Option<u8>,
         window: Option<u8>,
     ) -> wasmtime::Result<Result<bool, ()>> {
         use pumpkin_core::data::player_server::{PluginSlot, Spread, SpreadTarget};
@@ -1186,7 +1186,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
             };
             let mut targets = Vec::new();
             for (action, expected) in cells {
-                if action.withdraw_only || action.shared.map(|s| s.0) != id {
+                if (action.withdraw_only && share.is_some()) || action.shared.map(|s| s.0) != id {
                     return Ok(false);
                 }
                 let (slot, index) = if action.main {

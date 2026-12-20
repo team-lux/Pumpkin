@@ -105,11 +105,16 @@ impl PlayerInventory {
         &self,
         source: Option<u8>,
         expected: &ItemStack,
-        share: u8,
+        share: Option<u8>,
         cells: Vec<SpreadCell<'_>>,
         commit: impl FnOnce(&[ItemStack], &NbtTag, Vec<NbtCompound>) -> bool,
     ) -> Option<SpreadResult> {
-        if cells.is_empty() || cells.len() > 90 || expected.is_empty() || share == 0 {
+        if cells.is_empty()
+            || cells.len() > 90
+            || expected.is_empty()
+            || share == Some(0)
+            || (share.is_none() && source.is_some())
+        {
             return None;
         }
         let mut main = self
@@ -143,17 +148,35 @@ impl PlayerInventory {
             expected,
         } in cells
         {
-            // A spread only consumes its source. It must never fall back to a pickup or swap.
-            let (next, left) = CursorMove {
-                carried: &hand,
-                right: false,
-                withdraw_only: false,
-                display,
-                window: None,
-                distribute: Some(share),
-            }
-            .result(&expected)?;
-            hand = left;
+            let next = if let Some(share) = share {
+                let (next, left) = CursorMove {
+                    carried: &hand,
+                    right: false,
+                    withdraw_only: false,
+                    display,
+                    window: None,
+                    distribute: Some(share),
+                }
+                .result(&expected)?;
+                hand = left;
+                next
+            } else {
+                if expected.is_empty() || !hand.are_items_and_components_equal(&expected) {
+                    return None;
+                }
+                let amount = expected
+                    .item_count
+                    .min(hand.get_max_stack_size().saturating_sub(hand.item_count));
+                if amount == 0 {
+                    return None;
+                }
+                hand.increment(amount);
+                if amount == expected.item_count {
+                    ItemStack::EMPTY.clone()
+                } else {
+                    expected.copy_with_count(expected.item_count - amount)
+                }
+            };
             match target {
                 TransferSlot::Main => {
                     if source.is_some() {

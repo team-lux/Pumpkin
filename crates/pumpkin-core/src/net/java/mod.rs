@@ -1504,6 +1504,9 @@ impl JavaClient {
             );
             event = server.plugin_manager.fire_blocking(server, event);
             if event.cancelled {
+                if packet.id == SClickSlot::to_id(version) {
+                    player.correct_plugin_prediction();
+                }
                 return Ok(());
             }
             event_payload = event.payload;

@@ -8394,15 +8394,28 @@ impl Player {
     }
 
     pub(crate) fn protected_plugin_screen(&self) -> bool {
+        self.check_plugin_screen(false)
+    }
+
+    pub(crate) fn correct_plugin_prediction(&self) -> bool {
+        self.check_plugin_screen(true)
+    }
+
+    fn check_plugin_screen(&self, correct: bool) -> bool {
         let current = self
             .current_screen_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let handler = current
+        let mut handler = current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::plugin::api::gui::PluginScreenHandler::protected(&*handler)
+        let protected = crate::plugin::api::gui::PluginScreenHandler::protected(&*handler);
+        if protected && correct {
+            // Predicted client changes are invisible to incremental server-side diffs.
+            handler.cancel();
+        }
+        protected
     }
 
     pub fn on_handled_screen_closed(&self) {

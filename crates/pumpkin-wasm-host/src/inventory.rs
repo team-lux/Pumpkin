@@ -14,7 +14,7 @@ use crate::pumpkin::plugin::{
     item_stack::ItemStack as WitHostItemStack,
 };
 use crate::state::{InventoryProvider, PluginHostState};
-use pumpkin_inventory::player::player_inventory::PlayerInventory;
+use pumpkin_inventory::player::player_inventory::{PlayerInventory, SlotMove};
 use pumpkin_inventory::{Clearable, Inventory};
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::java::client::play::{CSetContainerSlot, CSetPlayerInventory};
@@ -1115,6 +1115,60 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         Ok(Ok(result))
     }
 
+    async fn exchange_storage_slot(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        view: Resource<WitInventory>,
+        shared: Option<(u64, i64)>,
+        slot: u32,
+        main_slot: u8,
+        stored: Resource<WitHostItemStack>,
+        held: Resource<WitHostItemStack>,
+    ) -> wasmtime::Result<Result<bool, ()>> {
+        use pumpkin_core::data::player_server::PluginSlot;
+        let stored = accessor.take_res(stored)?.lock().await.clone();
+        let held = accessor.get_res(&held)?.lock().await.clone();
+        let player = accessor.get_res(&res)?;
+        let Some(owner) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Ok(false));
+        };
+        let InventoryProvider::Generic(view) = accessor.get_res(&view)? else {
+            return Ok(Ok(false));
+        };
+        let server = accessor.server()?;
+        let actor = player.clone();
+        let result = super::run_blocking(accessor, move || {
+            let grant;
+            let target = if let Some((id, revision)) = shared {
+                let Some(access) = server
+                    .player_data_storage
+                    .grants
+                    .acquire(id, &owner, &actor)
+                else {
+                    return Ok(false);
+                };
+                grant = access;
+                PluginSlot::Shared(&grant, slot, revision)
+            } else {
+                let Ok(index) = u8::try_from(slot) else {
+                    return Ok(false);
+                };
+                PluginSlot::Personal(&owner, index)
+            };
+            server.player_data_storage.transfer_plugin_slot(
+                &actor,
+                &view,
+                target,
+                main_slot,
+                SlotMove::Exchange(&held),
+                &stored,
+            )
+        })
+        .await?;
+        player.sync_inventory_to_client();
+        Ok(result.map_err(|error| tracing::error!("Storage exchange checkpoint failed: {error}")))
+    }
+
     async fn transfer_shared_slot(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,
@@ -1149,7 +1203,11 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
                 &view,
                 pumpkin_core::data::player_server::PluginSlot::Shared(&grant, slot, revision),
                 main_slot,
-                deposit,
+                if deposit {
+                    SlotMove::Deposit
+                } else {
+                    SlotMove::Withdraw
+                },
                 &expected,
             )
         })
@@ -1183,7 +1241,11 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
                 &view,
                 pumpkin_core::data::player_server::PluginSlot::Personal(&owner, slot),
                 main_slot,
-                deposit,
+                if deposit {
+                    SlotMove::Deposit
+                } else {
+                    SlotMove::Withdraw
+                },
                 &expected,
             )
         })

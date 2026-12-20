@@ -34,6 +34,13 @@ pub enum TransferSlot<'a> {
     Shared(NbtCompound),
 }
 
+#[derive(Clone, Copy)]
+pub enum SlotMove<'a> {
+    Deposit,
+    Withdraw,
+    Exchange(&'a ItemStack),
+}
+
 #[derive(Clone)]
 struct MainInventoryState {
     stacks: [ItemStack; PlayerInventory::MAIN_SIZE],
@@ -472,13 +479,13 @@ impl PlayerInventory {
         }
     }
 
-    /// Move a reviewed whole stack to an empty slot, under the same locks as saving.
+    /// Move or exchange reviewed stacks under the same locks as saving.
     #[must_use]
     pub fn transfer_plugin_slot(
         &self,
         target: TransferSlot<'_>,
         main_slot: usize,
-        deposit: bool,
+        movement: SlotMove<'_>,
         expected: &ItemStack,
         commit: impl FnOnce(&[ItemStack], Option<&NbtTag>, Option<NbtCompound>) -> bool,
     ) -> bool {
@@ -515,7 +522,7 @@ impl PlayerInventory {
         let NbtTag::Compound(map) = &mut next else {
             return false;
         };
-        let replacement = if deposit {
+        let replacement = if matches!(movement, SlotMove::Deposit) {
             if !main[main_slot].are_equal(expected)
                 || main[main_slot].to_nbt().as_ref() != Some(&encoded)
             {
@@ -527,10 +534,29 @@ impl PlayerInventory {
             map.put_compound(&key, encoded);
             ItemStack::EMPTY.clone()
         } else {
-            if !main[main_slot].is_empty() || map.get_compound(&key) != Some(&encoded) {
+            if map.get_compound(&key) != Some(&encoded) {
                 return false;
             }
-            map.child_tags.remove(key.as_str());
+            if let SlotMove::Exchange(other) = movement {
+                let Some(tag) = other.to_nbt() else {
+                    return false;
+                };
+                if other.is_empty()
+                    || !main[main_slot].are_equal(other)
+                    || main[main_slot].to_nbt().as_ref() != Some(&tag)
+                    || !ItemStack::read_item_stack(&tag).is_some_and(|stack| {
+                        stack.are_equal(other) && stack.to_nbt().as_ref() == Some(&tag)
+                    })
+                {
+                    return false;
+                }
+                map.put_compound(&key, tag);
+            } else {
+                if !main[main_slot].is_empty() {
+                    return false;
+                }
+                map.child_tags.remove(key.as_str());
+            }
             decoded
         };
         let mut proposed = main.to_vec();

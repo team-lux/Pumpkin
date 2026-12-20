@@ -3,6 +3,7 @@ use crate::{
     server::Server,
 };
 use crossbeam::atomic::AtomicCell;
+use pumpkin_inventory::player::player_inventory::SlotMove;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage, SharedSlot};
@@ -357,7 +358,7 @@ impl ServerPlayerData {
         view: &Arc<dyn pumpkin_inventory::Inventory>,
         target: PluginSlot<'_>,
         main_slot: u8,
-        deposit: bool,
+        movement: SlotMove<'_>,
         expected: &pumpkin_data::item_stack::ItemStack,
     ) -> Result<bool, PlayerDataError> {
         use crate::plugin::api::gui::PluginScreenHandler;
@@ -382,7 +383,7 @@ impl ServerPlayerData {
             return Ok(false);
         }
         // Deferred transfers never reach the native container-take policy.
-        if !deposit
+        if !matches!(movement, SlotMove::Deposit)
             && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
             && player.world().server.upgrade().is_none_or(|server| {
                 server
@@ -425,7 +426,7 @@ impl ServerPlayerData {
         let moved = player.inventory().transfer_plugin_slot(
             source,
             usize::from(main_slot),
-            deposit,
+            movement,
             expected,
             |main, extra, shared| {
                 // Older queued saves are fenced by the writer sequence. A newer

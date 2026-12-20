@@ -60,6 +60,7 @@ pub mod entity;
 pub mod error;
 pub mod item;
 pub mod logging;
+pub mod lux_combat;
 pub mod net;
 pub mod plugin;
 pub mod server;
@@ -227,6 +228,27 @@ pub fn stop_or_exit_server() {
     STOP_INTERRUPT.cancel();
 }
 
+pub(crate) async fn begin_player_session<'a>(
+    server: &'a Arc<Server>,
+    uuid: uuid::Uuid,
+) -> Result<crate::data::player_server::PlayerSession<'a>, ()> {
+    let storage = &server.player_data_storage;
+    let mut session = storage.begin_session(uuid);
+    if let Err(done) = &session
+        && server
+            .get_player_by_uuid(uuid)
+            .is_none_or(|player| player.client.closed())
+    {
+        let timeout = Duration::from_secs(5) + lux_combat::disconnect_window();
+        tokio::select! {
+            () = server.stop_token.cancelled() => return Err(()),
+            result = tokio::time::timeout(timeout, done.cancelled()) => result.map_err(|_| ())?,
+        }
+        session = storage.begin_session(uuid);
+    }
+    session.map_err(|_| ())
+}
+
 /// Runs one Java connection from handshake to disconnect: login, configuration, play, and the
 /// player save when they leave.
 pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConnection) {
@@ -243,19 +265,7 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
         PacketHandlerResult::ReadyToPlay(profile, config) => {
             // World removal precedes the disconnect save, so world membership alone
             // cannot protect a reconnect from loading the previous snapshot.
-            let storage = &server.player_data_storage;
-            let mut session = storage.begin_session(profile.id);
-            if let Err(done) = &session
-                && server
-                    .get_player_by_uuid(profile.id)
-                    .is_none_or(|p| p.client.closed())
-                && tokio::time::timeout(Duration::from_secs(5), done.cancelled())
-                    .await
-                    .is_ok()
-            {
-                session = storage.begin_session(profile.id);
-            }
-            let Ok(_session) = session else {
+            let Ok(_session) = begin_player_session(&server, profile.id).await else {
                 pending.kick(TextComponent::translate_cross(
                     pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
                     pumpkin_data::translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
@@ -299,11 +309,7 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                     client.close();
                     client.await_tasks().await;
                 }
-                player.remove().await;
-                player.save_on_disconnect(&server).await;
-                // Unregister last: a login that waits for this player to disappear (see
-                // `receive_velocity_plugin_response`) must then read the final saved data.
-                server.remove_player(&player);
+                player.finish_network_disconnect(&server).await;
             }
         }
     }
@@ -774,6 +780,22 @@ impl PumpkinServer {
                     client.await_tasks().await;
                 }
                 PacketHandlerResult::ReadyToPlay(profile, config) => {
+                    let Ok(_session) = begin_player_session(&server, profile.id).await else {
+                        client
+                            .kick(
+                                DisconnectReason::LoggedInOtherLocation,
+                                TextComponent::translate_cross(
+                                    pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                                    pumpkin_data::translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                                    [],
+                                )
+                                .get_text(),
+                            )
+                            .await;
+                        client.close().await;
+                        client.await_tasks().await;
+                        return;
+                    };
                     if let Some((player, _world)) = server.add_player(
                         Arc::new(ClientPlatform::Bedrock(client.clone())),
                         profile,
@@ -782,9 +804,7 @@ impl PumpkinServer {
                         client.progress_player_packets(&player).await;
                         client.close().await;
                         client.await_tasks().await;
-                        player.remove().await;
-                        player.save_on_disconnect(&server).await;
-                        server.remove_player(&player);
+                        player.finish_network_disconnect(&server).await;
                     }
                 }
             }

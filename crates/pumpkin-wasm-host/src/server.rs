@@ -107,6 +107,28 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         Ok(server.get_mspt())
     }
 
+    fn configure_combat(
+        &mut self,
+        _res: Resource<Server>,
+        duration_secs: u32,
+        window_ms: u32,
+        threshold: u32,
+        min_tps: f64,
+        recovery_secs: u32,
+    ) -> wasmtime::Result<bool> {
+        if self.name.as_deref() != Some("lux-combat") {
+            return Ok(false);
+        }
+        self.require_server()?;
+        Ok(pumpkin_core::lux_combat::configure(
+            duration_secs,
+            window_ms,
+            threshold,
+            min_tps,
+            recovery_secs,
+        ))
+    }
+
     fn get_tps(&mut self, _res: Resource<Server>) -> wasmtime::Result<f64> {
         let server = self.require_server()?;
         Ok(server.get_tps())

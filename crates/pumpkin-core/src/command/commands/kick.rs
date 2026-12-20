@@ -37,7 +37,7 @@ impl CommandExecutor for KickExecutor {
         };
 
         for target in &targets {
-            target.kick(DisconnectReason::Kicked, &reason);
+            target.kick_exempt(DisconnectReason::Kicked, &reason);
 
             let feedback = if self.has_reason {
                 TextComponent::translate_cross(

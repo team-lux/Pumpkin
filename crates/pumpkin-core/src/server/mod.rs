@@ -1660,6 +1660,14 @@ impl Server {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stop_token.is_cancelled()
+            || *self
+                .admission_closed
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Asks this server to stop: the ticker ends and a standalone server stops accepting
     /// connections and shuts down.
     pub fn stop(&self) {
@@ -2433,6 +2441,7 @@ impl Server {
     /// Main server tick method. This now handles both player/network ticking (which always runs)
     /// and world/game logic ticking (which is affected by freeze state).
     pub fn tick(self: &Arc<Self>) {
+        crate::lux_combat::observe_tick(self.get_tps());
         self.simulation_pool.install(|| {
             // Do not flush mid-tick; `Flush` is `flushChannel`.
             let suspended = self.suspend_player_flushes();

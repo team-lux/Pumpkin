@@ -111,7 +111,7 @@ fn ban_ip(context: &CommandContext, target: &str, reason: Option<String>) -> Com
             translation::bedrock::DISCONNECTIONSCREEN_TITLE_BANNEDBYHOST,
             [],
         );
-        player.kick(DisconnectReason::Kicked, &kick_msg);
+        player.kick_exempt(DisconnectReason::Kicked, &kick_msg);
     }
 
     Ok(kick_count as i32)

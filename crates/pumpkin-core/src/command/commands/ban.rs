@@ -69,7 +69,7 @@ fn ban_profile(context: &CommandContext, profile: &GameProfile, reason: Option<S
             translation::bedrock::DISCONNECTIONSCREEN_TITLE_BANNEDBYHOST,
             [],
         );
-        player.kick(DisconnectReason::Kicked, &kick_msg);
+        player.kick_exempt(DisconnectReason::Kicked, &kick_msg);
     }
 
     true

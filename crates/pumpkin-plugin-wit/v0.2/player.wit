@@ -908,6 +908,9 @@ interface player {
         /// Returns false for plugins other than the scoped Lux GUI plugin.
         nation-chat-enabled: func () -> bool;
 
+        /// Zero when not tagged. Readable by lux-combat and lux-nations.
+        combat-remaining-ms: func () -> u32;
+
         /// Toggles routed nation chat for a Java player using the host `/nc` toggle path.
         /// Returns whether the host handled the toggle; returns false when unavailable.
         toggle-nation-chat: async func () -> bool;

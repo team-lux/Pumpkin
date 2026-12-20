@@ -51,7 +51,7 @@ pub fn kick_non_whitelisted_players(server: &Server) {
             {
                 continue;
             }
-            player.kick(
+            player.kick_exempt(
                 DisconnectReason::Kicked,
                 &pumpkin_macros::translate_cross!(
                     translation::java::MULTIPLAYER_DISCONNECT_NOT_WHITELISTED,

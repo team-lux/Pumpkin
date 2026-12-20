@@ -92,6 +92,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use pumpkin_protocol::{bedrock::server::login::ClientData, codec::var_uint::VarUInt};
 use pumpkin_util::math::vector2::Vector2;
+use pumpkin_util::text::TextComponent;
 use pumpkin_util::version::BedrockMinecraftVersion;
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, level::SyncChunk};
 pub use versions::BedrockVersions;
@@ -1538,6 +1539,7 @@ impl BedrockClient {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_sub_client_session(self: Arc<Self>, server: Arc<Server>, packet: RawPacket) {
         let Some(packet) = self.translate_incoming_login(&server, packet).await else {
             self.close().await;
@@ -1567,6 +1569,7 @@ impl BedrockClient {
         // Serialize admission (`can_complete_login` + `add_player`) across sub-clients on the
         // same connection so concurrent split-screen logins cannot race duplicate or cap checks.
         let parent = self.parent.as_ref().and_then(std::sync::Weak::upgrade);
+        let mut session_guard: Option<crate::data::player_server::PlayerSession<'_>> = None;
         let admission_result = {
             let _admission_guard = if let Some(parent) = parent.as_ref() {
                 let guard = tokio::select! {
@@ -1595,11 +1598,28 @@ impl BedrockClient {
                         if self.is_closed() || !self.is_registered_in_parent() {
                             None
                         } else {
-                            server.add_player(
-                                Arc::new(ClientPlatform::Bedrock(self.clone())),
-                                profile,
-                                Some(config),
-                            )
+                            if let Ok(session) =
+                                crate::begin_player_session(&server, profile.id).await
+                            {
+                                session_guard = Some(session);
+                                server.add_player(
+                                    Arc::new(ClientPlatform::Bedrock(self.clone())),
+                                    profile,
+                                    Some(config),
+                                )
+                            } else {
+                                self.kick(
+                                    DisconnectReason::LoggedInOtherLocation,
+                                    TextComponent::translate_cross(
+                                        pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_DUPLICATE_LOGIN,
+                                        pumpkin_data::translation::bedrock::DISCONNECTIONSCREEN_LOGGEDINOTHERLOCATION,
+                                        [],
+                                    )
+                                    .get_text(),
+                                )
+                                .await;
+                                None
+                            }
                         }
                     }
                     Err(err) => {
@@ -1623,6 +1643,7 @@ impl BedrockClient {
             self.close().await;
             self.await_tasks().await;
         }
+        drop(session_guard);
     }
 
     async fn teardown_sub_client_player(
@@ -1640,9 +1661,7 @@ impl BedrockClient {
         }
         self.close().await;
         self.await_tasks().await;
-        player.remove().await;
-        player.save_on_disconnect(server).await;
-        server.remove_player(player);
+        player.finish_network_disconnect(server).await;
         if let Some(parent) = parent {
             parent
                 .saving_sub_clients

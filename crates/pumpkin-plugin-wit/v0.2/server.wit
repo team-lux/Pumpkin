@@ -220,6 +220,9 @@ interface server {
         /// Ideal value is 20.0.
         get-tps: func() -> f64;
 
+        /// Lux combat policy. Only lux-combat may install or clear it.
+        configure-combat: func(duration-secs: u32, window-ms: u32, threshold: u32, min-tps: f64, recovery-secs: u32) -> bool;
+
         /// Returns a list of all online players across all worlds.
         get-all-players: func() -> list<player>;
 

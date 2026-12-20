@@ -300,7 +300,7 @@ async fn execute_method(
 
                     for player in server.get_all_players() {
                         if player.gameprofile.id == uuid {
-                            player.kick(
+                            player.kick_exempt(
                                 DisconnectReason::Kicked,
                                 &pumpkin_macros::translate_cross!(
                                     translation::java::MULTIPLAYER_DISCONNECT_BANNED,
@@ -396,7 +396,7 @@ async fn execute_method(
                         server.management_hub.broadcast_player_banned(ban);
                         for player in server.get_all_players() {
                             if player.gameprofile.id == uuid {
-                                player.kick(
+                                player.kick_exempt(
                                     DisconnectReason::Kicked,
                                     &pumpkin_macros::translate_cross!(
                                         translation::java::MULTIPLAYER_DISCONNECT_BANNED,
@@ -478,7 +478,7 @@ async fn execute_method(
 
                         for player in server.get_all_players() {
                             if player.client.address().ip() == ip {
-                                player.kick(
+                                player.kick_exempt(
                                     DisconnectReason::Kicked,
                                     &pumpkin_macros::translate_cross!(
                                         translation::java::MULTIPLAYER_DISCONNECT_BANNED_IP_REASON,
@@ -571,7 +571,7 @@ async fn execute_method(
                             server.management_hub.broadcast_ip_banned(ban);
                             for player in server.get_all_players() {
                                 if player.client.address().ip() == ip {
-                                    player.kick(
+                                    player.kick_exempt(
                                             DisconnectReason::Kicked,
                                             &pumpkin_macros::translate_cross!(
                                                 translation::java::MULTIPLAYER_DISCONNECT_BANNED_IP_REASON,
@@ -624,7 +624,7 @@ async fn execute_method(
                         },
                         super::dto::MessageDto::to_text_component,
                     );
-                    player.kick(DisconnectReason::Kicked, &message);
+                    player.kick_exempt(DisconnectReason::Kicked, &message);
                     kicked.push(req.player);
                 }
             }

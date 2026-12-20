@@ -842,6 +842,10 @@ pub struct Player {
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
     disconnecting_simulated: AtomicBool,
+    combat_logout_exempt: AtomicBool,
+    disconnect_finalized: AtomicBool,
+    disconnect_combat_resolved: AtomicBool,
+    disconnect_save_started: AtomicBool,
     pub enchantment_seed: AtomicI32,
     /// Ticks spent gliding, vanilla `fallFlyTicks`
     pub fall_fly_ticks: AtomicI32,
@@ -1079,6 +1083,10 @@ impl Player {
             config: ArcSwap::new(Arc::new(config)),
             pending_kills: tokio::sync::RwLock::default(),
             disconnecting_simulated: AtomicBool::new(false),
+            combat_logout_exempt: AtomicBool::new(false),
+            disconnect_finalized: AtomicBool::new(false),
+            disconnect_combat_resolved: AtomicBool::new(false),
+            disconnect_save_started: AtomicBool::new(false),
             advancements: Arc::new(Mutex::new(
                 server
                     .advancement_manager
@@ -1629,6 +1637,7 @@ impl Player {
         {
             return Ok(());
         }
+        self.resolve_combat_logout(server).await;
         // Inventory-close callbacks can still credit kills until removal finishes.
         self.remove().await;
         let result = if persist {
@@ -1641,9 +1650,58 @@ impl Player {
         result
     }
 
+    pub(crate) async fn finish_network_disconnect(self: &Arc<Self>, server: &Arc<Server>) {
+        if self.disconnect_finalized.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.resolve_combat_logout(server).await;
+        self.remove().await;
+        self.save_on_disconnect(server).await;
+        // Unregister last: a login that waits for this player to disappear (see
+        // `receive_velocity_plugin_response`) must then read the final saved data.
+        server.remove_player(self);
+    }
+
+    async fn resolve_combat_logout(self: &Arc<Self>, server: &Arc<Server>) {
+        if self.disconnect_combat_resolved.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let exempt = self.combat_logout_exempt.load(Ordering::Acquire) || server.is_stopping();
+        let Some(plan) = crate::lux_combat::begin_departure(self.gameprofile.id, exempt) else {
+            return;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(plan.delay()) => {}
+            () = server.stop_token.cancelled() => return,
+        }
+        let world = self.world();
+        if !world
+            .get_player_by_uuid(self.gameprofile.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, self))
+        {
+            return;
+        }
+        if self.living_entity.is_dead_or_dying() || self.get_entity().removed.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if self.combat_logout_exempt.load(Ordering::Acquire)
+            || server.is_stopping()
+            || !crate::lux_combat::should_punish(&plan)
+        {
+            return;
+        }
+        self.reset_mining();
+        self.living_entity
+            .damage(self.as_ref(), f32::MAX, DamageType::GENERIC_KILL);
+    }
+
     // The connection task waits for in-flight rewards. A reward callback
     // can itself remove the player and must never wait for its own read permit.
     pub(crate) async fn save_on_disconnect(self: &Arc<Self>, server: &Arc<Server>) {
+        if self.disconnect_save_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let pending = std::mem::take(&mut *self.pending_kills.write().await);
         if let Err(error) = self.save_with_kills(server, pending).await {
             tracing::error!("Failed to save player on disconnect: {error}");
@@ -3779,6 +3837,9 @@ impl Player {
     /// Inbound packets go first, for all players, so every tick sees this tick's moves.
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &std::sync::Arc<Self>, server: &Server) {
+        if self.disconnect_finalized.load(Ordering::Acquire) {
+            return;
+        }
         if let ClientPlatform::Bedrock(client) = self.client.as_ref() {
             client.tick_network_latency(self);
         }
@@ -6766,6 +6827,20 @@ impl Player {
     }
 
     pub fn kick(&self, reason: DisconnectReason, message: &TextComponent) {
+        self.kick_with_exemption(reason, message, false);
+    }
+
+    /// Kicks without treating the leave as a combat logout.
+    pub fn kick_exempt(&self, reason: DisconnectReason, message: &TextComponent) {
+        self.kick_with_exemption(reason, message, true);
+    }
+
+    pub fn exempt_combat_logout(&self) {
+        self.combat_logout_exempt.store(true, Ordering::Release);
+    }
+
+    fn kick_with_exemption(&self, reason: DisconnectReason, message: &TextComponent, exempt: bool) {
+        let exempt = exempt || matches!(reason, DisconnectReason::Shutdown);
         if let Some(server) = self.world().server.upgrade()
             && let Some(player_arc) = self.world().get_player_by_uuid(self.gameprofile.id)
         {
@@ -6778,6 +6853,9 @@ impl Player {
                 return;
             }
             if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+                if exempt {
+                    self.exempt_combat_logout();
+                }
                 let server_clone = server.clone();
                 server.spawn_task(async move {
                     if let Err(error) = player_arc.disconnect_simulated(&server_clone, true).await {
@@ -6786,6 +6864,9 @@ impl Player {
                 });
                 return;
             }
+        }
+        if exempt {
+            self.exempt_combat_logout();
         }
         self.client.try_kick(reason, message);
     }
@@ -6922,6 +7003,7 @@ impl Player {
         self.damage_with_context(caller, amount, damage_type, None, None, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn damage_with_context(
         &self,
         caller: &dyn crate::entity::EntityBase,
@@ -6931,6 +7013,10 @@ impl Player {
         source: Option<&dyn crate::entity::EntityBase>,
         cause: Option<&dyn crate::entity::EntityBase>,
     ) -> bool {
+        // A disconnected body awaiting the burst decision is not a live PvP target.
+        if self.disconnect_finalized.load(Ordering::Acquire) {
+            return false;
+        }
         if self
             .abilities
             .lock()
@@ -6985,8 +7071,64 @@ impl Player {
         {
             return false;
         }
-        self.living_entity
-            .damage_with_context(caller, amount, damage_type, position, source, cause)
+        let health_before = self.living_entity.health.load();
+        let absorption_before = self.get_absorption();
+        let hit = self.living_entity.damage_with_context(
+            caller,
+            amount,
+            damage_type,
+            position,
+            source,
+            cause,
+        );
+        if hit
+            && (self.living_entity.health.load() < health_before
+                || self.get_absorption() < absorption_before)
+            && let Some(attacker_id) = self.pvp_attacker_uuid(caller, source, cause)
+            && attacker_id != self.gameprofile.id
+        {
+            crate::lux_combat::record_pvp_hit(attacker_id, self.gameprofile.id);
+            if self.living_entity.is_dead_or_dying() {
+                crate::lux_combat::record_death(self.gameprofile.id);
+            }
+            if self
+                .world()
+                .get_player_by_uuid(attacker_id)
+                .is_some_and(|player| player.living_entity.is_dead_or_dying())
+            {
+                crate::lux_combat::record_death(attacker_id);
+            }
+        }
+        hit
+    }
+
+    fn pvp_attacker_uuid(
+        &self,
+        caller: &dyn crate::entity::EntityBase,
+        source: Option<&dyn crate::entity::EntityBase>,
+        cause: Option<&dyn crate::entity::EntityBase>,
+    ) -> Option<Uuid> {
+        let world = self.world();
+        if let Some(player) = cause.or(source).and_then(|entity| entity.get_player()) {
+            return Some(player.gameprofile.id);
+        }
+        if let Some(player) = source
+            .or(cause)
+            .and_then(|entity| entity.get_projectile_owner())
+            .and_then(|owner| owner.get_player(&world))
+        {
+            return Some(player.gameprofile.id);
+        }
+        if let Some(player) = caller
+            .get_projectile_owner()
+            .and_then(|owner| owner.get_player(&world))
+        {
+            return Some(player.gameprofile.id);
+        }
+        caller
+            .get_player()
+            .filter(|player| player.gameprofile.id != self.gameprofile.id)
+            .map(|player| player.gameprofile.id)
     }
 
     pub fn damage_generic(&self, amount: f32) -> bool {
@@ -7308,7 +7450,7 @@ impl Player {
                 )
             });
 
-            self.kick(DisconnectReason::Kicked, &kick_reason);
+            self.kick_exempt(DisconnectReason::Kicked, &kick_reason);
         }
     }
 
@@ -7378,7 +7520,7 @@ impl Player {
 
             let affected = server.get_players_by_ip(target_ip);
             for target in affected {
-                target.kick(DisconnectReason::Kicked, &kick_reason);
+                target.kick_exempt(DisconnectReason::Kicked, &kick_reason);
             }
         }
     }

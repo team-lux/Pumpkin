@@ -2484,6 +2484,14 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(!Arc::ptr_eq(&current, &player_screen_handler))
     }
 
+    fn combat_remaining_ms(&mut self, player: Resource<Player>) -> wasmtime::Result<u32> {
+        if !matches!(self.name.as_deref(), Some("lux-combat" | "lux-nations")) {
+            return Ok(0);
+        }
+        let id = self.get(&player)?.gameprofile.id;
+        Ok(pumpkin_core::lux_combat::remaining_ms(id))
+    }
+
     fn nation_chat_enabled(&mut self, player: Resource<Player>) -> wasmtime::Result<bool> {
         if self.name.as_deref() != Some(LUX_GUI_PLUGIN_NAME) {
             return Ok(false);
@@ -3668,14 +3676,21 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         pitch: Option<f32>,
         world: Resource<World>,
     ) -> wasmtime::Result<()> {
-        let (player, world) = accessor.with(|mut host| -> wasmtime::Result<_> {
+        let (player, world, nation_travel) = accessor.with(|mut host| -> wasmtime::Result<_> {
             let state = host.get();
-            Ok((state.get(&player)?.clone(), state.take(world)?))
+            Ok((
+                state.get(&player)?.clone(),
+                state.take(world)?,
+                state.name.as_deref() == Some("lux-nations"),
+            ))
         })?;
         let position = from_wasm_position(position);
 
         // TODO: relative teleport flags and taking passengers along.
         run_blocking(accessor, move || {
+            if nation_travel && pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) > 0 {
+                return;
+            }
             player.teleport_with_cause(
                 position,
                 yaw,
@@ -3695,9 +3710,13 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         yaw: Option<f32>,
         pitch: Option<f32>,
     ) -> wasmtime::Result<()> {
-        let (player, world) = accessor.with(|mut host| -> wasmtime::Result<_> {
+        let (player, world, nation_travel) = accessor.with(|mut host| -> wasmtime::Result<_> {
             let state = host.get();
-            Ok((state.get(&player)?.clone(), state.take(world)?))
+            Ok((
+                state.get(&player)?.clone(),
+                state.take(world)?,
+                state.name.as_deref() == Some("lux-nations"),
+            ))
         })?;
         let position = from_wasm_position(position);
         let runtime = tokio::runtime::Handle::current();
@@ -3707,6 +3726,9 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         drop(level_info);
 
         run_blocking(accessor, move || {
+            if nation_travel && pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) > 0 {
+                return;
+            }
             runtime.block_on(player.teleport_world_with_cause(
                 world,
                 position,
@@ -4518,6 +4540,7 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             let send_packet = options.teardown_policy
                 != pumpkin::plugin::player::SocketTeardownPolicy::DropConnection;
             if let pumpkin_core::net::ClientPlatform::Java(java) = player.client.as_ref() {
+                player.exempt_combat_logout();
                 java.kick_explicit(&reason, send_packet).await;
             }
 
@@ -4962,6 +4985,7 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
             let send_packet = options.teardown_policy
                 != pumpkin::plugin::player::SocketTeardownPolicy::DropConnection;
             if let pumpkin_core::net::ClientPlatform::Bedrock(bedrock) = player.client.as_ref() {
+                player.exempt_combat_logout();
                 bedrock
                     .kick_explicit(
                         disconnect_reason,

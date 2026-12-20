@@ -4235,6 +4235,9 @@ impl LivingEntity {
             .compare_exchange(false, true, Relaxed, Relaxed)
             .is_ok()
         {
+            if let Some(player) = dyn_self.get_player() {
+                crate::lux_combat::record_death(player.gameprofile.id);
+            }
             if let Some(mob) = dyn_self.get_mob() {
                 mob.on_die(cause.or(source));
             }

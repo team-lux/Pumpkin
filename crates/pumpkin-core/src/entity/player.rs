@@ -8977,17 +8977,53 @@ impl Player {
         &self,
         screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>>,
         title: &TextComponent,
+        replacement_owner: Option<&Arc<()>>,
     ) {
-        if !self
-            .current_screen_handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_any()
-            .is::<PlayerScreenHandler>()
-        {
-            self.close_handled_screen();
+        use crate::plugin::api::gui::PluginScreenHandler;
+        let replaceable = |handler: &dyn ScreenHandler| {
+            replacement_owner.is_some_and(|owner| {
+                handler
+                    .as_any()
+                    .downcast_ref::<PluginScreenHandler>()
+                    .is_some_and(|gui| gui.can_replace(owner))
+            })
+        };
+        let previous = {
+            let current = self
+                .current_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let handler = current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (!handler.as_any().is::<PlayerScreenHandler>())
+                .then(|| (handler.sync_id(), replaceable(&*handler)))
+        };
+        if let Some((id, eligible)) = previous {
+            if eligible
+                && matches!(self.client.as_ref(), ClientPlatform::Java(_))
+                && replaceable(
+                    &*screen_handler
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            {
+                // Close server state normally, but never return the client to gameplay between menus.
+                self.close_matching_screen(Some(i32::from(id)));
+                if !self
+                    .current_screen_handler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_any()
+                    .is::<PlayerScreenHandler>()
+                {
+                    return;
+                }
+            } else {
+                self.close_handled_screen();
+            }
         }
 
         let screen_handler_temp = screen_handler

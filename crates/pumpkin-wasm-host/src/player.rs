@@ -3760,13 +3760,14 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         player: Resource<Player>,
         gui: Resource<pumpkin::plugin::gui::Gui>,
     ) -> wasmtime::Result<()> {
-        let (player, gui, owner) = accessor.with(|mut host| -> wasmtime::Result<_> {
+        let (player, gui, owner, lux_gui) = accessor.with(|mut host| -> wasmtime::Result<_> {
             let state = host.get();
             let gui = state.take(gui)?;
             Ok((
                 state.get(&player)?.clone(),
                 gui,
                 Arc::clone(&state.storage_issuer),
+                state.name.as_deref() == Some(LUX_GUI_PLUGIN_NAME),
             ))
         })?;
 
@@ -3793,11 +3794,11 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
                 allow_grab_items,
                 allow_put_items,
             );
-            handler.set_owner(owner);
+            handler.set_owner(Arc::clone(&owner), title.clone());
             let screen_handler: Arc<
                 std::sync::Mutex<dyn pumpkin_inventory::screen_handler::ScreenHandler>,
             > = Arc::new(std::sync::Mutex::new(handler));
-            player.open_handled_screen_direct(screen_handler, &title);
+            player.open_handled_screen_direct(screen_handler, &title, lux_gui.then_some(&owner));
         })
         .await
     }
@@ -3821,11 +3822,15 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
             return Ok(false);
         }
 
-        let (window_type, stacks) = {
+        let (window_type, stacks, title) = {
             let gui = gui.lock().await;
+            if gui.allow_grab_items || gui.allow_put_items {
+                return Ok(false);
+            }
             (
                 gui.window_type,
                 gui.inventory.slots.read_ignore_poison().clone(),
+                gui.title.clone(),
             )
         };
 
@@ -3837,7 +3842,15 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
             handler
                 .as_any_mut()
                 .downcast_mut::<PluginScreenHandler>()
-                .is_some_and(|handler| handler.redraw_in_place(&owner, window_type, stacks))
+                .is_some_and(|handler| {
+                    handler.redraw_in_place(
+                        &owner,
+                        window_type,
+                        stacks,
+                        title,
+                        player.client.as_ref(),
+                    )
+                })
         })
         .await
     }

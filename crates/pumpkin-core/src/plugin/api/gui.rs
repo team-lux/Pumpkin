@@ -149,13 +149,15 @@ pub struct PluginScreenHandler {
     pub inventory: Arc<PluginInventory>,
     behaviour: ScreenHandlerBehaviour,
     owner: Option<Arc<()>>,
+    title: Option<TextComponent>,
     pub(crate) redrawn: bool,
 }
 
 impl PluginScreenHandler {
     /// Binds this handler to the plugin store that opened it.
-    pub fn set_owner(&mut self, owner: Arc<()>) {
+    pub fn set_owner(&mut self, owner: Arc<()>, title: TextComponent) {
         self.owner = Some(owner);
+        self.title = Some(title);
     }
 
     #[must_use]
@@ -177,32 +179,36 @@ impl PluginScreenHandler {
         )
     }
 
-    /// Replaces a read-only generic chest's contents in place without reopening its screen.
-    ///
-    /// Keeps the existing sync ID, window type, title, slots and empty cursor; sends a full
-    /// content resync with a new state ID only after every precondition holds.
-    pub fn redraw_in_place(
-        &mut self,
-        owner: &Arc<()>,
-        window_type: WindowType,
-        stacks: Vec<ItemStack>,
-    ) -> bool {
-        if self.closed
-            || self.storage_cursor
-            || self.prediction.is_some()
-            || self.behaviour.disable_sync
-            || !Self::protected(self)
-            || !self.is_owned_by(owner)
-            || !Self::is_generic_chest(window_type)
-            || self.behaviour.window_type != Some(window_type)
-            || stacks.len() != self.inventory.size()
-            || self.behaviour.container_slots != stacks.len()
-            || !self
+    pub(crate) fn can_replace(&self, owner: &Arc<()>) -> bool {
+        !self.closed
+            && !self.storage_cursor
+            && self.prediction.is_none()
+            && !self.behaviour.disable_sync
+            && Self::protected(self)
+            && self.is_owned_by(owner)
+            && self.window_type().is_some_and(Self::is_generic_chest)
+            && self
                 .behaviour
                 .cursor_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
+    }
+
+    /// Keep the inventory and sync ID; Java needs OpenScreen before the full sync
+    /// only when the title changes.
+    pub fn redraw_in_place(
+        &mut self,
+        owner: &Arc<()>,
+        window_type: WindowType,
+        stacks: Vec<ItemStack>,
+        title: TextComponent,
+        client: &crate::net::ClientPlatform,
+    ) -> bool {
+        if !self.can_replace(owner)
+            || self.behaviour.window_type != Some(window_type)
+            || stacks.len() != self.inventory.size()
+            || self.behaviour.container_slots != stacks.len()
         {
             return false;
         }
@@ -215,6 +221,19 @@ impl PluginScreenHandler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if slots.len() != stacks.len() {
                 return false;
+            }
+            if let crate::net::ClientPlatform::Java(client) = client
+                && self.title.as_ref() != Some(&title)
+            {
+                let packet = pumpkin_protocol::java::client::play::COpenScreen::new(
+                    self.sync_id().into(),
+                    (window_type as i32).into(),
+                    &title,
+                );
+                if !client.try_send_packet(&packet) {
+                    return false;
+                }
+                self.title = Some(title);
             }
             *slots = stacks;
         }
@@ -304,6 +323,7 @@ impl PluginScreenHandler {
             inventory: inventory.clone(),
             behaviour,
             owner: None,
+            title: None,
             redrawn: false,
         };
 

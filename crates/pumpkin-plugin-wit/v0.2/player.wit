@@ -1059,8 +1059,9 @@ interface player {
         open-gui: async func (gui-ref: gui);
         /// Replaces the contents of the player's existing read-only generic chest GUI in place.
         ///
-        /// Requires an empty cursor and the same generic chest size, keeps the current sync ID
-        /// and title, and sends a full content resync with a new state ID. Returns whether the
+        /// Requires an empty cursor and the same generic chest size. Keeps the current sync ID
+        /// and inventory. A changed Java title sends OpenScreen without Close before the
+        /// full content resync with a new state ID. Returns whether the
         /// existing screen was updated; other screens, editable GUIs and missing screens are
         /// left untouched.
         update-gui: async func (gui-ref: gui) -> bool;

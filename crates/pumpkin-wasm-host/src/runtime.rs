@@ -7,8 +7,10 @@ use wasmtime::{
 };
 use wasmtime_wasi::{
     FsPerms, WasiCtxBuilder,
+    cli::{WasiCli, WasiCliView as _},
     clocks::{WasiClocks, WasiClocksCtxView, WasiClocksView as _},
     p2::{DynInputStream, DynOutputStream},
+    random::{WasiRandom, WasiRandomView as _},
     sockets::{SocketAddrUse, WasiSockets, WasiSocketsCtxView, WasiSocketsView as _},
 };
 
@@ -405,15 +407,17 @@ fn wasi_sockets_view(state: &mut PluginHostState) -> WasiSocketsCtxView<'_> {
 /// Adds the WASI 0.2 surface existing plugins import directly.
 ///
 /// This is intentionally narrower than `wasmtime_wasi::p2::add_to_linker_async`: it links only
-/// clocks, I/O, and TCP socket interfaces used by the Discord plugin, and keeps all of them on the
-/// shared [`PluginHostState`] resource table and permission-checked `WasiCtx`. WASI 0.2 HTTP and
-/// the filesystem, UDP, CLI, and random interfaces are not linked.
+/// clocks, I/O, TCP socket, stderr, and secure random interfaces used by the Discord plugin, and
+/// keeps them on the shared [`PluginHostState`] resource table and permission-checked `WasiCtx`.
+/// WASI 0.2 HTTP and the filesystem, UDP, and remaining CLI/random interfaces are not linked.
 fn add_wasip2_discord_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
-    use wasmtime_wasi::p2::bindings::{LinkOptions, clocks, io, sockets};
+    use wasmtime_wasi::p2::bindings::{LinkOptions, cli, clocks, io, random, sockets};
 
     io::error::add_to_linker::<PluginHostState, WasiIoTable>(linker, wasi_io_table)?;
     io::poll::add_to_linker::<PluginHostState, WasiIoTable>(linker, wasi_io_table)?;
     io::streams::add_to_linker::<PluginHostState, WasiIoTable>(linker, wasi_io_table)?;
+    cli::stderr::add_to_linker::<PluginHostState, WasiCli>(linker, PluginHostState::cli)?;
+    random::random::add_to_linker::<PluginHostState, WasiRandom>(linker, PluginHostState::random)?;
 
     clocks::monotonic_clock::add_to_linker::<PluginHostState, WasiClocks>(
         linker,

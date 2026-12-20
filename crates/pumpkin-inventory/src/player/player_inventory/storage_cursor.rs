@@ -18,7 +18,25 @@ pub struct SpreadResult {
 }
 
 #[derive(Clone, Copy)]
+pub enum StorageThrow {
+    Cursor(bool),
+    Cell(bool),
+}
+
+impl StorageThrow {
+    pub fn stack(self, cell: &ItemStack, carried: &ItemStack) -> Option<ItemStack> {
+        let (stack, all) = match self {
+            Self::Cursor(all) if cell.is_empty() => (carried, all),
+            Self::Cell(all) if carried.is_empty() => (cell, all),
+            _ => return None,
+        };
+        (!stack.is_empty()).then(|| stack.copy_with_count(if all { stack.item_count } else { 1 }))
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct CursorMove<'a> {
+    pub throw: Option<StorageThrow>,
     pub creative_clone: bool,
     pub carried: &'a ItemStack,
     pub right: bool,
@@ -58,7 +76,16 @@ impl CursorMove<'_> {
     pub fn result(self, cell: &ItemStack) -> Option<(ItemStack, ItemStack)> {
         let mut cell = cell.clone();
         let mut hand = self.carried.clone();
-        if self.creative_clone {
+        if let Some(drop) = self.throw {
+            if self.creative_clone || self.distribute.is_some() {
+                return None;
+            }
+            let amount = drop.stack(&cell, &hand)?.item_count;
+            match drop {
+                StorageThrow::Cell(_) => cell.decrement(amount),
+                StorageThrow::Cursor(_) => hand.decrement(amount),
+            }
+        } else if self.creative_clone {
             if !hand.is_empty()
                 || cell.is_empty()
                 || self.withdraw_only
@@ -160,6 +187,7 @@ impl PlayerInventory {
         {
             let next = if let Some(share) = share {
                 let (next, left) = CursorMove {
+                    throw: None,
                     creative_clone: false,
                     carried: &hand,
                     right: false,
@@ -299,6 +327,13 @@ impl PlayerInventory {
         };
         if !write(map, CURSOR, &hand) {
             return false;
+        }
+        if matches!(action.throw, Some(StorageThrow::Cursor(_))) {
+            if !matches!(target, TransferSlot::Main) || !commit(&main, Some(&extra), None) {
+                return false;
+            }
+            *slots = Some(extra);
+            return true;
         }
         let mut proposed = main.to_vec();
         let is_main = matches!(target, TransferSlot::Main);

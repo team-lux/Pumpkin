@@ -381,6 +381,24 @@ impl ServerPlayerData {
         movement: SlotMove<'_>,
         expected: &pumpkin_data::item_stack::ItemStack,
     ) -> Result<bool, PlayerDataError> {
+        if let SlotMove::Cursor(action) = movement
+            && let Some(drop) = action.throw
+        {
+            let Some(stack) = drop.stack(expected, action.carried) else {
+                return Ok(false);
+            };
+            let mut outcome = Ok(false);
+            player.drop_storage_item(stack, || {
+                outcome = self.transfer(
+                    player,
+                    view,
+                    Transfer::Single(target, main_slot, movement),
+                    expected,
+                );
+                matches!(outcome, Ok(true))
+            });
+            return outcome;
+        }
         let result = self.transfer(
             player,
             view,

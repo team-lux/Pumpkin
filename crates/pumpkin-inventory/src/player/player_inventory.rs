@@ -30,7 +30,7 @@ use std::sync::{
 use tracing::warn;
 
 mod storage_cursor;
-pub use storage_cursor::{CursorMove, SpreadCell, SpreadResult};
+pub use storage_cursor::{CursorMove, SpreadCell, SpreadResult, StorageThrow};
 
 pub enum TransferSlot<'a> {
     Main,

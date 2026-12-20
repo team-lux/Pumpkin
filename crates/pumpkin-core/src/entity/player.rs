@@ -7706,6 +7706,51 @@ impl Player {
     }
 
     pub fn drop_item(&self, item_stack: ItemStack) {
+        self.record_drop(&item_stack);
+        let item = self.thrown_item(item_stack);
+        self.world().spawn_entity(item);
+    }
+
+    pub(crate) fn drop_storage_item(&self, stack: ItemStack, commit: impl FnOnce() -> bool) {
+        let world = self.world();
+        let Some(server) = world.server.upgrade() else {
+            return;
+        };
+        let Some(player) = world.get_player_by_uuid(self.gameprofile.id) else {
+            return;
+        };
+        if !std::ptr::eq(self, player.as_ref()) {
+            return;
+        }
+        let mut event =
+            crate::plugin::api::events::player::player_drop_item::PlayerDropItemEvent::new(
+                player,
+                stack.item.registry_key.to_string(),
+                stack.item_count,
+            );
+        event.storage = true;
+        if server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled
+        {
+            return;
+        }
+        let item = self.thrown_item(stack.clone());
+        if !world.fire_item_spawn_event(item.get_entity(), &stack) {
+            return;
+        }
+        // Reserve the UUID and finish cancellable callbacks before debiting the source.
+        if world.spawn_entity_with(item, || {
+            Arc::ptr_eq(&world, &self.world())
+                && self.gamemode.load() != GameMode::Spectator
+                && commit()
+        }) {
+            self.record_drop(&stack);
+        }
+    }
+
+    fn record_drop(&self, item_stack: &ItemStack) {
         self.increment_stat(
             statistics::StatisticCategory::Dropped,
             item_stack.item.id as i32,
@@ -7715,6 +7760,9 @@ impl Player {
             statistics::CustomStatistic::Drop,
             item_stack.item_count as i32,
         );
+    }
+
+    fn thrown_item(&self, item_stack: ItemStack) -> Arc<ItemEntity> {
         let item_pos = self.living_entity.entity.pos.load()
             + Vector3::new(0.0, self.living_entity.entity.get_eye_height() - 0.3, 0.0);
         let entity = Entity::new(self.world(), item_pos, &EntityType::ITEM);
@@ -7736,10 +7784,9 @@ impl Player {
         );
 
         // TODO: Merge stacks together
-        let item_entity = Arc::new(ItemEntity::new_with_velocity(
+        Arc::new(ItemEntity::new_with_velocity(
             entity, item_stack, velocity, 40,
-        ));
-        self.world().spawn_entity(item_entity);
+        ))
     }
 
     pub fn drop_held_item(&self, drop_stack: bool) {
@@ -9003,7 +9050,9 @@ impl Player {
                 click_type,
                 slot,
                 raw_slot,
-                clicked_item.clone(),
+                if slot == -999 && packet.mode==SlotActionType::Pickup && self.protected_plugin_screen() {
+                    Some(ItemStack::EMPTY.clone())
+                }else{clicked_item.clone()},
                 cursor_item,
                 i32::from(hotbar_button),
             );

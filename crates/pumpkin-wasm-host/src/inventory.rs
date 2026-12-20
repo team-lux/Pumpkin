@@ -1233,9 +1233,10 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         cell: Option<Resource<WitHostItemStack>>,
         carried: Option<Resource<WitHostItemStack>>,
     ) -> wasmtime::Result<Result<bool, ()>> {
+        use crate::pumpkin::plugin::inventory::StorageThrow as Throw;
         use pumpkin_core::data::player_server::PluginSlot;
         use pumpkin_data::item_stack::ItemStack;
-        use pumpkin_inventory::player::player_inventory::CursorMove;
+        use pumpkin_inventory::player::player_inventory::{CursorMove, StorageThrow};
         let cell = match cell {
             Some(stack) => accessor.take_res(stack)?.lock().await.clone(),
             None => ItemStack::EMPTY.clone(),
@@ -1285,6 +1286,10 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
                 0
             };
             let movement = SlotMove::Cursor(CursorMove {
+                throw: action.throw.map(|drop| match drop {
+                    Throw::Cell(all) => StorageThrow::Cell(all),
+                    Throw::Cursor(all) => StorageThrow::Cursor(all),
+                }),
                 creative_clone: action.creative_clone,
                 carried: &carried,
                 right: action.right,

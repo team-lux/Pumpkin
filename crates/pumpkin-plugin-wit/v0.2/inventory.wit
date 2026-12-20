@@ -99,7 +99,10 @@ interface inventory {
         has-space-for: async func(item: item-stack) -> bool;
     }
 
+    /// True drops the whole stack; false drops one.
+    variant storage-throw { cursor(bool), cell(bool) }
     record storage-click {
+        throw: option<storage-throw>,
         creative-clone: bool,
         slot: u32,
         display: u8,

@@ -33,5 +33,5 @@
 //! ```
 
 pub use crate::wit::pumpkin::plugin::inventory::{
-    Inventory, PlayerInventory, StorageClick, revoke_shared_storage,
+    Inventory, PlayerInventory, StorageClick, StorageThrow, revoke_shared_storage,
 };

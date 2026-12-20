@@ -454,7 +454,11 @@ impl ServerPlayerData {
         let mut keys = Vec::new();
         let mut cells = Vec::new();
         let mut single = None;
-        let cloning = matches!(&request, Transfer::Single(_, _, SlotMove::Cursor(action)) if action.creative_clone);
+        let cloning = match &request {
+            Transfer::Single(_, _, SlotMove::Cursor(action)) => action.creative_clone,
+            Transfer::Spread(batch) => batch.share == Some(0),
+            _ => false,
+        };
         if cloning
             && (player.gamemode.load() != pumpkin_util::GameMode::Creative
                 || (crate::item::potion::PotionContents::is_banned_potion_variant(expected)
@@ -493,6 +497,7 @@ impl ServerPlayerData {
             }
             Transfer::Spread(batch) => {
                 if batch.targets.is_empty()
+                    || (cloning && (batch.source.is_some() || batch.window.is_none()))
                     || batch.targets.len() > 90
                     || batch
                         .source

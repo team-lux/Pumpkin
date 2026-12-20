@@ -121,6 +121,7 @@ interface inventory {
         storage-prediction: func(view: borrow<inventory>, pending: bool);
         /// Distribute from a main slot (quick deposit) or the saved cursor.
         /// Without a share, collect compatible stacks into the saved cursor.
+        /// Zero fills targets from a Creative cursor without consuming it.
         /// All targets share one checkpoint. Never replay on error.
         spread-storage: async func(view: borrow<inventory>, targets: list<tuple<storage-click,option<item-stack>>>, source: option<u8>, stack: item-stack, share: option<u8>, window: option<u8>) -> result<bool>;
         /// Checkpoint a protected screen cursor and its cell together. An error

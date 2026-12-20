@@ -149,8 +149,7 @@ impl PlayerInventory {
         if cells.is_empty()
             || cells.len() > 90
             || expected.is_empty()
-            || share == Some(0)
-            || (share.is_none() && source.is_some())
+            || (matches!(share, None | Some(0)) && source.is_some())
         {
             return None;
         }
@@ -185,7 +184,16 @@ impl PlayerInventory {
             expected,
         } in cells
         {
-            let next = if let Some(share) = share {
+            let next = if share == Some(0) {
+                let limit = hand.get_max_stack_size();
+                if !expected.is_empty()
+                    && (!hand.are_items_and_components_equal(&expected)
+                        || expected.item_count >= limit)
+                {
+                    return None;
+                }
+                hand.copy_with_count(limit)
+            } else if let Some(share) = share {
                 let (next, left) = CursorMove {
                     throw: None,
                     creative_clone: false,

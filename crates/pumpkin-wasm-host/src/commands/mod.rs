@@ -484,6 +484,11 @@ impl pumpkin::plugin::command::HostCommandNode for PluginHostState {
                 LongArgumentType::new(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX)),
             )),
             ArgumentType::String(st) => match st {
+                StringType::SingleWord
+                    if matches!(self.name.as_deref(), Some("lux-core" | "lux-nations")) =>
+                {
+                    WasmCommandNode::Argument(argument(name, StringArgumentType::UnicodeWord))
+                }
                 StringType::SingleWord => {
                     WasmCommandNode::Argument(argument(name, StringArgumentType::SingleWord))
                 }

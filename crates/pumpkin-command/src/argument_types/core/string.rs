@@ -11,6 +11,9 @@ pub enum StringArgumentType {
     /// Accepts a single unquoted word.
     SingleWord,
 
+    /// One whitespace-delimited token, including non-ASCII names and hex colors.
+    UnicodeWord,
+
     /// Accepts a quoted or unquoted string.
     QuotablePhrase,
 
@@ -24,6 +27,13 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for StringArgumentType {
     fn parse(&self, reader: &mut StringReader) -> Result<String, CommandSyntaxError> {
         match self {
             Self::SingleWord => Ok(reader.read_unquoted_string()),
+            Self::UnicodeWord => {
+                let start = reader.cursor();
+                while reader.peek().is_some_and(|c| !c.is_whitespace()) {
+                    reader.skip();
+                }
+                Ok(reader.string()[start..reader.cursor()].to_owned())
+            }
             Self::QuotablePhrase => reader.read_string(),
             Self::GreedyPhrase => {
                 let text = reader.remaining_part().to_owned();
@@ -35,7 +45,7 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for StringArgumentType {
 
     fn client_side_parser(&'_ self) -> JavaClientArgumentType {
         JavaClientArgumentType::String(match self {
-            Self::SingleWord => StringProtoArgBehavior::SingleWord,
+            Self::SingleWord | Self::UnicodeWord => StringProtoArgBehavior::SingleWord,
             Self::QuotablePhrase => StringProtoArgBehavior::QuotablePhrase,
             Self::GreedyPhrase => StringProtoArgBehavior::GreedyPhrase,
         })
@@ -44,6 +54,7 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for StringArgumentType {
     fn examples(&self) -> Vec<String> {
         match self {
             Self::SingleWord => examples!("word", "words_with_underscores"),
+            Self::UnicodeWord => examples!("서울", "#AE6AFF"),
             Self::QuotablePhrase => examples!("\"quoted phrase\"", "word", "\"\""),
             Self::GreedyPhrase => examples!("word", "words with spaces", "\"and symbols\""),
         }

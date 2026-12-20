@@ -131,10 +131,11 @@ interface inventory {
         /// At most 54 slots. Each revision applies only to its corresponding item.
         shared-slots: async func(grant: u64, first: u32, count: u8) -> result<list<tuple<s64, option<item-stack>>>>;
 
-        /// As for transfer-plugin-slot, including its uncertain-save semantics.
+        /// As for transfer-plugin-slot, including slot 40 and uncertain-save semantics.
         transfer-shared-slot: async func(view: borrow<inventory>, grant: u64, slot: u32, revision: s64, main-slot: u8, deposit: bool, expected: item-stack) -> result<bool>;
         /// Without a player stack, withdraw in chest order. With one, either
         /// exchange occupied stacks or merge the player stack into storage.
+        /// Index 40 selects the offhand for exchanges only.
         /// Shared storage requires (grant, revision). Never retry on err.
         move-storage-stack: async func(view: borrow<inventory>, shared: option<tuple<u64, s64>>, slot: u32, stored: item-stack, player-stack: option<tuple<u8, borrow<item-stack>, bool>>) -> result<bool>;
         /// Read a snapshot from the calling plugin's persistent player slots.
@@ -143,6 +144,7 @@ interface inventory {
 
         /// Move an entire matching stack into an empty slot. Deposit moves from
         /// main to plugin storage; otherwise the direction is reversed.
+        /// Player indices 0..35 select main inventory and 40 selects offhand.
         /// False means rejected without mutation. Err means durability was not
         /// confirmed. Refresh both inventories; never replay a transfer on error.
         /// The supplied read-only GUI inventory must still be open with an empty cursor.

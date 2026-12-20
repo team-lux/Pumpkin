@@ -381,12 +381,18 @@ impl ServerPlayerData {
         movement: SlotMove<'_>,
         expected: &pumpkin_data::item_stack::ItemStack,
     ) -> Result<bool, PlayerDataError> {
-        self.transfer(
+        let result = self.transfer(
             player,
             view,
             Transfer::Single(target, main_slot, movement),
             expected,
-        )
+        );
+        if usize::from(main_slot)
+            == pumpkin_inventory::player::player_inventory::PlayerInventory::OFF_HAND_SLOT
+        {
+            player.sync_hand_slot(usize::from(main_slot), player.inventory().off_hand_item());
+        }
+        result
     }
 
     pub fn spread_storage(
@@ -582,7 +588,8 @@ impl ServerPlayerData {
         let mut outcome = Ok(());
         let commit = |main: &[ItemStack],
                       extra: Option<&pumpkin_nbt::tag::NbtTag>,
-                      shared: Vec<NbtCompound>| {
+                      shared: Vec<NbtCompound>,
+                      offhand: Option<&ItemStack>| {
             // Older queued saves are fenced by the writer sequence. A newer
             // reservation may already have captured the pre-transfer inventory.
             {
@@ -597,7 +604,7 @@ impl ServerPlayerData {
                     return false;
                 }
             }
-            if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
+            if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra, offhand) {
                 return false;
             }
             if shared.len() != keys.len() {
@@ -638,7 +645,9 @@ impl ServerPlayerData {
                     usize::from(index),
                     movement,
                     expected,
-                    |main, extra, shared| commit(main, extra, shared.into_iter().collect()),
+                    |main, extra, shared, offhand| {
+                        commit(main, extra, shared.into_iter().collect(), offhand)
+                    },
                 );
                 if moved && let Some((display, cell, next)) = update {
                     if let Some(i) = display {
@@ -654,7 +663,7 @@ impl ServerPlayerData {
                     expected,
                     batch.share,
                     cells,
-                    |main, extra, shared| commit(main, Some(extra), shared),
+                    |main, extra, shared| commit(main, Some(extra), shared, None),
                 ) {
                     for (i, cell) in result.cells {
                         actual.set_stack(usize::from(i), cell);

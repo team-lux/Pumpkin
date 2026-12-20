@@ -1115,6 +1115,96 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         Ok(Ok(result))
     }
 
+    async fn spread_storage(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        view: Resource<WitInventory>,
+        targets: Vec<(
+            crate::pumpkin::plugin::inventory::StorageClick,
+            Option<Resource<WitHostItemStack>>,
+        )>,
+        source: Option<u8>,
+        stack: Resource<WitHostItemStack>,
+        share: u8,
+        window: Option<u8>,
+    ) -> wasmtime::Result<Result<bool, ()>> {
+        use pumpkin_core::data::player_server::{PluginSlot, Spread, SpreadTarget};
+        use pumpkin_data::item_stack::ItemStack;
+        let stack = accessor.take_res(stack)?.lock().await.clone();
+        let mut cells = Vec::new();
+        for (action, item) in targets {
+            let expected = match item {
+                Some(item) => accessor.take_res(item)?.lock().await.clone(),
+                None => ItemStack::EMPTY.clone(),
+            };
+            cells.push((action, expected));
+        }
+        if cells.is_empty() || cells.len() > 90 {
+            return Ok(Ok(false));
+        }
+        let player = accessor.get_res(&res)?;
+        let Some(owner) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Ok(false));
+        };
+        let InventoryProvider::Generic(view) = accessor.get_res(&view)? else {
+            return Ok(Ok(false));
+        };
+        let server = accessor.server()?;
+        let result = super::run_blocking(accessor, move || {
+            let id = cells[0].0.shared.map(|s| s.0);
+            let grant = if let Some(id) = id {
+                let Some(grant) = server
+                    .player_data_storage
+                    .grants
+                    .acquire(id, &owner, &player)
+                else {
+                    return Ok(false);
+                };
+                Some(grant)
+            } else {
+                None
+            };
+            let mut targets = Vec::new();
+            for (action, expected) in cells {
+                if action.withdraw_only || action.shared.map(|s| s.0) != id {
+                    return Ok(false);
+                }
+                let (slot, index) = if action.main {
+                    if action.slot >= 36 {
+                        return Ok(false);
+                    }
+                    (PluginSlot::Main, action.slot as u8)
+                } else if let (Some(grant), Some((_, revision))) = (&grant, action.shared) {
+                    (PluginSlot::Shared(grant, action.slot, revision), 0)
+                } else {
+                    let Ok(i) = u8::try_from(action.slot) else {
+                        return Ok(false);
+                    };
+                    (PluginSlot::Personal(&owner, i), 0)
+                };
+                targets.push(SpreadTarget {
+                    slot,
+                    index,
+                    display: action.display,
+                    expected,
+                });
+            }
+            server.player_data_storage.spread_storage(
+                &player,
+                &view,
+                Spread {
+                    targets,
+                    source,
+                    share,
+                    window,
+                },
+                &stack,
+            )
+        })
+        .await?;
+        Ok(result.map_err(|e| tracing::error!("Storage batch checkpoint failed: {e}")))
+    }
+
     async fn click_storage(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

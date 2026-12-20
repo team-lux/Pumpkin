@@ -3,7 +3,8 @@ use crate::{
     server::Server,
 };
 use crossbeam::atomic::AtomicCell;
-use pumpkin_inventory::player::player_inventory::SlotMove;
+use pumpkin_data::item_stack::ItemStack;
+use pumpkin_inventory::player::player_inventory::{SlotMove, SpreadCell};
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage, SharedSlot};
@@ -55,13 +56,30 @@ pub enum PluginSlot<'a> {
     Shared(&'a StorageGrant, u32, i64),
 }
 
+pub struct SpreadTarget<'a> {
+    pub slot: PluginSlot<'a>,
+    pub index: u8,
+    pub display: u8,
+    pub expected: ItemStack,
+}
+
+pub struct Spread<'a> {
+    pub targets: Vec<SpreadTarget<'a>>,
+    pub source: Option<u8>,
+    pub share: u8,
+    pub window: Option<u8>,
+}
+
+enum Transfer<'a> {
+    Single(PluginSlot<'a>, u8, SlotMove<'a>),
+    Spread(Spread<'a>),
+}
+
 impl Snapshot {
     fn save_shared(
         self,
         storage: &PlayerDataStorage,
-        key: SharedSlot<'_>,
-        revision: i64,
-        data: NbtCompound,
+        updates: Vec<(SharedSlot<'_>, i64, NbtCompound)>,
     ) -> Result<bool, PlayerDataError> {
         let mut latest = self
             .writer
@@ -70,7 +88,7 @@ impl Snapshot {
         if self.sequence <= *latest {
             return Ok(false);
         }
-        let result = storage.save_shared_slot(self.uuid, self.data, key, revision, data);
+        let result = storage.save_shared_slots(self.uuid, self.data, updates);
         if matches!(result, Ok(true) | Err(PlayerDataError::Published(_))) {
             *latest = self.sequence;
         }
@@ -363,6 +381,31 @@ impl ServerPlayerData {
         movement: SlotMove<'_>,
         expected: &pumpkin_data::item_stack::ItemStack,
     ) -> Result<bool, PlayerDataError> {
+        self.transfer(
+            player,
+            view,
+            Transfer::Single(target, main_slot, movement),
+            expected,
+        )
+    }
+
+    pub fn spread_storage(
+        &self,
+        player: &Player,
+        view: &Arc<dyn pumpkin_inventory::Inventory>,
+        spread: Spread<'_>,
+        expected: &ItemStack,
+    ) -> Result<bool, PlayerDataError> {
+        self.transfer(player, view, Transfer::Spread(spread), expected)
+    }
+
+    fn transfer(
+        &self,
+        player: &Player,
+        view: &Arc<dyn pumpkin_inventory::Inventory>,
+        request: Transfer<'_>,
+        expected: &ItemStack,
+    ) -> Result<bool, PlayerDataError> {
         use crate::plugin::api::gui::PluginScreenHandler;
         use pumpkin_inventory::player::player_inventory::PlayerInventory;
         // Tick updates briefly lock the handler. Never wait indefinitely on a
@@ -384,22 +427,69 @@ impl ServerPlayerData {
         if !self.persists(player) {
             return Ok(false);
         }
-        // Deferred transfers never reach the native container-take policy.
-        if !matches!(target, PluginSlot::Main)
-            && !matches!(movement, SlotMove::Deposit | SlotMove::MergeDeposit(_))
-            && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
-            && player.world().server.upgrade().is_none_or(|server| {
-                server
-                    .advanced_config
-                    .restrictions
-                    .deny_banned_potion_container_take
-            })
-        {
-            return Ok(false);
+        let mut keys = Vec::new();
+        let mut cells = Vec::new();
+        let mut single = None;
+        match &request {
+            Transfer::Single(target, index, movement) => {
+                let (target, movement) = (*target, *movement);
+                // Deferred transfers never reach the native container-take policy.
+                if !matches!(target, PluginSlot::Main)
+                    && !matches!(movement, SlotMove::Deposit | SlotMove::MergeDeposit(_))
+                    && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
+                    && player.world().server.upgrade().is_none_or(|server| {
+                        server
+                            .advanced_config
+                            .restrictions
+                            .deny_banned_potion_container_take
+                    })
+                {
+                    return Ok(false);
+                }
+                let Some(source) = self.transfer_source(player, target)? else {
+                    return Ok(false);
+                };
+                if let PluginSlot::Shared(grant, slot, revision) = target {
+                    keys.push((grant.key(slot), revision));
+                }
+                single = Some((source, *index));
+            }
+            Transfer::Spread(batch) => {
+                if batch.targets.is_empty()
+                    || batch.targets.len() > 90
+                    || batch.source.is_some_and(|i| i >= 36)
+                {
+                    return Ok(false);
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut displays = std::collections::HashSet::new();
+                for cell in &batch.targets {
+                    let id = match cell.slot {
+                        PluginSlot::Main if cell.index < 36 && batch.source.is_none() => {
+                            (true, u32::from(cell.index))
+                        }
+                        PluginSlot::Main => return Ok(false),
+                        PluginSlot::Personal(_, i) => (false, u32::from(i)),
+                        PluginSlot::Shared(grant, i, r) => {
+                            keys.push((grant.key(i), r));
+                            (false, i)
+                        }
+                    };
+                    if !seen.insert(id) || (!id.0 && !displays.insert(cell.display)) {
+                        return Ok(false);
+                    }
+                    let Some(target) = self.transfer_source(player, cell.slot)? else {
+                        return Ok(false);
+                    };
+                    cells.push(SpreadCell {
+                        target,
+                        index: cell.index,
+                        display: cell.display,
+                        expected: cell.expected.clone(),
+                    });
+                }
+            }
         }
-        let Some(source) = self.transfer_source(player, target)? else {
-            return Ok(false);
-        };
         let Some(mut snapshot) = self.snapshot(player, false) else {
             return Ok(false);
         };
@@ -425,7 +515,7 @@ impl ServerPlayerData {
         {
             return Ok(false);
         }
-        let update = if let SlotMove::Cursor(action) = movement {
+        let update = if let Transfer::Single(target, _, SlotMove::Cursor(action)) = request {
             if !matches!(player.client.as_ref(), crate::net::ClientPlatform::Java(_))
                 || action.window.is_some_and(|id| id != state.sync_id)
                 || !cursor.are_equal(action.carried)
@@ -450,66 +540,125 @@ impl ServerPlayerData {
             let Some((cell, hand)) = action.result(expected) else {
                 return Ok(false);
             };
-            Some((action.display, cell, hand))
+            Some((
+                (!matches!(target, PluginSlot::Main)).then_some(action.display),
+                cell,
+                hand,
+            ))
+        } else if let Transfer::Spread(batch) = &request {
+            if !matches!(player.client.as_ref(), crate::net::ClientPlatform::Java(_))
+                || batch.window.is_some_and(|id| id != state.sync_id)
+                || (if batch.source.is_some() {
+                    !cursor.is_empty()
+                } else {
+                    !gui.storage_cursor || !cursor.are_equal(expected)
+                })
+                || batch.targets.iter().any(|t| {
+                    !matches!(t.slot, PluginSlot::Main)
+                        && (usize::from(t.display) >= actual.size()
+                            || !actual
+                                .get_stack(usize::from(t.display))
+                                .are_equal(&t.expected))
+                })
+            {
+                return Ok(false);
+            }
+            None
         } else if !cursor.is_empty() {
             return Ok(false);
         } else {
             None
         };
         let mut outcome = Ok(());
-        let moved = player.inventory().transfer_plugin_slot(
-            source,
-            usize::from(main_slot),
-            movement,
-            expected,
-            |main, extra, shared| {
-                // Older queued saves are fenced by the writer sequence. A newer
-                // reservation may already have captured the pre-transfer inventory.
+        let commit = |main: &[ItemStack],
+                      extra: Option<&pumpkin_nbt::tag::NbtTag>,
+                      shared: Vec<NbtCompound>| {
+            // Older queued saves are fenced by the writer sequence. A newer
+            // reservation may already have captured the pre-transfer inventory.
+            {
+                let queue = self.queue();
+                if player.client.closed()
+                    || player.living_entity.health.load() <= 0.0
+                    || queue
+                        .writers
+                        .get(&snapshot.uuid)
+                        .is_none_or(|(_, reserved)| *reserved != snapshot.sequence)
                 {
-                    let queue = self.queue();
-                    if player.client.closed()
-                        || player.living_entity.health.load() <= 0.0
-                        || queue
-                            .writers
-                            .get(&snapshot.uuid)
-                            .is_none_or(|(_, reserved)| *reserved != snapshot.sequence)
-                    {
-                        return false;
-                    }
-                }
-                if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
                     return false;
                 }
-                let published = match (target, shared) {
-                    (PluginSlot::Main | PluginSlot::Personal(..), None) => {
-                        outcome = snapshot.save(&self.storage);
-                        matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
-                    }
-                    (PluginSlot::Shared(grant, slot, revision), Some(data)) => {
-                        let result =
-                            snapshot.save_shared(&self.storage, grant.key(slot), revision, data);
-                        let published =
-                            matches!(result, Ok(true) | Err(PlayerDataError::Published(_)));
-                        outcome = result.map(|_| ());
-                        published
-                    }
-                    _ => false,
-                };
-                // A published move must match recovery, but must not stay playable
-                // while durability is unknown. Close before releasing inventory locks.
-                if published
-                    && outcome.is_err()
-                    && let crate::net::ClientPlatform::Java(client) = player.client.as_ref()
-                {
-                    client.close();
-                }
-                published
-            },
-        );
-        if moved && let Some((display, cell, hand)) = update {
-            if !matches!(target, PluginSlot::Main) {
-                actual.set_stack(usize::from(display), cell);
             }
+            if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra) {
+                return false;
+            }
+            if shared.len() != keys.len() {
+                return false;
+            }
+            let published = if shared.is_empty() {
+                outcome = snapshot.save(&self.storage);
+                matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
+            } else {
+                let updates = keys
+                    .into_iter()
+                    .zip(shared)
+                    .map(|((k, r), data)| (k, r, data))
+                    .collect();
+                let result = snapshot.save_shared(&self.storage, updates);
+                let published = matches!(result, Ok(true) | Err(PlayerDataError::Published(_)));
+                outcome = result.map(|_| ());
+                published
+            };
+            // A published move must match recovery, but must not stay playable
+            // while durability is unknown. Close before releasing inventory locks.
+            if published
+                && outcome.is_err()
+                && let crate::net::ClientPlatform::Java(client) = player.client.as_ref()
+            {
+                client.close();
+            }
+            published
+        };
+        let mut hand = None;
+        let moved = match request {
+            Transfer::Single(_, _, movement) => {
+                let Some((source, index)) = single else {
+                    return Ok(false);
+                };
+                let moved = player.inventory().transfer_plugin_slot(
+                    source,
+                    usize::from(index),
+                    movement,
+                    expected,
+                    |main, extra, shared| commit(main, extra, shared.into_iter().collect()),
+                );
+                if moved && let Some((display, cell, next)) = update {
+                    if let Some(i) = display {
+                        actual.set_stack(usize::from(i), cell);
+                    }
+                    hand = Some(next);
+                }
+                moved
+            }
+            Transfer::Spread(batch) => {
+                if let Some(result) = player.inventory().spread_storage(
+                    batch.source,
+                    expected,
+                    batch.share,
+                    cells,
+                    |main, extra, shared| commit(main, Some(extra), shared),
+                ) {
+                    for (i, cell) in result.cells {
+                        actual.set_stack(usize::from(i), cell);
+                    }
+                    if batch.source.is_none() {
+                        hand = Some(result.remainder);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if let Some(hand) = hand {
             *cursor = hand;
             let carrying = !cursor.is_empty();
             drop(cursor);

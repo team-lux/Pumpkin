@@ -5,6 +5,18 @@ use super::{
 // Plugin slot keys always contain a colon. This key belongs to the player.
 const CURSOR: &str = "Carried";
 
+pub struct SpreadCell<'a> {
+    pub target: TransferSlot<'a>,
+    pub index: u8,
+    pub display: u8,
+    pub expected: ItemStack,
+}
+
+pub struct SpreadResult {
+    pub cells: Vec<(u8, ItemStack)>,
+    pub remainder: ItemStack,
+}
+
 #[derive(Clone, Copy)]
 pub struct CursorMove<'a> {
     pub carried: &'a ItemStack,
@@ -89,6 +101,104 @@ impl CursorMove<'_> {
 }
 
 impl PlayerInventory {
+    pub fn spread_storage(
+        &self,
+        source: Option<u8>,
+        expected: &ItemStack,
+        share: u8,
+        cells: Vec<SpreadCell<'_>>,
+        commit: impl FnOnce(&[ItemStack], &NbtTag, Vec<NbtCompound>) -> bool,
+    ) -> Option<SpreadResult> {
+        if cells.is_empty() || cells.len() > 90 || expected.is_empty() || share == 0 {
+            return None;
+        }
+        let mut main = self
+            .main_inventory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self
+            .plugin_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut extra = slots
+            .clone()
+            .unwrap_or_else(|| NbtTag::Compound(NbtCompound::new()));
+        let NbtTag::Compound(map) = &mut extra else {
+            return None;
+        };
+        let mut proposed = main.to_vec();
+        let mut hand = match source {
+            Some(i) => proposed.get(usize::from(i))?.clone(),
+            None => read(map, CURSOR)?,
+        };
+        if !hand.are_equal(expected) || hand.to_nbt() != expected.to_nbt() {
+            return None;
+        }
+        let mut shared = Vec::new();
+        let mut updates = Vec::new();
+        for SpreadCell {
+            target,
+            index,
+            display,
+            expected,
+        } in cells
+        {
+            // A spread only consumes its source. It must never fall back to a pickup or swap.
+            let (next, left) = CursorMove {
+                carried: &hand,
+                right: false,
+                withdraw_only: false,
+                display,
+                window: None,
+                distribute: Some(share),
+            }
+            .result(&expected)?;
+            hand = left;
+            match target {
+                TransferSlot::Main => {
+                    if source.is_some() {
+                        return None;
+                    }
+                    let slot = proposed.get_mut(usize::from(index))?;
+                    if !slot.are_equal(&expected) || slot.to_nbt() != expected.to_nbt() {
+                        return None;
+                    }
+                    *slot = next;
+                    continue;
+                }
+                TransferSlot::Personal(owner, i) => {
+                    let key = format!("{owner}:{i}");
+                    if !read(map, &key)?.are_equal(&expected) || !write(map, &key, &next) {
+                        return None;
+                    }
+                }
+                TransferSlot::Shared(mut data) => {
+                    if !read(&data, "Item")?.are_equal(&expected)
+                        || !write(&mut data, "Item", &next)
+                    {
+                        return None;
+                    }
+                    shared.push(data);
+                }
+            }
+            updates.push((display, next));
+        }
+        if let Some(i) = source {
+            proposed[usize::from(i)] = hand.clone();
+        } else if !write(map, CURSOR, &hand) {
+            return None;
+        }
+        if !commit(&proposed, &extra, shared) {
+            return None;
+        }
+        main.clone_from_slice(&proposed);
+        *slots = Some(extra);
+        Some(SpreadResult {
+            cells: updates,
+            remainder: hand,
+        })
+    }
+
     pub fn pending_storage_cursor(&self) -> Option<ItemStack> {
         let slots = self
             .plugin_slots

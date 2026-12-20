@@ -38,7 +38,35 @@ pub enum TransferSlot<'a> {
 pub enum SlotMove<'a> {
     Deposit,
     Withdraw,
+    QuickWithdraw,
     Exchange(&'a ItemStack),
+}
+
+fn quick_withdraw(main: &mut [ItemStack], source: &mut ItemStack) {
+    let order = (0..9).rev().chain((9..36).rev());
+    let limit = source.get_max_stack_size();
+    if source.is_stackable() {
+        for index in order.clone() {
+            let dest = &mut main[index];
+            if dest.is_empty() || !dest.are_items_and_components_equal(source) {
+                continue;
+            }
+            let amount = source.item_count.min(limit.saturating_sub(dest.item_count));
+            dest.set_count(dest.item_count + amount);
+            source.decrement(amount);
+            if source.is_empty() {
+                return;
+            }
+        }
+    }
+    for index in order {
+        if main[index].is_empty() {
+            main[index] = source.split(limit.min(source.item_count));
+            if source.is_empty() {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -522,7 +550,24 @@ impl PlayerInventory {
         let NbtTag::Compound(map) = &mut next else {
             return false;
         };
-        let replacement = if matches!(movement, SlotMove::Deposit) {
+        let mut proposed = main.to_vec();
+        if matches!(movement, SlotMove::QuickWithdraw) {
+            if map.get_compound(&key) != Some(&encoded) {
+                return false;
+            }
+            let mut leftover = decoded;
+            quick_withdraw(&mut proposed, &mut leftover);
+            if leftover.item_count == expected.item_count {
+                return false;
+            }
+            if leftover.is_empty() {
+                map.child_tags.remove(key.as_str());
+            } else if let Some(tag) = leftover.to_nbt() {
+                map.put_compound(&key, tag);
+            } else {
+                return false;
+            }
+        } else if matches!(movement, SlotMove::Deposit) {
             if !main[main_slot].are_equal(expected)
                 || main[main_slot].to_nbt().as_ref() != Some(&encoded)
             {
@@ -532,7 +577,7 @@ impl PlayerInventory {
                 return false;
             }
             map.put_compound(&key, encoded);
-            ItemStack::EMPTY.clone()
+            proposed[main_slot] = ItemStack::EMPTY.clone();
         } else {
             if map.get_compound(&key) != Some(&encoded) {
                 return false;
@@ -557,10 +602,8 @@ impl PlayerInventory {
                 }
                 map.child_tags.remove(key.as_str());
             }
-            decoded
-        };
-        let mut proposed = main.to_vec();
-        proposed[main_slot] = replacement.clone();
+            proposed[main_slot] = decoded;
+        }
         if shared {
             if !commit(&proposed, slots.as_ref(), Some(std::mem::take(map))) {
                 return false;
@@ -571,7 +614,11 @@ impl PlayerInventory {
             }
             *slots = Some(next);
         }
-        main[main_slot] = replacement;
+        for (index, replacement) in proposed.into_iter().enumerate() {
+            if !main[index].are_equal(&replacement) {
+                main[index] = replacement;
+            }
+        }
         true
     }
 

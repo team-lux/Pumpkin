@@ -112,9 +112,10 @@ interface inventory {
 
         /// As for transfer-plugin-slot, including its uncertain-save semantics.
         transfer-shared-slot: async func(view: borrow<inventory>, grant: u64, slot: u32, revision: s64, main-slot: u8, deposit: bool, expected: item-stack) -> result<bool>;
-        /// Swap two occupied slots in one checkpoint. Shared storage requires
-        /// (grant, revision); none selects a personal slot. Never retry on err.
-        exchange-storage-slot: async func(view: borrow<inventory>, shared: option<tuple<u64, s64>>, slot: u32, main-slot: u8, stored: item-stack, held: borrow<item-stack>) -> result<bool>;
+        /// With an exchange target, swap occupied stacks. Otherwise merge into
+        /// player slots in chest order and retain any remainder in storage.
+        /// Shared storage requires (grant, revision). Never retry on err.
+        take-storage-slot: async func(view: borrow<inventory>, shared: option<tuple<u64, s64>>, slot: u32, stored: item-stack, exchange: option<tuple<u8, borrow<item-stack>>>) -> result<bool>;
         /// Read a snapshot from the calling plugin's persistent player slots.
         /// An empty slot is ok(none); unreadable or unavailable storage is err.
         plugin-slot: func(slot: u8) -> result<option<item-stack>>;

@@ -50,6 +50,7 @@ struct Snapshot {
 
 #[derive(Clone, Copy)]
 pub enum PluginSlot<'a> {
+    Main,
     Personal(&'a str, u8),
     Shared(&'a StorageGrant, u32, i64),
 }
@@ -338,6 +339,7 @@ impl ServerPlayerData {
     > {
         use pumpkin_inventory::player::player_inventory::TransferSlot;
         match target {
+            PluginSlot::Main => Ok(Some(TransferSlot::Main)),
             PluginSlot::Personal(owner, slot) => Ok(Some(TransferSlot::Personal(owner, slot))),
             PluginSlot::Shared(grant, ..) if !grant.matches_player(player) => Ok(None),
             PluginSlot::Shared(grant, slot, revision) => {
@@ -383,7 +385,8 @@ impl ServerPlayerData {
             return Ok(false);
         }
         // Deferred transfers never reach the native container-take policy.
-        if !matches!(movement, SlotMove::Deposit | SlotMove::MergeDeposit(_))
+        if !matches!(target, PluginSlot::Main)
+            && !matches!(movement, SlotMove::Deposit | SlotMove::MergeDeposit(_))
             && crate::item::potion::PotionContents::is_banned_potion_variant(expected)
             && player.world().server.upgrade().is_none_or(|server| {
                 server
@@ -404,24 +407,55 @@ impl ServerPlayerData {
         let Some(current) = acquire(&player.current_screen_handler, deadline) else {
             return Ok(false);
         };
-        let Some(handler) = acquire(&**current, deadline) else {
+        let Some(mut handler) = acquire(&**current, deadline) else {
             return Ok(false);
         };
-        let Some(gui) = handler.as_any().downcast_ref::<PluginScreenHandler>() else {
+        let Some(gui) = handler.as_any_mut().downcast_mut::<PluginScreenHandler>() else {
             return Ok(false);
         };
         let actual: Arc<dyn pumpkin_inventory::Inventory> = gui.inventory.clone();
-        let state = handler.get_behaviour();
-        let Some(cursor) = acquire(&state.cursor_stack, deadline) else {
+        let state = gui.get_behaviour();
+        let Some(mut cursor) = acquire(&state.cursor_stack, deadline) else {
             return Ok(false);
         };
         if !Arc::ptr_eq(view, &actual)
             || state.allow_grab_items
             || state.allow_put_items
-            || !cursor.is_empty()
+            || gui.closed
         {
             return Ok(false);
         }
+        let update = if let SlotMove::Cursor(action) = movement {
+            if !matches!(player.client.as_ref(), crate::net::ClientPlatform::Java(_))
+                || action.window.is_some_and(|id| id != state.sync_id)
+                || !cursor.are_equal(action.carried)
+                || (!cursor.is_empty() && !gui.storage_cursor)
+                || (!matches!(target, PluginSlot::Main)
+                    && (usize::from(action.display) >= actual.size()
+                        || !actual
+                            .get_stack(usize::from(action.display))
+                            .are_equal(expected)))
+            {
+                return Ok(false);
+            }
+            if cursor.is_empty()
+                && let Some(remainder) = player.inventory().pending_storage_cursor()
+            {
+                *cursor = remainder;
+                drop(cursor);
+                gui.storage_cursor = true;
+                gui.sync_state();
+                return Ok(false);
+            }
+            let Some((cell, hand)) = action.result(expected) else {
+                return Ok(false);
+            };
+            Some((action.display, cell, hand))
+        } else if !cursor.is_empty() {
+            return Ok(false);
+        } else {
+            None
+        };
         let mut outcome = Ok(());
         let moved = player.inventory().transfer_plugin_slot(
             source,
@@ -447,7 +481,7 @@ impl ServerPlayerData {
                     return false;
                 }
                 let published = match (target, shared) {
-                    (PluginSlot::Personal(..), None) => {
+                    (PluginSlot::Main | PluginSlot::Personal(..), None) => {
                         outcome = snapshot.save(&self.storage);
                         matches!(outcome, Ok(()) | Err(PlayerDataError::DirectorySync(_)))
                     }
@@ -472,6 +506,16 @@ impl ServerPlayerData {
                 published
             },
         );
+        if moved && let Some((display, cell, hand)) = update {
+            if !matches!(target, PluginSlot::Main) {
+                actual.set_stack(usize::from(display), cell);
+            }
+            *cursor = hand;
+            let carrying = !cursor.is_empty();
+            drop(cursor);
+            gui.storage_cursor = carrying;
+            gui.sync_state();
+        }
         outcome.map(|()| moved)
     }
 

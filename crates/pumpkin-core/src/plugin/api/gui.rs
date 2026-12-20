@@ -143,6 +143,8 @@ impl Inventory for PluginInventory {
 }
 
 pub struct PluginScreenHandler {
+    pub(crate) storage_cursor: bool,
+    pub(crate) closed: bool,
     pub inventory: Arc<PluginInventory>,
     behaviour: ScreenHandlerBehaviour,
 }
@@ -168,6 +170,8 @@ impl PluginScreenHandler {
         behaviour.container_slots = inventory.size();
 
         let mut handler = Self {
+            storage_cursor: false,
+            closed: false,
             inventory: inventory.clone(),
             behaviour,
         };
@@ -221,7 +225,20 @@ impl Slot for PluginPreviewSlot {
 
 impl ScreenHandler for PluginScreenHandler {
     fn on_closed(&mut self, player: &dyn InventoryPlayer) {
-        self.default_on_closed(player);
+        self.closed = true;
+        if self.storage_cursor {
+            // The visible cursor mirrors player NBT; vanilla offer/drop would duplicate it.
+            *self
+                .behaviour
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+        } else {
+            self.default_on_closed(player);
+        }
+        if Self::protected(self) {
+            player.get_inventory().return_storage_cursor();
+        }
         self.inventory.on_close();
     }
 

@@ -29,13 +29,18 @@ use std::sync::{
 
 use tracing::warn;
 
+mod storage_cursor;
+pub use storage_cursor::CursorMove;
+
 pub enum TransferSlot<'a> {
+    Main,
     Personal(&'a str, u8),
     Shared(NbtCompound),
 }
 
 #[derive(Clone, Copy)]
 pub enum SlotMove<'a> {
+    Cursor(CursorMove<'a>),
     Deposit,
     Withdraw,
     QuickWithdraw,
@@ -459,6 +464,8 @@ impl PlayerInventory {
             .plugin_slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = nbt.get(Self::PLUGIN_SLOTS).cloned();
+        drop(main);
+        self.return_storage_cursor();
     }
 
     pub fn write_main_slots(&self, nbt: &mut NbtCompound, items: &mut Vec<NbtTag>) {
@@ -518,6 +525,9 @@ impl PlayerInventory {
         expected: &ItemStack,
         commit: impl FnOnce(&[ItemStack], Option<&NbtTag>, Option<NbtCompound>) -> bool,
     ) -> bool {
+        if let SlotMove::Cursor(action) = movement {
+            return self.move_storage_cursor(target, main_slot, expected, action, commit);
+        }
         if expected.is_empty() || main_slot >= Self::MAIN_SIZE {
             return false;
         }
@@ -539,6 +549,7 @@ impl PlayerInventory {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (key, mut next, shared) = match target {
+            TransferSlot::Main => return false,
             TransferSlot::Personal(owner, slot) => (
                 format!("{owner}:{slot}"),
                 slots

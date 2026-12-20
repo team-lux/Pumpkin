@@ -1115,6 +1115,81 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         Ok(Ok(result))
     }
 
+    async fn click_storage(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        view: Resource<WitInventory>,
+        action: crate::pumpkin::plugin::inventory::StorageClick,
+        cell: Option<Resource<WitHostItemStack>>,
+        carried: Option<Resource<WitHostItemStack>>,
+    ) -> wasmtime::Result<Result<bool, ()>> {
+        use pumpkin_core::data::player_server::PluginSlot;
+        use pumpkin_data::item_stack::ItemStack;
+        use pumpkin_inventory::player::player_inventory::CursorMove;
+        let cell = match cell {
+            Some(stack) => accessor.take_res(stack)?.lock().await.clone(),
+            None => ItemStack::EMPTY.clone(),
+        };
+        let carried = match carried {
+            Some(stack) => accessor.take_res(stack)?.lock().await.clone(),
+            None => ItemStack::EMPTY.clone(),
+        };
+        let player = accessor.get_res(&res)?;
+        let Some(owner) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Ok(false));
+        };
+        let InventoryProvider::Generic(view) = accessor.get_res(&view)? else {
+            return Ok(Ok(false));
+        };
+        let server = accessor.server()?;
+        let result = super::run_blocking(accessor, move || {
+            let grant;
+            let target = if let Some((id, revision)) = action.shared {
+                let Some(access) = server
+                    .player_data_storage
+                    .grants
+                    .acquire(id, &owner, &player)
+                else {
+                    return Ok(false);
+                };
+                grant = access;
+                if action.main {
+                    PluginSlot::Main
+                } else {
+                    PluginSlot::Shared(&grant, action.slot, revision)
+                }
+            } else if action.main {
+                PluginSlot::Main
+            } else {
+                let Ok(index) = u8::try_from(action.slot) else {
+                    return Ok(false);
+                };
+                PluginSlot::Personal(&owner, index)
+            };
+            let index = if action.main {
+                if action.slot >= 36 {
+                    return Ok(false);
+                }
+                action.slot as u8
+            } else {
+                0
+            };
+            let movement = SlotMove::Cursor(CursorMove {
+                carried: &carried,
+                right: action.right,
+                withdraw_only: action.withdraw_only,
+                display: action.display,
+                window: action.window,
+                distribute: action.distribute,
+            });
+            server
+                .player_data_storage
+                .transfer_plugin_slot(&player, &view, target, index, movement, &cell)
+        })
+        .await?;
+        Ok(result.map_err(|e| tracing::error!("Storage cursor checkpoint failed: {e}")))
+    }
+
     async fn move_storage_stack(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

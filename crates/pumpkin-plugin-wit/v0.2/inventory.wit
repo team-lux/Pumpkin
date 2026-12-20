@@ -99,8 +99,22 @@ interface inventory {
         has-space-for: async func(item: item-stack) -> bool;
     }
 
+    record storage-click {
+        slot: u32,
+        display: u8,
+        main: bool,
+        shared: option<tuple<u64,s64>>,
+        right: bool,
+        withdraw-only: bool,
+        window: option<u8>,
+        distribute: option<u8>,
+    }
+
     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
     resource player-inventory {
+        /// Checkpoint a protected screen cursor and its cell together. An error
+        /// may follow publication; never replay the click automatically.
+        click-storage: async func(view: borrow<inventory>, action: storage-click, cell: option<item-stack>, carried: option<item-stack>) -> result<bool>;
         /// Bound to this player session, the issuer instance and the named delegate.
         grant-shared-storage: func(storage: u64, delegate: string) -> option<u64>;
         shared-access-current: func(grant: u64) -> bool;

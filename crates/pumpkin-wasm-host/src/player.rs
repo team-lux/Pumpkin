@@ -1274,6 +1274,11 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
 
     fn get_ping(&mut self, player: Resource<Player>) -> wasmtime::Result<u32> {
         let player = self.get(&player)?;
+        if let pumpkin_core::net::ClientPlatform::Java(client) = player.client.as_ref()
+            && let Some(ms) = client.display_ping_ms.load()
+        {
+            return Ok(ms);
+        }
         Ok(player.ping.load(Ordering::Relaxed))
     }
 

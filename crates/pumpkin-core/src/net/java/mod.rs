@@ -1,4 +1,6 @@
-use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect};
+use pumpkin_protocol::java::client::play::{
+    CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect, CPlayPing,
+};
 use pumpkin_world::level::SyncChunk;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -241,6 +243,7 @@ pub struct JavaClient {
     pub last_packet_time: AtomicCell<Instant>,
     /// Recent in-flight keep alive IDs with their sent timestamps.
     pub pending_keep_alives: std::sync::Mutex<Vec<(i64, Instant)>>,
+    pub display_ping_ms: AtomicCell<Option<u32>>,
 
     pub packet_sequence: AtomicI32,
     /// Block entities whose data must be re-sent right after the next block-change ACK.
@@ -499,6 +502,7 @@ impl JavaClient {
             last_keep_alive_time: AtomicCell::new(Instant::now()),
             last_packet_time: AtomicCell::new(Instant::now()),
             pending_keep_alives: std::sync::Mutex::new(Vec::new()),
+            display_ping_ms: AtomicCell::new(None),
             packet_sequence: AtomicI32::new(-1),
             pending_block_entity_resync: std::sync::Mutex::new(Vec::new()),
             packet_limiter: pending.packet_limiter,
@@ -576,8 +580,25 @@ impl JavaClient {
         // Skip the immediate first tick so we don't send a keep-alive the exact millisecond they join
         keep_alive_interval.tick().await;
 
+        // Sample display latency independently of keep-alive deadlines and combat timeouts.
+        let mut probe_interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut probe_id = 0x4c58_0000_i32;
+        let mut sent: Option<Instant> = None;
+        let native_protocol = self.version.load() == CURRENT_MC_VERSION;
+
         loop {
             tokio::select! {
+                _ = probe_interval.tick(), if native_protocol => {
+                    if let Some(start) = sent {
+                        if start.elapsed().as_secs() < 5 {
+                            continue;
+                        }
+                        self.display_ping_ms.store(None);
+                    }
+                    probe_id = probe_id.wrapping_add(1);
+                    sent = self.try_send_packet(&CPlayPing::new(probe_id)).then(Instant::now);
+                }
                 // KEEP-ALIVE TIMER
                 _ = keep_alive_interval.tick() => {
                     // Check if the client has timed out on keep-alive responses or no packet activity
@@ -650,6 +671,14 @@ impl JavaClient {
                         break;
                     }
 
+                    // Measure before the tick queue, but preserve normal packet/plugin dispatch.
+                    if let Some(start) = sent
+                        && packet.id == SPlayPong::to_id(CURRENT_MC_VERSION)
+                        && packet.payload.as_ref() == probe_id.to_be_bytes()
+                    {
+                        self.display_ping_ms.store(Some(start.elapsed().as_millis() as u32));
+                        sent = None;
+                    }
                     player.inbound_packets.push(packet);
                 }
             }

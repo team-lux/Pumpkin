@@ -149,6 +149,7 @@ pub struct PluginScreenHandler {
     pub inventory: Arc<PluginInventory>,
     behaviour: ScreenHandlerBehaviour,
     owner: Option<Arc<()>>,
+    pub(crate) redrawn: bool,
 }
 
 impl PluginScreenHandler {
@@ -217,6 +218,7 @@ impl PluginScreenHandler {
             }
             *slots = stacks;
         }
+        self.redrawn = true;
         self.sync_state();
         true
     }
@@ -302,6 +304,7 @@ impl PluginScreenHandler {
             inventory: inventory.clone(),
             behaviour,
             owner: None,
+            redrawn: false,
         };
 
         for i in 0..inventory.size() {

@@ -8904,6 +8904,17 @@ impl Player {
 
             let b = screen_handler.get_behaviour();
             let sync_id = b.sync_id;
+            // A redraw keeps the window ID. Reject clicks from the previous
+            // page before the plugin sees the new item at the same slot.
+            if packet.revision.0 != b.revision.load(Ordering::Relaxed) as i32
+                && screen_handler
+                    .as_any()
+                    .downcast_ref::<crate::plugin::api::gui::PluginScreenHandler>()
+                    .is_some_and(|gui| gui.redrawn)
+            {
+                screen_handler.cancel();
+                return;
+            }
             if packet.mode == SlotActionType::QuickCraft
                 && crate::plugin::api::gui::PluginScreenHandler::protected(&*screen_handler)
             {

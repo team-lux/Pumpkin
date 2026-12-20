@@ -211,12 +211,7 @@ pub fn toggle_nation_chat(player: &Player, server: &Server) -> bool {
                 value("disabled"),
                 prose(": chat is public again."),
             ]),
-            compose([
-                highlight("국가 채팅"),
-                prose("이 "),
-                value("꺼졌습니다"),
-                prose(": 채팅이 다시 공개됩니다."),
-            ]),
+            compose([highlight("전체 채팅"), prose("으로 전환했습니다.")]),
         )
     } else {
         nation_chat_message(
@@ -233,11 +228,7 @@ pub fn toggle_nation_chat(player: &Player, server: &Server) -> bool {
             ]),
             compose([
                 highlight("국가 채팅"),
-                prose("이 "),
-                value("켜졌습니다"),
-                prose(": 채팅이 "),
-                highlight("국가"),
-                prose("로 전송됩니다. "),
+                prose("으로 전환했습니다. "),
                 value("/nc"),
                 prose("를 다시 입력하면 꺼집니다."),
             ]),

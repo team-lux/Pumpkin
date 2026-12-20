@@ -126,6 +126,10 @@ pub(super) fn waypoint_packet_target(data: &[u8]) -> WaypointPacketTarget {
         2 => WaypointOperation::Update,
         _ => return WaypointPacketTarget::Malformed,
     };
+    // Lease ownership is keyed by UUID, not the string branch of the wire identifier.
+    let Some(reader) = reader.strip_prefix(&[1]) else {
+        return WaypointPacketTarget::Malformed;
+    };
     let Some(identifier) = reader.get(..16) else {
         return WaypointPacketTarget::Malformed;
     };

@@ -1,0 +1,81 @@
+package pumpkin:plugin@0.2.1;
+
+/// Opt-in Wasm-only access to per-player scoreboard state stored on the host.
+///
+/// This is a separate interface from `player` and from the published
+/// `player-tab-state` interface; the canonical `plugin` world and existing
+/// opt-in interfaces and worlds are unchanged. A guest that wants this getter
+/// must use one of the opt-in worlds that imports this interface. Native WIT
+/// guests stay on the canonical `plugin` world and do not import it. Older
+/// hosts that do not provide this interface reject the opt-in world instead of
+/// accepting a guest against a mismatched interface.
+interface player-scoreboard-state {
+    use player.{player};
+
+    /// Returns whether `player` currently has a custom scoreboard stored on
+    /// the host for either edition, including an active custom scoreboard with
+    /// no objectives or teams.
+    ///
+    /// False means no custom scoreboard is currently stored for the player.
+    /// This reads the existing host per-player custom scoreboard option under
+    /// its existing mutex; it does not create a custom board and does not
+    /// inspect or count objectives or teams. The result is a point-in-time
+    /// option check that can change under concurrent scoreboard updates; no
+    /// separate cache or lock is used.
+    has-custom-scoreboard: func(player: borrow<player>) -> bool;
+}
+
+/// Opt-in Wasm guest world that adds the custom-scoreboard presence check to
+/// the stored Tab state getter worlds.
+///
+/// A guest using this world requires a host that provides both
+/// `player-tab-state` and `player-scoreboard-state`; older hosts that only
+/// provide `plugin` or only the published Tab state interface reject it. This
+/// increment supports the opt-in world for Wasm guests only; native WIT guests
+/// stay on the canonical `plugin` world.
+world plugin-with-player-tab-state-and-player-scoreboard-state {
+    include plugin;
+    import player-tab-state;
+    import player-scoreboard-state;
+}
+
+/// Opt-in Wasm guest world combining the damage-admission export world with
+/// the stored Tab state getters and the custom-scoreboard presence check.
+///
+/// It keeps every canonical `plugin` import and export and the
+/// damage-admission export, and requires a host that provides both
+/// `player-tab-state` and `player-scoreboard-state`. Native WIT guests stay on
+/// the canonical `plugin` world.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state {
+    include plugin-with-damage-admission;
+    import player-tab-state;
+    import player-scoreboard-state;
+}
+
+/// Opt-in Wasm guest world combining the dimension-scoped item-rule
+/// interfaces with the stored Tab state getters and the custom-scoreboard
+/// presence check.
+///
+/// It keeps every canonical `plugin` import and export and the opt-in
+/// dimension-scoped item-rule imports, and requires a host that provides both
+/// `player-tab-state` and `player-scoreboard-state`. Native WIT guests stay on
+/// the canonical `plugin` world.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state {
+    include plugin-with-rule-dimension-scope;
+    import player-tab-state;
+    import player-scoreboard-state;
+}
+
+/// Opt-in Wasm guest world combining the damage-admission and
+/// dimension-scoped item-rule worlds with the stored Tab state getters and the
+/// custom-scoreboard presence check.
+///
+/// It keeps every canonical `plugin` import and export and both opt-in
+/// capabilities, and requires a host that provides both `player-tab-state` and
+/// `player-scoreboard-state`. Native WIT guests stay on the canonical `plugin`
+/// world.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state {
+    include plugin-with-damage-admission-and-rule-dimension-scope;
+    import player-tab-state;
+    import player-scoreboard-state;
+}

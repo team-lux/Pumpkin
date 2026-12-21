@@ -69,6 +69,8 @@ pub mod logging;
 pub mod mob;
 pub mod permission;
 pub mod player;
+mod player_scoreboard_state;
+mod player_scoreboard_state_bindings;
 mod player_tab_state;
 mod player_tab_state_bindings;
 pub mod player_waypoint;
@@ -1150,6 +1152,10 @@ pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<(
         linker,
         |state: &mut PluginHostState| state,
     )?;
+    player_scoreboard_state_bindings::pumpkin::plugin::player_scoreboard_state::add_to_linker::<
+        _,
+        HasSelf<_>,
+    >(linker, |state: &mut PluginHostState| state)?;
     // Keep the generated native trait but replace Wasm's eager list lifts for this import.
     linker.allow_shadowing(true);
     let result = ipc::add_post_to_linker(linker);

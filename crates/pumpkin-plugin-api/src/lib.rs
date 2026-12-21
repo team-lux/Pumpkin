@@ -71,6 +71,22 @@ pub mod player_tab_state {
         get_tab_list_latency, get_tab_list_listed, get_tab_list_order,
     };
 }
+#[cfg(feature = "player-scoreboard-state")]
+pub mod player_scoreboard_state {
+    //! Opt-in presence check for the host's per-player custom scoreboard.
+    //!
+    //! Enable the `player-scoreboard-state` feature (which also enables
+    //! `player-tab-state`) and target one of the opt-in worlds that imports both
+    //! `player-tab-state` and `player-scoreboard-state`. The canonical `plugin`
+    //! world and the published `player-tab-state` interface are unchanged, and
+    //! native WIT guests stay on the canonical world.
+    //!
+    //! `has_custom_scoreboard` reads the host's existing per-player custom
+    //! scoreboard option, including an empty active custom board, rather than
+    //! counting objectives or teams. It is a point-in-time read that can change
+    //! under concurrent scoreboard updates.
+    pub use crate::wit::pumpkin::plugin::player_scoreboard_state::has_custom_scoreboard;
+}
 pub mod recipe;
 pub mod remove_on_interaction_rules;
 #[cfg(feature = "rule-dimension-scope")]
@@ -145,30 +161,72 @@ pub mod wit {
     #[cfg(all(
         not(feature = "damage-admission"),
         not(feature = "rule-dimension-scope"),
-        feature = "player-tab-state"
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state")
     ))]
     generate_world!("plugin-with-player-tab-state");
 
     #[cfg(all(
         feature = "damage-admission",
         not(feature = "rule-dimension-scope"),
-        feature = "player-tab-state"
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state")
     ))]
     generate_world!("plugin-with-damage-admission-and-player-tab-state");
 
     #[cfg(all(
         not(feature = "damage-admission"),
         feature = "rule-dimension-scope",
-        feature = "player-tab-state"
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state")
     ))]
     generate_world!("plugin-with-rule-dimension-scope-and-player-tab-state");
 
     #[cfg(all(
         feature = "damage-admission",
         feature = "rule-dimension-scope",
-        feature = "player-tab-state"
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state")
     ))]
     generate_world!("plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state"
+    ))]
+    generate_world!("plugin-with-player-tab-state-and-player-scoreboard-state");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state"
+    );
 }
 
 /// Host interfaces, with the async and synchronous functions the WIT declares

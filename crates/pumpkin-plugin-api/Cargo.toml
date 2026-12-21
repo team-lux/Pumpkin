@@ -16,6 +16,10 @@ rule-dimension-scope = []
 # `plugin-with-player-tab-state` guest worlds. Tab-state guests require a host
 # providing `player-tab-state`; this increment supports the worlds for Wasm guests.
 player-tab-state = []
+# Adds the separate custom-scoreboard presence interface and opt-in worlds
+# that also import the stored Tab state getters. Requires `player-tab-state` and
+# a host providing both interfaces; this increment supports Wasm guests only.
+player-scoreboard-state = ["player-tab-state"]
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

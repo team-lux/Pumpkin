@@ -1,0 +1,96 @@
+package pumpkin:plugin@0.2.1;
+
+/// Opt-in Wasm-only accessors for the Tab list values stored on the host.
+///
+/// This is a separate interface from `player`; the canonical `plugin` world
+/// and its `player` interface are unchanged. A guest that wants these getters
+/// must use one of the opt-in worlds that imports this interface. Native WIT
+/// guests stay on the canonical `plugin` world and do not import it. Older
+/// hosts that only provide the canonical `plugin` world reject the opt-in
+/// world instead of accepting a guest against a mismatched interface.
+///
+/// Each getter returns the value currently stored on the host for the given
+/// player handle: the same values the host setters store and use when
+/// announcing Tab list entries. They are not a guarantee that every client
+/// has received or applied the value. The host setters store their fields
+/// before broadcasting, concurrent setter calls and broadcasts are not
+/// serialized, and readers and writers use relaxed atomics, so the stored
+/// value can differ from what some clients last applied. These calls run no
+/// guest callback and perform no mutation.
+interface player-tab-state {
+    use player.{player};
+
+    /// Returns the Tab list sorting order value currently stored on the host
+    /// for `player` (0 by default).
+    ///
+    /// This returns the stored value for the player, not a guarantee that
+    /// every client has received or applied it. Concurrent setter calls and
+    /// their broadcasts are not serialized, so the stored value can differ
+    /// from what some clients last applied.
+    get-tab-list-order: func(player: borrow<player>) -> s32;
+
+    /// Returns the Tab list latency value in milliseconds currently stored on
+    /// the host for `player` (0 by default). This is not the player's measured
+    /// connection ping.
+    ///
+    /// This returns the stored value for the player, not a guarantee that
+    /// every client has received or applied it. Concurrent setter calls and
+    /// their broadcasts are not serialized, so the stored value can differ
+    /// from what some clients last applied.
+    get-tab-list-latency: func(player: borrow<player>) -> s32;
+
+    /// Returns whether `player` is currently stored as listed in the Tab list
+    /// on the host (true by default).
+    ///
+    /// This returns the stored value for the player, not a guarantee that
+    /// every client has received or applied it. Concurrent setter calls and
+    /// their broadcasts are not serialized, so the stored value can differ
+    /// from what some clients last applied.
+    get-tab-list-listed: func(player: borrow<player>) -> bool;
+}
+
+/// Opt-in Wasm guest world that keeps the canonical `plugin` world unchanged
+/// and imports the separate stored Tab state getters.
+///
+/// A guest using this world requires a host that provides
+/// `player-tab-state`; older hosts that only provide `plugin` reject it.
+/// This increment supports the opt-in world for Wasm guests only; native WIT
+/// guests stay on the canonical `plugin` world.
+world plugin-with-player-tab-state {
+    include plugin;
+    import player-tab-state;
+}
+
+/// Opt-in Wasm guest world combining the damage-admission export world with
+/// the separate stored Tab state getters.
+///
+/// It keeps every canonical `plugin` import and export and the
+/// damage-admission export, and requires a host that provides
+/// `player-tab-state`. Native WIT guests stay on the canonical `plugin` world.
+world plugin-with-damage-admission-and-player-tab-state {
+    include plugin-with-damage-admission;
+    import player-tab-state;
+}
+
+/// Opt-in Wasm guest world combining the dimension-scoped item-rule
+/// interfaces with the separate stored Tab state getters.
+///
+/// It keeps every canonical `plugin` import and export and the opt-in
+/// dimension-scoped item-rule imports, and requires a host that provides
+/// `player-tab-state`. Native WIT guests stay on the canonical `plugin` world.
+world plugin-with-rule-dimension-scope-and-player-tab-state {
+    include plugin-with-rule-dimension-scope;
+    import player-tab-state;
+}
+
+/// Opt-in Wasm guest world combining the damage-admission and
+/// dimension-scoped item-rule worlds with the separate stored Tab state
+/// getters.
+///
+/// It keeps every canonical `plugin` import and export and both opt-in
+/// capabilities, and requires a host that provides `player-tab-state`.
+/// Native WIT guests stay on the canonical `plugin` world.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state {
+    include plugin-with-damage-admission-and-rule-dimension-scope;
+    import player-tab-state;
+}

@@ -54,6 +54,23 @@ pub mod mobs;
 pub mod permissions;
 pub mod persistent_data;
 pub mod player_waypoint;
+#[cfg(feature = "player-tab-state")]
+pub mod player_tab_state {
+    //! Opt-in accessors for the Tab list values stored on the host.
+    //!
+    //! Enable the `player-tab-state` feature and target one of the opt-in
+    //! `plugin-with-player-tab-state` worlds to use these functions. The
+    //! canonical `plugin` world and its `player` interface are unchanged, and
+    //! native WIT guests stay on the canonical world.
+    //!
+    //! Each getter returns the value currently stored on the host for the
+    //! player, not a guarantee that every client has received or applied it:
+    //! setters store before broadcasting, concurrent broadcasts are not
+    //! serialized, and the host uses relaxed atomics.
+    pub use crate::wit::pumpkin::plugin::player_tab_state::{
+        get_tab_list_latency, get_tab_list_listed, get_tab_list_order,
+    };
+}
 pub mod recipe;
 pub mod remove_on_interaction_rules;
 #[cfg(feature = "rule-dimension-scope")]
@@ -79,68 +96,79 @@ pub mod worldgen;
     missing_docs
 )]
 pub mod wit {
+    macro_rules! generate_world {
+        ($world:literal) => {
+            wit_bindgen::generate!({
+                path: "../pumpkin-plugin-wit/v0.2",
+                world: $world,
+                pub_export_macro: true,
+                additional_type_attributes: {
+                    "pumpkin:plugin/uuid@0.2.1/uuid": [#[derive(PartialEq, Eq, Hash)]],
+                },
+                chainable_methods: [
+                    "pumpkin:plugin/command@0.2.1#command",
+                    "pumpkin:plugin/command@0.2.1#command-node",
+                    "pumpkin:plugin/text@0.2.1#text-component"
+                ]
+            });
+        };
+    }
+
     #[cfg(all(
         not(feature = "damage-admission"),
-        not(feature = "rule-dimension-scope")
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state")
     ))]
-    wit_bindgen::generate!({
-        path: "../pumpkin-plugin-wit/v0.2",
-        world: "plugin",
-        pub_export_macro: true,
-        additional_type_attributes: {
-            "pumpkin:plugin/uuid@0.2.1/uuid": [#[derive(PartialEq, Eq, Hash)]],
-        },
-        chainable_methods: [
-            "pumpkin:plugin/command@0.2.1#command",
-            "pumpkin:plugin/command@0.2.1#command-node",
-            "pumpkin:plugin/text@0.2.1#text-component"
-        ]
-    });
+    generate_world!("plugin");
 
-    #[cfg(all(feature = "damage-admission", not(feature = "rule-dimension-scope")))]
-    wit_bindgen::generate!({
-        path: "../pumpkin-plugin-wit/v0.2",
-        world: "plugin-with-damage-admission",
-        pub_export_macro: true,
-        additional_type_attributes: {
-            "pumpkin:plugin/uuid@0.2.1/uuid": [#[derive(PartialEq, Eq, Hash)]],
-        },
-        chainable_methods: [
-            "pumpkin:plugin/command@0.2.1#command",
-            "pumpkin:plugin/command@0.2.1#command-node",
-            "pumpkin:plugin/text@0.2.1#text-component"
-        ]
-    });
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state")
+    ))]
+    generate_world!("plugin-with-damage-admission");
 
-    #[cfg(all(not(feature = "damage-admission"), feature = "rule-dimension-scope"))]
-    wit_bindgen::generate!({
-        path: "../pumpkin-plugin-wit/v0.2",
-        world: "plugin-with-rule-dimension-scope",
-        pub_export_macro: true,
-        additional_type_attributes: {
-            "pumpkin:plugin/uuid@0.2.1/uuid": [#[derive(PartialEq, Eq, Hash)]],
-        },
-        chainable_methods: [
-            "pumpkin:plugin/command@0.2.1#command",
-            "pumpkin:plugin/command@0.2.1#command-node",
-            "pumpkin:plugin/text@0.2.1#text-component"
-        ]
-    });
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state")
+    ))]
+    generate_world!("plugin-with-rule-dimension-scope");
 
-    #[cfg(all(feature = "damage-admission", feature = "rule-dimension-scope"))]
-    wit_bindgen::generate!({
-        path: "../pumpkin-plugin-wit/v0.2",
-        world: "plugin-with-damage-admission-and-rule-dimension-scope",
-        pub_export_macro: true,
-        additional_type_attributes: {
-            "pumpkin:plugin/uuid@0.2.1/uuid": [#[derive(PartialEq, Eq, Hash)]],
-        },
-        chainable_methods: [
-            "pumpkin:plugin/command@0.2.1#command",
-            "pumpkin:plugin/command@0.2.1#command-node",
-            "pumpkin:plugin/text@0.2.1#text-component"
-        ]
-    });
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state")
+    ))]
+    generate_world!("plugin-with-damage-admission-and-rule-dimension-scope");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state"
+    ))]
+    generate_world!("plugin-with-player-tab-state");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state"
+    ))]
+    generate_world!("plugin-with-damage-admission-and-player-tab-state");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state"
+    ))]
+    generate_world!("plugin-with-rule-dimension-scope-and-player-tab-state");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state"
+    ))]
+    generate_world!("plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state");
 }
 
 /// Host interfaces, with the async and synchronous functions the WIT declares

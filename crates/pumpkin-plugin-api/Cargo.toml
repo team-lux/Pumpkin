@@ -12,6 +12,10 @@ damage-admission = []
 # `plugin-with-rule-dimension-scope` guest world. Scoped guests require a host
 # providing those interfaces; this increment supports the world for Wasm guests.
 rule-dimension-scope = []
+# Adds the separate stored Tab state getters and the opt-in
+# `plugin-with-player-tab-state` guest worlds. Tab-state guests require a host
+# providing `player-tab-state`; this increment supports the worlds for Wasm guests.
+player-tab-state = []
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

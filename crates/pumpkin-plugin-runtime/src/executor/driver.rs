@@ -10,7 +10,10 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::{Store, component::Accessor};
 
-use super::jobs::{AccessorJob, GuestStoreJob, StoreJob};
+use super::{
+    StoreAbort,
+    jobs::{AccessorJob, GuestStoreJob, StoreJob},
+};
 use crate::lifecycle::{DriverError, DriverState, Lifecycle};
 
 pub(super) enum StoreMessage<T> {
@@ -38,14 +41,26 @@ fn control_result(message: Option<&ControlMessage>) -> wasmtime::Result<()> {
 
 // TODO: one `spawn_accessor_job` helper for the four identical accessor job spawns here and
 // in `run_shutdown_with_accessor` and `run_concurrent_driver`.
+async fn wait_no_interesting_tasks<T: Send + 'static>(
+    accessor: &Accessor<T>,
+    abort: &StoreAbort,
+) -> wasmtime::Result<()> {
+    tokio::select! {
+        () = abort.wait() => Err(wasmtime::Error::msg("Wasm plugin store aborted")),
+        () = poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)) => Ok(()),
+    }
+}
+
 async fn drain_active_calls_with_accessor<T: Send + 'static>(
     accessor: &Accessor<T>,
     active_calls: &mut FuturesUnordered<wasmtime::component::JoinHandle>,
     accessor_receiver: &mut mpsc::UnboundedReceiver<Box<dyn AccessorJob<T>>>,
+    abort: &StoreAbort,
 ) -> wasmtime::Result<()> {
     while !active_calls.is_empty() {
         tokio::select! {
             biased;
+            () = abort.wait() => return Err(wasmtime::Error::msg("Wasm plugin store aborted")),
             Some(()) = active_calls.next() => {}
             Some(accessor_job) = accessor_receiver.recv() => {
                 active_calls.push(
@@ -61,6 +76,7 @@ async fn run_shutdown_with_accessor<T: Send + 'static>(
     accessor: &Accessor<T>,
     active_calls: &mut FuturesUnordered<wasmtime::component::JoinHandle>,
     accessor_receiver: &mut mpsc::UnboundedReceiver<Box<dyn AccessorJob<T>>>,
+    abort: &StoreAbort,
     job: Box<dyn StoreJob<T>>,
 ) -> wasmtime::Result<()> {
     let shutdown_fut = job.run_concurrent(accessor);
@@ -68,6 +84,7 @@ async fn run_shutdown_with_accessor<T: Send + 'static>(
     let result = loop {
         tokio::select! {
             res = &mut shutdown_fut => break res,
+            () = abort.wait() => return Err(wasmtime::Error::msg("Wasm plugin store aborted")),
             Some(()) = active_calls.next(), if !active_calls.is_empty() => {}
             Some(accessor_job) = accessor_receiver.recv() => {
                 active_calls.push(
@@ -76,18 +93,23 @@ async fn run_shutdown_with_accessor<T: Send + 'static>(
             }
         }
     };
-    drain_active_calls_with_accessor(accessor, active_calls, accessor_receiver).await?;
+    drain_active_calls_with_accessor(accessor, active_calls, accessor_receiver, abort).await?;
     result
 }
 
 // TODO: the `StoreMessage` match exists twice (accepting and draining); move it into one helper
 // and drop the `too_many_lines` allow.
 #[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the driver owns the store, channels, abort signal and lifecycle"
+)]
 pub(super) async fn run_concurrent_driver<T>(
     mut store: Store<T>,
     mut receiver: mpsc::Receiver<StoreMessage<T>>,
     mut accessor_receiver: mpsc::UnboundedReceiver<Box<dyn AccessorJob<T>>>,
     mut control: mpsc::UnboundedReceiver<ControlMessage>,
+    abort: Arc<StoreAbort>,
     lifecycle: Arc<Lifecycle>,
     ready: oneshot::Sender<()>,
     policy_name: &'static str,
@@ -95,6 +117,7 @@ pub(super) async fn run_concurrent_driver<T>(
     T: Send + 'static,
 {
     let loop_lifecycle = Arc::clone(&lifecycle);
+    let abort_check = Arc::clone(&abort);
     let result = store
         .run_concurrent(async move |accessor| -> wasmtime::Result<()> {
             loop_lifecycle.transition(DriverState::Accepting);
@@ -103,6 +126,7 @@ pub(super) async fn run_concurrent_driver<T>(
 
             loop {
                 let message = tokio::select! {
+                    () = abort.wait() => return Err(wasmtime::Error::msg("Wasm plugin store aborted")),
                     Some(()) = active_calls.next(), if !active_calls.is_empty() => {
                         continue;
                     }
@@ -111,6 +135,7 @@ pub(super) async fn run_concurrent_driver<T>(
                         receiver.close();
                         loop {
                             let message = tokio::select! {
+                                () = abort.wait() => return Err(wasmtime::Error::msg("Wasm plugin store aborted")),
                                 Some(()) = active_calls.next(), if !active_calls.is_empty() => {
                                     continue;
                                 }
@@ -133,17 +158,17 @@ pub(super) async fn run_concurrent_driver<T>(
                                     active_calls.push(accessor.spawn(async move |accessor| job.run_concurrent(accessor).await)?);
                                 }
                                 StoreMessage::Shutdown(job) => {
-                                    drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver).await?;
+                                    drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, &abort).await?;
                                     loop_lifecycle.transition(DriverState::Stopping);
-                                    let result = run_shutdown_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, job).await;
-                                    poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                                    let result = run_shutdown_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, &abort, job).await;
+                                    wait_no_interesting_tasks(accessor, &abort).await?;
                                     return result;
                                 }
                             }
                         }
-                        drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver).await?;
+                        drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, &abort).await?;
                         loop_lifecycle.transition(DriverState::Stopping);
-                        poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                        wait_no_interesting_tasks(accessor, &abort).await?;
                         return control_result(Some(&control_message));
                     }
                     Some(accessor_job) = accessor_receiver.recv() => {
@@ -156,11 +181,14 @@ pub(super) async fn run_concurrent_driver<T>(
                 };
                 let Some(message) = message else {
                     loop_lifecycle.transition(DriverState::Draining);
-                    drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver).await?;
+                    drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, &abort).await?;
                     // The owner may have closed the submission channel while its control signal is still pending
-                    let control_message = control.recv().await;
+                    let control_message = tokio::select! {
+                        () = abort.wait() => return Err(wasmtime::Error::msg("Wasm plugin store aborted")),
+                        message = control.recv() => message,
+                    };
                     loop_lifecycle.transition(DriverState::Stopping);
-                    poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                    wait_no_interesting_tasks(accessor, &abort).await?;
                     return control_result(control_message.as_ref());
                 };
 
@@ -174,10 +202,10 @@ pub(super) async fn run_concurrent_driver<T>(
                     StoreMessage::Shutdown(job) => {
                         loop_lifecycle.transition(DriverState::Draining);
                         receiver.close();
-                        drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver).await?;
+                        drain_active_calls_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, &abort).await?;
                         loop_lifecycle.transition(DriverState::Stopping);
-                        let result = run_shutdown_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, job).await;
-                        poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+                        let result = run_shutdown_with_accessor(accessor, &mut active_calls, &mut accessor_receiver, &abort, job).await;
+                        wait_no_interesting_tasks(accessor, &abort).await?;
                         return result;
                     }
                 }
@@ -186,16 +214,20 @@ pub(super) async fn run_concurrent_driver<T>(
         .await;
     drop(store);
 
-    match result {
-        Ok(Ok(())) => lifecycle.transition(DriverState::Stopped),
-        Ok(Err(error)) | Err(error) => {
-            let error = Arc::new(DriverError::new(error.to_string()));
-            tracing::error!(
-                %error,
-                wasm_plugin_policy = policy_name,
-                "Wasm plugin store driver stopped"
-            );
-            lifecycle.transition(DriverState::Failed(error));
+    if abort_check.is_aborted() {
+        lifecycle.transition(DriverState::Stopped);
+    } else {
+        match result {
+            Ok(Ok(())) => lifecycle.transition(DriverState::Stopped),
+            Ok(Err(error)) | Err(error) => {
+                let error = Arc::new(DriverError::new(error.to_string()));
+                tracing::error!(
+                    %error,
+                    wasm_plugin_policy = policy_name,
+                    "Wasm plugin store driver stopped"
+                );
+                lifecycle.transition(DriverState::Failed(error));
+            }
         }
     }
 }
@@ -244,7 +276,7 @@ mod tests {
     };
     use wasmtime::{Config, Engine, Store};
 
-    use super::{ControlMessage, DriverState, Lifecycle, run_concurrent_driver};
+    use super::{ControlMessage, DriverState, Lifecycle, StoreAbort, run_concurrent_driver};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submission_close_waits_for_owner_control() {
@@ -261,6 +293,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(1);
         let (_accessor_sender, accessor_receiver) = mpsc::unbounded_channel();
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
+        let abort = Arc::new(StoreAbort::new());
         let lifecycle = Lifecycle::new();
         let (ready_sender, ready) = oneshot::channel();
         let driver = tokio::spawn(run_concurrent_driver(
@@ -268,6 +301,7 @@ mod tests {
             receiver,
             accessor_receiver,
             control_receiver,
+            abort,
             Arc::clone(&lifecycle),
             ready_sender,
             "test",

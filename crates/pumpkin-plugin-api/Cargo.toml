@@ -30,6 +30,10 @@ console-command-admission = []
 # optional `management.global-chat.decorate` permission; this increment
 # supports Wasm guests only.
 chat-decoration = []
+# Adds the optional server-stopping export and opt-in worlds.
+# Server-stopping guests require a host that detects the export; this increment
+# supports Wasm guests only, and native WIT guests stay on the canonical world.
+server-stopping = []
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use wasmtime::{Store, component::Accessor};
 
 use self::{
@@ -40,11 +40,51 @@ pub use self::{
 
 const STORE_QUEUE_CAPACITY: usize = 64;
 
+/// Cooperative store cancellation signal shared with the driver.
+///
+/// The driver holds its own clone, so dropping the executor never looks like
+/// an abort; only an explicit [`StoreExecutor::abort`] raises the flag.
+pub struct StoreAbort {
+    aborted: AtomicBool,
+    notify: Notify,
+}
+
+impl StoreAbort {
+    pub const fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            notify: Notify::const_new(),
+        }
+    }
+
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.aborted.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct StoreShared<T, P> {
     sender: mpsc::Sender<StoreMessage<T>>,
     accessor_sender: mpsc::UnboundedSender<Box<dyn AccessorJob<T>>>,
     accepting: Arc<AtomicBool>,
     guest_call_failure: Arc<GuestCallFailure>,
+    abort: Arc<StoreAbort>,
     send_gate: Mutex<()>,
     lifecycle: Arc<Lifecycle>,
     reentry: Arc<ReentryState>,
@@ -77,6 +117,12 @@ where
     #[must_use]
     pub fn driver_join(&self) -> DriverJoin {
         self.shared.lifecycle.subscribe()
+    }
+
+    /// Whether the owner explicitly aborted this store.
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.shared.abort.is_aborted()
     }
 
     /// Queues a short synchronous operation on the Store data. Once accepted,
@@ -371,11 +417,13 @@ where
         let lifecycle = Lifecycle::new();
         let accepting = Arc::new(AtomicBool::new(true));
         let guest_call_failure = Arc::new(GuestCallFailure::default());
+        let abort = Arc::new(StoreAbort::new());
         let shared = Arc::new(StoreShared {
             sender,
             accessor_sender,
             accepting: Arc::clone(&accepting),
             guest_call_failure,
+            abort: Arc::clone(&abort),
             send_gate: Mutex::new(()),
             lifecycle: Arc::clone(&lifecycle),
             reentry: Arc::new(ReentryState::new()),
@@ -400,6 +448,7 @@ where
                     receiver,
                     accessor_receiver,
                     control_receiver,
+                    abort,
                     Arc::clone(&task_guard.lifecycle),
                     ready_sender,
                     policy_name,
@@ -464,6 +513,14 @@ where
         self.handle.shared.accepting.store(false, Ordering::Release);
 
         let _ = self.control.send(ControlMessage::Discarded);
+    }
+
+    /// Drops the Store immediately, cancelling active guest tasks and releasing
+    /// any held root admission without draining in-flight calls.
+    pub fn abort(&self) {
+        let _ = self.claim_terminal();
+        self.handle.shared.accepting.store(false, Ordering::Release);
+        self.handle.shared.abort.abort();
     }
 }
 

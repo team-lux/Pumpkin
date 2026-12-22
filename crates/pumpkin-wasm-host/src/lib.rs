@@ -87,6 +87,7 @@ pub mod scheduler;
 mod scoped_item_rule_bindings;
 pub mod scoreboard;
 pub mod server;
+pub mod server_stopping;
 pub mod signature;
 pub mod state;
 pub mod status_effect;
@@ -266,18 +267,22 @@ impl PluginLoader for WasmPluginLoader {
             let path = path.to_owned();
 
             let spawner = Arc::new(TokioSpawner::new(tokio::runtime::Handle::current()));
-            let runtime = PluginRuntime::new(
-                &path,
-                self.legacy_sync_reentry.clone(),
-                Arc::clone(&self.task_scheduler),
-                spawner,
-            )
-            .map_err(|error| LoaderError::WasmInitializationError(Box::new(error)))?;
             let bytes = tokio::fs::read(&path).await.map_err(|error| {
                 LoaderError::WasmInitializationError(Box::new(PluginInitError::FileReadFailed(
                     error,
                 )))
             })?;
+            let exports_server_stopping = crate::plugin::scan_component_names(&bytes)
+                .map_err(|error| LoaderError::WasmInitializationError(Box::new(error)))?
+                .exports_server_stopping;
+            let runtime = PluginRuntime::new(
+                &path,
+                self.legacy_sync_reentry.clone(),
+                Arc::clone(&self.task_scheduler),
+                spawner,
+                exports_server_stopping,
+            )
+            .map_err(|error| LoaderError::WasmInitializationError(Box::new(error)))?;
             let (plugin, metadata) = runtime
                 .init_plugin(&path, &bytes, self.verify_signatures)
                 .await
@@ -325,13 +330,16 @@ impl PluginLoader for WasmPluginLoader {
     }
 }
 
+/// Optional guest exports detected on a Wasm component after instantiation.
+#[derive(Clone, Copy)]
+pub struct PluginOptionals {
+    damage_admission: Option<damage_admission::DamageAdmission>,
+    server_stopping: Option<server_stopping::ServerStopping>,
+}
+
 /// A plugin instance backed either by a Wasmtime component or a native (`cdylib`) WIT library.
 pub enum Plugin {
-    Wasm(
-        Box<bindings::Plugin>,
-        Option<damage_admission::DamageAdmission>,
-        TargetDamageOwnerId,
-    ),
+    Wasm(Box<bindings::Plugin>, PluginOptionals, TargetDamageOwnerId),
     Native(Arc<bindings::native::Plugin>),
 }
 
@@ -340,7 +348,16 @@ impl Plugin {
     #[must_use]
     pub const fn damage_admission(&self) -> Option<damage_admission::DamageAdmission> {
         match self {
-            Self::Wasm(_, damage_admission, _) => *damage_admission,
+            Self::Wasm(_, optionals, _) => optionals.damage_admission,
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Returns the optional server-stopping export, when the guest opted in.
+    #[must_use]
+    pub const fn server_stopping(&self) -> Option<server_stopping::ServerStopping> {
+        match self {
+            Self::Wasm(_, optionals, _) => optionals.server_stopping,
             Self::Native(_) => None,
         }
     }
@@ -1214,6 +1231,7 @@ pub async fn init_plugin(
             ..PluginHostState::new()
         },
     );
+    store.set_epoch_deadline(crate::server_stopping::NORMAL_EPOCH_DEADLINE);
     store.limiter(|state| &mut state.limits);
     let instance = legacy_sync_reentry
         .scope_bootstrap(plugin_pre.instance_pre().instantiate_async(&mut store))
@@ -1222,6 +1240,8 @@ pub async fn init_plugin(
     let plugin = bindings::Plugin::new(&mut store, &instance)
         .map_err(PluginInitError::InstantiationFailed)?;
     let damage_admission = damage_admission::DamageAdmission::detect(&mut store, &instance)
+        .map_err(PluginInitError::InstantiationFailed)?;
+    let server_stopping = server_stopping::ServerStopping::detect(&mut store, &instance)
         .map_err(PluginInitError::InstantiationFailed)?;
 
     store
@@ -1256,7 +1276,10 @@ pub async fn init_plugin(
     Ok((
         Plugin::Wasm(
             Box::new(plugin),
-            damage_admission,
+            PluginOptionals {
+                damage_admission,
+                server_stopping,
+            },
             next_target_damage_owner(),
         ),
         store,

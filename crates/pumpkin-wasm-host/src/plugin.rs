@@ -44,6 +44,8 @@ pub struct ComponentNames {
     pub metadata_version: Option<String>,
     /// The guest binding language inferred from the WebAssembly `producers` custom section.
     pub binding_language: Option<String>,
+    /// Whether the component exports the opt-in server-stopping interface.
+    pub exports_server_stopping: bool,
 }
 
 /// Scans the top-level imports and exports of a component binary, along with any `producers`
@@ -69,6 +71,9 @@ pub fn scan_component_names(wasm_bytes: &[u8]) -> Result<ComponentNames, PluginI
                     let name = export.map_err(malformed)?.name.full_name();
                     if let Some(version) = name.strip_prefix("pumpkin:plugin/metadata@") {
                         names.metadata_version = Some(version.to_owned());
+                    }
+                    if name.starts_with("pumpkin:plugin/server-stopping@") {
+                        names.exports_server_stopping = true;
                     }
                 }
             }
@@ -202,6 +207,8 @@ pub struct WasmPlugin {
     pub binding_language: Option<String>,
     pub store: LegacyStore,
     pub task_scheduler: Arc<TaskScheduler>,
+    /// The Wasmtime engine that owns this plugin's store.
+    pub engine: wasmtime::Engine,
 }
 
 impl WasmPlugin {

@@ -630,6 +630,10 @@ impl PumpkinServer {
     /// plugins and saves the worlds.
     pub async fn shutdown(&self, tasks: &TaskTracker) {
         self.server.close_admission();
+        self.server
+            .plugin_manager
+            .deliver_server_stopping(&self.server)
+            .await;
 
         if let Err(e) = self
             .server

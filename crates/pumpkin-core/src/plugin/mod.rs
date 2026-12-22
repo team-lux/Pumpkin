@@ -38,6 +38,7 @@ pub mod permissions;
 mod reloading;
 mod remove_on_interaction_rules;
 mod rule_dimension_scope;
+mod server_stopping;
 mod unload;
 
 pub use deny_rules::{
@@ -73,6 +74,9 @@ pub use remove_on_interaction_rules::{
     remove_on_interaction_match_in_player_dimension,
 };
 pub use rule_dimension_scope::RuleDimensionScope;
+pub use server_stopping::{
+    SERVER_STOPPING_POLL_INTERVAL, SERVER_STOPPING_WINDOW, ServerStoppingHandler,
+};
 use unload::{UnloadGuard, release_library};
 
 use crate::{
@@ -626,6 +630,7 @@ pub struct PluginManager {
     main_thread_id: ThreadId,
     /// Tells this manager's plugins from same-named ones of another manager
     id: u64,
+    server_stopping: server_stopping::ServerStoppingState,
 }
 
 /// Represents a successfully loaded plugin
@@ -645,6 +650,7 @@ struct LoadedPlugin {
     path: PathBuf,
     mailbox: Option<SyncMutex<mailbox::Mailbox>>,
     console_admission: Arc<console_admission::ConsoleCommandAdmission>,
+    server_stopping: Option<Arc<dyn ServerStoppingHandler>>,
 }
 
 /// Error types for plugin management
@@ -700,6 +706,7 @@ impl PluginManager {
             next_plugin_token: AtomicU64::new(0),
             loaders: RwLock::new(loaders),
             handlers: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            server_stopping: server_stopping::ServerStoppingState::new(),
             java_versions: Arc::new(JavaVersions::new()),
             bedrock_versions: Arc::new(BedrockVersions::new()),
             unloaded_files: RwLock::new(HashSet::new()),
@@ -801,6 +808,9 @@ impl PluginManager {
 
     /// Lets every loader run its per-tick work.
     pub fn tick_loaders(&self, server: &Arc<Server>) {
+        if server.is_stopping() {
+            return;
+        }
         if let Ok(loaders) = self.loaders.try_read() {
             for registered in loaders.iter() {
                 registered.loader.on_tick(server);
@@ -1121,6 +1131,7 @@ impl PluginManager {
                     console_admission: Arc::new(
                         console_admission::ConsoleCommandAdmission::default(),
                     ),
+                    server_stopping: None,
                 });
                 states.insert(metadata.name.clone(), PluginState::Loading);
                 Ok(())

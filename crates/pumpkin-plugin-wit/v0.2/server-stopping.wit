@@ -1,0 +1,321 @@
+package pumpkin:plugin@0.2.1;
+
+/// Dedicated server-stopping poll for plugins that opt in to a stopping
+/// notification.
+///
+/// This is a separate interface from `event`; the canonical `plugin` world,
+/// its published interfaces, and the native WIT ABI are unchanged. A guest
+/// that wants the stopping notification must use an opt-in world that exports
+/// this interface. This increment supports the opt-in worlds for Wasm guests
+/// only; native WIT guests stay on the canonical `plugin` world.
+///
+/// The host calls `on-server-stopping` once per server on ordinary shutdown
+/// (`/stop` or a termination signal) and on management shutdown, before the
+/// plugin scheduler is torn down and before final player saves. It is never called
+/// for plugin reload. Only plugins that export this interface are called. Each
+/// call receives a borrowed server handle and must return promptly; return
+/// `true` when the plugin needs another dedicated poll of the same stopping
+/// notification, and the host calls again about every 25ms until it returns
+/// `false` or the bounded window (about 2s) expires. Returning `false`
+/// finishes that plugin's delivery. The host does not tick scheduled plugin
+/// tasks during this window; a plugin that does not return
+/// before the deadline has its store aborted so its unload cannot wait on the
+/// call.
+interface server-stopping {
+    use server.{server as server-instance};
+
+    /// Polls the server-stopping notification for this plugin.
+    ///
+    /// Return `true` to request another dedicated poll of the same stopping
+    /// notification, or `false` when the plugin has finished its shutdown work.
+    on-server-stopping: async func(server: borrow<server-instance>) -> bool;
+}
+
+/// Opt-in Wasm guest world that keeps the canonical `plugin` world unchanged
+/// and exports the separate server stopping interface.
+world plugin-with-server-stopping {
+    include plugin;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-server-stopping {
+    include plugin-with-damage-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-server-stopping {
+    include plugin-with-rule-dimension-scope;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-server-stopping {
+    include plugin-with-player-tab-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-player-scoreboard-state` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-server-stopping {
+    include plugin-with-player-tab-state-and-player-scoreboard-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-console-command-admission-and-server-stopping {
+    include plugin-with-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-console-command-admission-and-server-stopping {
+    include plugin-with-damage-admission-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-console-command-admission-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-player-tab-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-chat-decoration-and-server-stopping {
+    include plugin-with-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-chat-decoration-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-player-tab-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-player-scoreboard-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-player-tab-state-and-player-scoreboard-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-player-tab-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration` and exports the separate server stopping interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration-and-server-stopping {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration;
+    export server-stopping;
+}

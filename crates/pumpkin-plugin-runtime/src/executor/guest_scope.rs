@@ -5,6 +5,7 @@ use std::{
 };
 
 use tokio::sync::oneshot;
+use wasmtime::AsContextMut;
 use wasmtime::component::{Accessor, ComponentNamedList, Func, Lift, Lower, TypedFunc};
 
 use super::native_export::{NativeExportJob, NativeExportPool};
@@ -40,6 +41,18 @@ where
                 data: access.data_mut(),
             })
         })
+    }
+
+    /// Sets the store's epoch deadline relative to the engine's current epoch.
+    ///
+    /// Used only around the opt-in stopping callback; normal calls keep the
+    /// far-future deadline set when the store was created.
+    pub fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
+        self.accessor.with(|mut access| {
+            access
+                .as_context_mut()
+                .set_epoch_deadline(ticks_beyond_current);
+        });
     }
 
     pub async fn call<Params, Return>(

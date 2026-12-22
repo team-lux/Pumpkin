@@ -104,13 +104,14 @@ impl PluginRuntime {
         legacy_sync_reentry: LegacySyncReentry,
         task_scheduler: Arc<TaskScheduler>,
         store_spawner: Arc<dyn RuntimeSpawner>,
+        epoch_interruption: bool,
     ) -> Result<Self, PluginInitError> {
         let mut path =
             std::path::absolute(path.as_ref()).map_err(PluginInitError::PathResolutionFailed)?;
         path.pop();
         path.push("cache");
 
-        let engine = new_engine(&path)?;
+        let engine = new_engine(&path, epoch_interruption)?;
 
         let linker = setup_linker(&engine).map_err(PluginInitError::LinkerSetupFailed)?;
 
@@ -186,6 +187,7 @@ impl PluginRuntime {
             binding_language,
             store,
             task_scheduler: Arc::clone(&self.task_scheduler),
+            engine: engine.clone(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -273,6 +275,7 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
             binding_language: Some("native-wit".to_string()),
             store,
             task_scheduler,
+            engine: engine.clone(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -366,12 +369,15 @@ fn plugin_api_version(wasm_bytes: &[u8]) -> Result<String, PluginInitError> {
 }
 
 /// Builds the engine with component concurrency enabled.
-fn new_engine(cache_dir: &Path) -> Result<Engine, PluginInitError> {
+fn new_engine(cache_dir: &Path, epoch_interruption: bool) -> Result<Engine, PluginInitError> {
     let mut config = wasmtime::Config::new();
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
     config.wasm_component_model_async_stackful(true);
     config.concurrency_support(true);
+    if epoch_interruption {
+        config.epoch_interruption(true);
+    }
 
     let mut cache_config = CacheConfig::new();
     cache_config.with_directory(cache_dir);
@@ -581,7 +587,7 @@ pub fn guest_exports<T: 'static>(instance: &Arc<dyn Any + Send + Sync>) -> wasmt
 
 #[allow(clippy::too_many_lines)]
 pub async fn on_load(
-    wasm_plugin: &WasmPlugin,
+    wasm_plugin: &Arc<WasmPlugin>,
     context: Arc<Context>,
 ) -> Result<Result<(), String>, wasmtime::Error> {
     let mut builder = WasiCtxBuilder::new();
@@ -702,9 +708,10 @@ pub async fn on_load(
     let wasi_ctx = builder.build();
     let server = context.server.clone();
     let name = metadata.name.clone();
+    let load_context = Arc::clone(&context);
 
     let plugin_instance = wasm_plugin.plugin_instance.clone();
-    wasm_plugin
+    let result = wasm_plugin
         .store
         .call_guest(move |mut guest| {
             Box::pin(async move {
@@ -736,28 +743,33 @@ pub async fn on_load(
                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;
                 let context_res = guest.with(|mut store| {
                     let state = store.data_mut();
-                    state.mailbox_context = Some(Arc::downgrade(&context));
-                    state.add(context)
+                    state.mailbox_context = Some(Arc::downgrade(&load_context));
+                    state.add(load_context)
                 })?;
 
                 plugin.call_on_load(&mut guest, context_res).await
             })
         })
-        .await
+        .await?;
+
+    if matches!(result, Ok(()))
+        && guest_exports::<crate::Plugin>(&wasm_plugin.plugin_instance)
+            .is_ok_and(|plugin| plugin.server_stopping().is_some())
+    {
+        let handler = Arc::new(crate::server_stopping::WasmServerStopping::new(wasm_plugin));
+        context
+            .plugin_manager
+            .register_server_stopping(&context, handler);
+    }
+
+    Ok(result)
 }
 
 pub async fn on_unload(
-    wasm_plugin: &WasmPlugin,
+    wasm_plugin: &Arc<WasmPlugin>,
     context: Arc<Context>,
 ) -> Result<Result<(), String>, wasmtime::Error> {
-    let loaded_plugin = wasm_plugin
-        .store
-        .call(|state| state.plugin.as_ref().and_then(std::sync::Weak::upgrade))
-        .await?;
-
-    if let Some(plugin) = loaded_plugin {
-        plugin.task_scheduler.disable_plugin(&plugin);
-    }
+    wasm_plugin.task_scheduler.disable_plugin(wasm_plugin);
 
     let plugin_instance = wasm_plugin.plugin_instance.clone();
     wasm_plugin

@@ -272,8 +272,6 @@ impl Player {
 
         let pos = target.unwrap_or(last_pos);
         let was_on_ground = entity.on_ground.load(Ordering::Relaxed);
-        entity.set_pos(pos);
-
         let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
         let distance = last_pos.squared_distance_to_vec(&pos).sqrt();
         let cm = (distance * 100.0) as i32;
@@ -287,6 +285,7 @@ impl Player {
             self.jump();
         }
 
+        entity.set_pos(pos);
         entity
             .on_ground
             .store(requested.on_ground, Ordering::Relaxed);

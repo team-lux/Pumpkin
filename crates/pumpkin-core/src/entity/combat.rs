@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use crate::enchantment::EnchantmentHelper;
 use pumpkin_data::damage::DamageType;
+use pumpkin_data::effect::StatusEffect;
 
 use crate::entity::EntityBase;
 use crate::entity::decoration::armor_stand::ArmorStandEntity;
@@ -15,6 +16,8 @@ use pumpkin_data::{
     particle::Particle,
     sound::{Sound, SoundCategory},
 };
+use pumpkin_protocol::bedrock::client::CSetActorMotion;
+use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_protocol::java::client::play::CEntityVelocity;
 use pumpkin_util::math::vector3::Vector3;
 
@@ -26,47 +29,52 @@ use crate::{
 use crate::net::ClientPlatform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttackType {
-    Knockback,
-    Critical,
-    Sweeping,
-    Strong,
-    Weak,
+pub struct AttackProperties {
+    pub full_strength: bool,
+    pub sprint_knockback: bool,
+    pub critical: bool,
+    pub sweeping: bool,
 }
 
-impl AttackType {
-    pub fn new(player: &Player, attack_cooldown_progress: f32) -> Self {
+impl AttackProperties {
+    pub fn new(player: &Player, victim: &dyn EntityBase, attack_strength_scale: f32) -> Self {
         let entity = &player.get_entity();
+        let living = &player.living_entity;
 
+        let full_strength = attack_strength_scale > 0.9;
         let sprinting = entity.is_sprinting();
+        let sprint_knockback = sprinting && full_strength;
         let on_ground = entity.on_ground.load(Ordering::Relaxed);
-        let fall_distance = player.living_entity.entity.fall_distance.load();
-        let held_item = player.inventory().held_item();
 
-        let sword = held_item.is_sword();
+        let critical = full_strength
+            && victim.get_living_entity().is_some()
+            && !sprinting
+            && !on_ground
+            && living.entity.fall_distance.load() > 0.0
+            && !living.on_climbable()
+            && !entity.is_in_water()
+            && !living.has_effect(&StatusEffect::BLINDNESS)
+            && !entity.has_vehicle();
+
         let is_bedrock = matches!(player.client.as_ref(), ClientPlatform::Bedrock(_));
+        let sweeping = full_strength
+            && !critical
+            && !sprint_knockback
+            && on_ground
+            && !is_bedrock
+            && player.inventory().held_item().is_sword()
+            && {
+                let max_speed = living.get_attribute_value(&Attributes::MOVEMENT_SPEED) * 2.5;
+                let movement = player.known_movement();
+                movement.x * movement.x + movement.z * movement.z < max_speed * max_speed
+            };
 
-        let is_strong = attack_cooldown_progress > 0.9;
-        if sprinting && is_strong {
-            return Self::Knockback;
+        Self {
+            full_strength,
+            sprint_knockback,
+            critical,
+            sweeping,
         }
-
-        if is_strong && !on_ground && fall_distance > 0.0 {
-            return Self::Critical;
-        }
-
-        if sword && is_strong && !is_bedrock && on_ground {
-            let max_speed = player
-                .living_entity
-                .get_attribute_value(&Attributes::MOVEMENT_SPEED)
-                * 2.5;
-            let movement = player.known_movement();
-            if movement.x * movement.x + movement.z * movement.z < max_speed * max_speed {
-                return Self::Sweeping;
-            }
-        }
-
-        if is_strong { Self::Strong } else { Self::Weak }
     }
 }
 
@@ -186,6 +194,15 @@ pub fn knockback_after_resistance(strength: f64, resistance: f64) -> f64 {
     strength * (1.0 - resistance)
 }
 
+/// Vanilla `LivingEntity.getKnockback`: modifies the attack knockback attribute
+/// with the weapon's enchantments and halves the result.
+pub fn get_attack_knockback(attacker: &LivingEntity, weapon: &ItemStack) -> f32 {
+    let base = attacker.get_attribute_value(&Attributes::ATTACK_KNOCKBACK) as f32;
+    EnchantmentHelper::modify_melee_knockback(weapon, base) / 2.0
+}
+
+/// Vanilla `Player.causeExtraKnockback` / `LivingEntity.causeExtraKnockback` for a living
+/// victim. `strength` is the final knockback power passed to `LivingEntity.knockback`.
 pub fn handle_knockback(attacker: &Entity, victim: &dyn EntityBase, strength: f64, damage: f32) {
     let resistance = victim.get_living_entity().map_or(0.0, |living| {
         living.get_attribute_value(&Attributes::KNOCKBACK_RESISTANCE)
@@ -195,21 +212,20 @@ pub fn handle_knockback(attacker: &Entity, victim: &dyn EntityBase, strength: f6
         let yaw = attacker.yaw.load();
         let x = f64::from((yaw.to_radians()).sin());
         let z = f64::from(-(yaw.to_radians()).cos());
-        let handled = victim.get_mob().is_some_and(|mob| {
-            mob.mob_knockback(strength * 0.5, x, z, Some(attacker), damage, false)
-        });
+        let handled = victim
+            .get_mob()
+            .is_some_and(|mob| mob.mob_knockback(strength, x, z, Some(attacker), damage, false));
         if !handled {
             victim.get_entity().apply_knockback(
-                knockback_after_resistance(strength * 0.5, resistance),
+                knockback_after_resistance(strength, resistance),
                 x,
                 z,
                 Some(attacker),
             );
         }
+        let velocity = attacker.velocity.load();
+        attacker.velocity.store(velocity.multiply(0.6, 1.0, 0.6));
     }
-
-    let velocity = attacker.velocity.load();
-    attacker.velocity.store(velocity.multiply(0.6, 1.0, 0.6));
 }
 
 /// Vanilla `LivingEntity.causeExtraKnockback`: passes `strength` directly and damps the
@@ -256,15 +272,25 @@ pub fn sync_hit_player_velocity(victim: &dyn EntityBase, old_movement: Vector3<f
     if !entity.sync_velocity.swap(false, Ordering::SeqCst) {
         return;
     }
-    if victim.get_player().is_some() {
-        if let Some(velocity) = player.fire_velocity_event(entity.velocity.load()) {
-            player.send_own_velocity(velocity);
+    if let Some(direct_player) = victim.get_player() {
+        // Paper fires PlayerVelocityEvent with the movement captured before the hit.
+        let Some(event_velocity) = direct_player.fire_velocity_event(old_movement) else {
+            entity.velocity.store(old_movement);
+            return;
+        };
+        if event_velocity != old_movement {
+            entity.velocity.store(event_velocity);
         }
+        direct_player.send_own_velocity(entity.velocity.load());
     } else {
-        player.try_send_client_packet(&CEntityVelocity::new(
-            entity.entity_id.into(),
-            entity.velocity.load(),
-        ));
+        let velocity = entity.velocity.load();
+        let je_packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
+        let be_packet = CSetActorMotion {
+            target_runtime_id: VarULong(entity.entity_id as u64),
+            motion: velocity.to_f32_lossy(),
+            tick: VarULong(0),
+        };
+        player.try_enqueue_packet_editioned(&je_packet, &be_packet);
     }
     entity.velocity.store(old_movement);
 }
@@ -275,15 +301,12 @@ pub fn spawn_sweep_particle(attacker_entity: &Entity, world: &World) {
     let d = -f64::from((yaw.to_radians()).sin());
     let e = f64::from((yaw.to_radians()).cos());
 
-    let scale = 0.5;
-    let body_y = f64::from(attacker_entity.height()).mul_add(scale, pos.y);
-
-    world.spawn_particle(
-        Vector3::new(pos.x + d, body_y, pos.z + e),
-        Vector3::new(0.0, 0.0, 0.0),
-        0.0,
-        0,
+    world.spawn_particles(
         Particle::SweepAttack,
+        Vector3::new(pos.x + d, attacker_entity.get_y(0.5), pos.z + e),
+        0,
+        Vector3::new(d as f32, 0.0, e as f32),
+        0.0,
     );
 }
 
@@ -301,8 +324,12 @@ pub fn sweep_attack(
     player_knockback: bool,
 ) {
     let attacker_entity = attacker.get_entity();
-    spawn_sweep_particle(attacker_entity, &attacker.world());
-
+    let world = attacker.world();
+    world.play_sound(
+        Sound::EntityPlayerAttackSweep,
+        SoundCategory::Players,
+        &attacker_entity.pos.load(),
+    );
     let sweep_damage = attacker
         .living_entity
         .get_attribute_value(&Attributes::SWEEPING_DAMAGE_RATIO)
@@ -319,7 +346,7 @@ pub fn sweep_attack(
         f64::from(-pumpkin_util::math::cos(yaw)),
     );
 
-    for nearby in attacker.world().get_all_at_box(&search_box) {
+    for nearby in world.get_all_at_box(&search_box) {
         let nearby_entity = nearby.get_entity();
         let Some(nearby_living) = nearby.get_living_entity() else {
             continue;
@@ -381,30 +408,8 @@ pub fn sweep_attack(
         }
         EnchantmentHelper::on_post_attack(attacker, nearby.as_ref(), weapon, damage_type);
     }
-}
 
-pub fn player_attack_sound(pos: &Vector3<f64>, world: &World, attack_type: AttackType) {
-    match attack_type {
-        AttackType::Knockback => {
-            world.play_sound(
-                Sound::EntityPlayerAttackKnockback,
-                SoundCategory::Players,
-                pos,
-            );
-        }
-        AttackType::Critical => {
-            world.play_sound(Sound::EntityPlayerAttackCrit, SoundCategory::Players, pos);
-        }
-        AttackType::Sweeping => {
-            world.play_sound(Sound::EntityPlayerAttackSweep, SoundCategory::Players, pos);
-        }
-        AttackType::Strong => {
-            world.play_sound(Sound::EntityPlayerAttackStrong, SoundCategory::Players, pos);
-        }
-        AttackType::Weak => {
-            world.play_sound(Sound::EntityPlayerAttackWeak, SoundCategory::Players, pos);
-        }
-    }
+    spawn_sweep_particle(attacker_entity, &world);
 }
 
 /// Combat calculation rules mirroring vanilla `net.minecraft.world.damagesource.CombatRules`.

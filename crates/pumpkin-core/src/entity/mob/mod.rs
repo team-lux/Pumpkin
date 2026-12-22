@@ -1389,11 +1389,8 @@ impl MobEntity {
 
         if damaged {
             // Vanilla `Mob.doHurtTarget` then `LivingEntity.causeExtraKnockback`.
-            let knockback = crate::enchantment::EnchantmentHelper::modify_melee_knockback(
-                &weapon,
-                self.living_entity
-                    .get_attribute_value(&Attributes::ATTACK_KNOCKBACK) as f32,
-            );
+            let knockback =
+                crate::entity::combat::get_attack_knockback(&self.living_entity, &weapon);
             if knockback > 0.0 && target.get_living_entity().is_some() {
                 crate::entity::combat::handle_knockback(
                     caller.get_entity(),

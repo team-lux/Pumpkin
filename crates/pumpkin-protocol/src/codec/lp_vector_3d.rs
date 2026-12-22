@@ -143,13 +143,11 @@ const fn abs_max(a: f64, b: f64) -> f64 {
 }
 
 fn to_long(value: f64) -> i64 {
-    ((value.mul_add(0.5, 0.5) * MAX_15_BIT_VALUE).round() as i64).clamp(0, 32766)
+    (((value * 0.5 + 0.5) * MAX_15_BIT_VALUE).round() as i64).clamp(0, 32766)
 }
 
 fn from_long(quantized: i64, scale: f64) -> f64 {
-    // Reverse: ((v * 0.5 + 0.5) * 32766) -> v
-    let normalized = (quantized as f64 / MAX_15_BIT_VALUE) - 0.5;
-    (normalized / 0.5) * scale
+    ((quantized.min(32766) as f64) * 2.0 / MAX_15_BIT_VALUE - 1.0) * scale
 }
 
 #[cfg(test)]

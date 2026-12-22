@@ -281,17 +281,17 @@ impl SpearItem {
         if effects.knockback && target.get_living_entity().is_some() {
             let attacker = player.get_entity();
             if config.knockback {
-                combat::handle_knockback(attacker, target.as_ref(), 0.8, total_damage);
+                combat::handle_knockback(attacker, target.as_ref(), 0.4, total_damage);
             }
             // Vanilla syncs after the first knockback, so a hit player's own client
             // doesn't get the enchantment knockback.
             combat::sync_hit_player_velocity(target.as_ref(), old_movement);
-            let knockback_level = Self::knockback_level(stack);
-            if config.knockback && knockback_level > 0 {
+            let knockback = combat::get_attack_knockback(&player.living_entity, stack);
+            if config.knockback && knockback > 0.0 {
                 combat::handle_knockback(
                     attacker,
                     target.as_ref(),
-                    f64::from(knockback_level),
+                    f64::from(knockback),
                     total_damage,
                 );
             }
@@ -453,11 +453,10 @@ impl SpearItem {
             );
         let mut affected = effects.knockback || dealt_damage;
         if effects.knockback && target.get_living_entity().is_some() {
-            combat::handle_knockback(attacker, target.as_ref(), 0.8, damage);
-            let knockback = f64::from(Self::knockback_level(stack))
-                + living.get_attribute_value(&Attributes::ATTACK_KNOCKBACK);
+            combat::handle_knockback(attacker, target.as_ref(), 0.4, damage);
+            let knockback = combat::get_attack_knockback(living, stack);
             if knockback > 0.0 {
-                combat::handle_knockback(attacker, target.as_ref(), knockback, damage);
+                combat::handle_knockback(attacker, target.as_ref(), f64::from(knockback), damage);
             }
         }
         if effects.dismount
@@ -593,19 +592,6 @@ impl SpearItem {
                 }
             })
             .sum()
-    }
-
-    fn knockback_level(stack: &ItemStack) -> u32 {
-        stack
-            .get_data_component::<EnchantmentsImpl>()
-            .and_then(|enchantments| {
-                enchantments
-                    .enchantment
-                    .iter()
-                    .find(|(enchantment, _)| **enchantment == Enchantment::KNOCKBACK)
-                    .map(|(_, level)| u32::try_from(*level).unwrap_or(0))
-            })
-            .unwrap_or(0)
     }
 
     fn targets_in_range(

@@ -3352,7 +3352,7 @@ impl Entity {
 
         // This has some vanilla magic
 
-        while x.mul_add(x, z * z) < 1.0E-5 {
+        while x.mul_add(x, z * z) < f64::from(1.0E-5f32) {
             x = (rand::random::<f64>() - rand::random::<f64>()) * 0.01;
 
             z = (rand::random::<f64>() - rand::random::<f64>()) * 0.01;

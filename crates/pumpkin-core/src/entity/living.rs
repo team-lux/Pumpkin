@@ -5942,7 +5942,11 @@ impl LivingEntity {
         let config = &server.advanced_config.pvp;
 
         // Vanilla flashes only for a full hit, not the rest landing within the cooldown
-        if config.hurt_animation && took_full_damage {
+        if config.hurt_animation
+            && took_full_damage
+            && !was_blocked
+            && !damage_type.has_tag(&tag::DamageType::MINECRAFT_NO_KNOCKBACK)
+        {
             let entity_id = self.entity.entity_id;
             let hurt_yaw = source.map_or(0.0, |source| {
                 let src = source.get_entity().pos.load();
@@ -5963,7 +5967,7 @@ impl LivingEntity {
             );
         }
 
-        if took_full_damage {
+        if took_full_damage && !was_blocked {
             world.broadcast_damage_event(
                 &self.entity,
                 i32::from(damage_type.id),
@@ -5986,7 +5990,7 @@ impl LivingEntity {
 
         // Full blocks returned early, so `!blocked || damage > 0` always holds here
         if took_full_damage {
-            if !damage_type.has_tag(&tag::DamageType::MINECRAFT_NO_IMPACT) {
+            if !damage_type.has_tag(&tag::DamageType::MINECRAFT_NO_IMPACT) && !was_blocked {
                 self.entity.mark_hurt();
             }
             // Vanilla knocks back lethal hits too -> `pvp.knockback` turns it off for player hits
@@ -6014,7 +6018,7 @@ impl LivingEntity {
             if took_full_damage {
                 self.play_secondary_hurt_sound(caller, damage_type);
             }
-            self.on_death(damage_type, source, cause);
+            self.on_death_with_sound(damage_type, source, cause, took_full_damage);
         }
 
         if let Some(attacker_player) = cause.or(source).and_then(EntityBase::get_player) {
@@ -6287,22 +6291,19 @@ impl EntityBase for LivingEntity {
         } else if is_alive {
             // Vanilla `aiStep`: tiny leftovers stop before travel
             self.entity.check_zero_velo();
-            // Vanilla server `travel` for a player, which has no input. Unsent knockback
-            // goes out undecayed.
-            if !self.entity.sync_velocity.load(Ordering::SeqCst) {
-                let old_y = self.entity.velocity.load().y;
-                let friction = self.travel(caller);
-                let player = caller.get_player();
-                if let Some(player) = player {
-                    player.tick_push_residual(friction);
-                }
-                // Vanilla `Player.travel` while flying keeps 0.6 of the old vertical speed
-                if player.is_some_and(super::player::Player::is_flying) {
-                    let velo = self.entity.velocity.load();
-                    self.entity
-                        .velocity
-                        .store(Vector3::new(velo.x, old_y * 0.6, velo.z));
-                }
+            // Vanilla server `travel` for a player, which has no input.
+            let old_y = self.entity.velocity.load().y;
+            let friction = self.travel(caller);
+            let player = caller.get_player();
+            if let Some(player) = player {
+                player.tick_push_residual(friction);
+            }
+            // Vanilla `Player.travel` while flying keeps 0.6 of the old vertical speed
+            if player.is_some_and(super::player::Player::is_flying) {
+                let velo = self.entity.velocity.load();
+                self.entity
+                    .velocity
+                    .store(Vector3::new(velo.x, old_y * 0.6, velo.z));
             }
 
             let suffocating = self.entity.apply_effects_from_blocks(caller);

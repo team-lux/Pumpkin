@@ -4,12 +4,14 @@ use crate::data_component_impl::{
     BlocksAttacksImpl, ConsumableImpl, CustomDataImpl, DamageImpl, DamageResistantImpl,
     DataComponentImpl, EnchantmentGlintOverrideImpl, EnchantmentsImpl, IDSet,
     MAX_ENCHANTMENT_LEVEL, MaxDamageImpl, MaxStackSizeImpl, Rarity, RarityImpl, SwingAnimationImpl,
-    ToolImpl, UnbreakableImpl, UseCooldownImpl, get, get_mut, read_data,
+    ToolImpl, TrimImpl, UnbreakableImpl, UseCooldownImpl, get, get_mut, read_data,
 };
 
 use crate::item::Item;
 use crate::recipes::RecipeResultStruct;
 use crate::tag::Taggable;
+use crate::trim_material::TrimMaterial;
+use crate::trim_pattern::TrimPattern;
 use crate::{Block, Enchantment};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
@@ -305,6 +307,25 @@ impl ItemStack {
             *c = None;
         } else {
             self.patch.push((to_remove_id, None));
+        }
+    }
+
+    /// Sets the `minecraft:trim` material and pattern from generated registry entries.
+    pub fn set_trim(&mut self, material: TrimMaterial, pattern: TrimPattern) {
+        self.patch.retain(|(id, _)| *id != DataComponent::Trim);
+        self.set_data_component(TrimImpl::new(material, pattern));
+    }
+
+    /// Clears `minecraft:trim`, negating a default from the item if one exists.
+    pub fn clear_trim(&mut self) {
+        self.patch.retain(|(id, _)| *id != DataComponent::Trim);
+        if self
+            .item
+            .components
+            .iter()
+            .any(|(id, _)| *id == DataComponent::Trim)
+        {
+            self.patch.push((DataComponent::Trim, None));
         }
     }
 

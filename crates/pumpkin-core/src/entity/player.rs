@@ -8653,7 +8653,7 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
-        let window_type = {
+        let (window_type, storage_dirty) = {
             let mut handler = current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8662,11 +8662,20 @@ impl Player {
             }
             let wt = handler.window_type();
             handler.on_closed(self);
-            wt
+            let dirty = handler
+                .as_any_mut()
+                .downcast_mut::<crate::plugin::api::gui::PluginScreenHandler>()
+                .is_some_and(|gui| std::mem::take(&mut gui.storage_dirty));
+            (wt, dirty)
         };
 
         let world = self.living_entity.entity.world.load();
         let server = world.server.upgrade();
+        if storage_dirty && let Some(server) = &server {
+            server
+                .player_data_storage
+                .save_storage_on_close(server, self);
+        }
         if let Some(server) = server
             && let Some(player_arc) = world.get_player_by_uuid(self.gameprofile.id)
         {

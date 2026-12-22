@@ -42,6 +42,7 @@ impl Drop for PlayerSession<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Snapshot {
     uuid: Uuid,
     sequence: u64,
@@ -246,6 +247,31 @@ impl ServerPlayerData {
                 debug!("Periodic player data save completed");
             });
         }
+    }
+
+    pub(crate) fn save_storage_on_close(&self, server: &Server, player: &Player) {
+        if !self.persists(player) {
+            return;
+        }
+        let Some(snapshot) = self.snapshot(player, false) else {
+            return;
+        };
+        let storage = self.storage.clone();
+        server.runtime.spawn_blocking(move || {
+            let uuid = snapshot.uuid;
+            match snapshot.clone().save(&storage) {
+                Ok(()) => return,
+                Err(PlayerDataError::DirectorySync(err)) => {
+                    error!("Storage close published for {uuid} but directory sync failed: {err}");
+                    return;
+                }
+                Err(err) => error!("Storage close failed for {uuid}, retrying once: {err}"),
+            }
+            // Reuse the original sequence so a newer save or login supersedes this retry.
+            if let Err(err) = snapshot.save(&storage) {
+                error!("Storage close retry failed for {uuid}: {err}");
+            }
+        });
     }
 
     /// Saves all players' data immediately.
@@ -542,8 +568,21 @@ impl ServerPlayerData {
                 }
             }
         }
-        let Some(mut snapshot) = self.snapshot(player, false) else {
-            return Ok(false);
+        // Main slots, plugin slots and the storage cursor share one snapshot lock.
+        // Offhand is serialized separately and throws publish a world item.
+        let deferred = keys.is_empty()
+            && match &request {
+                Transfer::Single(_, _, SlotMove::Cursor(action)) => action.throw.is_none(),
+                Transfer::Single(_, index, _) => usize::from(*index) < PlayerInventory::MAIN_SIZE,
+                Transfer::Spread(_) => true,
+            };
+        let snapshot = if deferred {
+            None
+        } else {
+            let Some(snapshot) = self.snapshot(player, false) else {
+                return Ok(false);
+            };
+            Some(snapshot)
         };
         let deadline = Instant::now() + Duration::from_millis(3);
         let Some(current) = acquire(&player.current_screen_handler, deadline) else {
@@ -626,23 +665,30 @@ impl ServerPlayerData {
                       extra: Option<&pumpkin_nbt::tag::NbtTag>,
                       shared: Vec<NbtCompound>,
                       offhand: Option<&ItemStack>| {
-            // Older queued saves are fenced by the writer sequence. A newer
-            // reservation may already have captured the pre-transfer inventory.
+            // Main inventory is write-locked through commit. A newer reservation
+            // either cancels this durable transfer or reads the completed change.
+            let Some(server) = player.world().server.upgrade() else {
+                return false;
+            };
+            if server.is_stopping() {
+                return false;
+            }
             {
                 let queue = self.queue();
                 if player.client.closed()
                     || (cloning && player.gamemode.load() != pumpkin_util::GameMode::Creative)
                     || player.living_entity.health.load() <= 0.0
-                    || queue
-                        .writers
-                        .get(&snapshot.uuid)
-                        .is_none_or(|(_, reserved)| *reserved != snapshot.sequence)
+                    || snapshot.as_ref().is_some_and(|s| {
+                        queue
+                            .writers
+                            .get(&s.uuid)
+                            .is_none_or(|(_, reserved)| *reserved != s.sequence)
+                    })
                 {
                     return false;
                 }
             }
-            let server = cloning.then(|| player.world().server.upgrade()).flatten();
-            let rules = server.as_ref().map(|server| server.deny_rules_read());
+            let rules = cloning.then(|| server.deny_rules_read());
             if cloning
                 && rules.as_ref().is_none_or(|rules| {
                     rules.java_action_denied(
@@ -654,6 +700,9 @@ impl ServerPlayerData {
             {
                 return false;
             }
+            let Some(mut snapshot) = snapshot else {
+                return shared.is_empty() && offhand.is_none();
+            };
             if !PlayerInventory::update_main_snapshot(&mut snapshot.data, main, extra, offhand) {
                 return false;
             }
@@ -733,6 +782,11 @@ impl ServerPlayerData {
             drop(cursor);
             gui.storage_cursor = carrying;
             gui.send_content_updates();
+        } else {
+            drop(cursor);
+        }
+        if moved && deferred {
+            gui.storage_dirty = true;
         }
         outcome.map(|()| moved)
     }

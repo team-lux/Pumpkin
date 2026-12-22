@@ -145,6 +145,7 @@ impl Inventory for PluginInventory {
 pub struct PluginScreenHandler {
     prediction: Option<std::time::Instant>,
     pub(crate) storage_cursor: bool,
+    pub(crate) storage_dirty: bool,
     pub(crate) closed: bool,
     pub inventory: Arc<PluginInventory>,
     behaviour: ScreenHandlerBehaviour,
@@ -319,6 +320,7 @@ impl PluginScreenHandler {
         let mut handler = Self {
             prediction: None,
             storage_cursor: false,
+            storage_dirty: false,
             closed: false,
             inventory: inventory.clone(),
             behaviour,

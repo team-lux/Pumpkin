@@ -1,9 +1,8 @@
 use super::{PlayerDataError as Error, PlayerDataStorage};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf, sync::RwLockReadGuard};
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub(super) type SlotIndex = HashMap<String, BTreeSet<u32>>;
@@ -13,12 +12,26 @@ const JOURNAL: &str = "shared-transfer.pending";
 pub(super) enum Recovery {
     Unknown,
     Player(Uuid),
+    Buffered {
+        player: Uuid,
+        prefix: String,
+        slots: BTreeMap<u32, NbtCompound>,
+    },
     Clean,
 }
 
 impl Recovery {
     fn unrelated(&self, player: Option<Uuid>) -> bool {
-        matches!((self, player), (Self::Player(owner), Some(id)) if *owner != id)
+        matches!((self, player), (Self::Player(owner) | Self::Buffered { player: owner, .. }, Some(id)) if *owner != id)
+    }
+
+    fn slot(&self, key: SharedSlot<'_>) -> Result<Option<&NbtCompound>, Error> {
+        if let Self::Buffered { prefix, slots, .. } = self
+            && key.prefix()? == *prefix
+        {
+            return Ok(slots.get(&key.slot));
+        }
+        Ok(None)
     }
 }
 
@@ -110,7 +123,10 @@ impl PlayerDataStorage {
     ) -> Result<RwLockReadGuard<'_, Recovery>, Error> {
         loop {
             let guard = self.recovery_pending.read().map_err(|_| invalid())?;
-            if matches!(*guard, Recovery::Clean) || guard.unrelated(player) {
+            if matches!(*guard, Recovery::Clean)
+                || guard.unrelated(player)
+                || (player.is_none() && matches!(*guard, Recovery::Buffered { .. }))
+            {
                 return Ok(guard);
             }
             drop(guard);
@@ -129,12 +145,15 @@ impl PlayerDataStorage {
             if let Some(record) = Self::read_data(&self.data_path.join(JOURNAL))? {
                 let owner = Uuid::parse_str(record.get_string("Player").ok_or_else(invalid)?)
                     .map_err(|_| invalid())?;
-                if matches!(pending, Recovery::Player(id) if *id != owner) {
+                if matches!(pending, Recovery::Player(id) | Recovery::Buffered {player: id, ..} if *id != owner)
+                {
                     *pending = Recovery::Unknown;
                     return Err(invalid());
                 }
                 *pending = Recovery::Player(owner);
-                self.apply(&record, None).map_err(io::Error::other)?;
+                self.apply(&record).map_err(io::Error::other)?;
+            } else if matches!(pending, Recovery::Buffered { .. }) {
+                return Err(invalid());
             } else if self.data_path.try_exists()? {
                 self.sync_directory()?;
             }
@@ -143,26 +162,15 @@ impl PlayerDataStorage {
         Ok(())
     }
 
-    fn apply(
-        &self,
-        record: &NbtCompound,
-        prepared: Option<(NamedTempFile, Vec<NamedTempFile>)>,
-    ) -> Result<(), Error> {
+    fn apply(&self, record: &NbtCompound) -> Result<(), Error> {
         let uuid = Uuid::parse_str(record.get_string("Player").ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
         let entries = decode_entries(record, self)?;
         let player = record.get_compound("Data").ok_or_else(invalid)?;
-        let (player_file, slot_files) = if let Some(files) = prepared {
-            files
-        } else {
-            let mut slot_files = Vec::with_capacity(entries.len());
-            for (_, slot, _) in &entries {
-                slot_files.push(self.stage((*slot).clone())?);
-            }
-            (self.stage(player.clone())?, slot_files)
-        };
-        if slot_files.len() != entries.len() {
-            return Err(invalid());
+        let player_file = self.stage(player.clone())?;
+        let mut slot_files = Vec::with_capacity(entries.len());
+        for (_, slot, _) in &entries {
+            slot_files.push(self.stage((*slot).clone())?);
         }
         self.sync_directory()?;
         // All replacements share the journal directory. Keep the durable
@@ -193,7 +201,18 @@ impl PlayerDataStorage {
         if !self.save_enabled {
             return Err(invalid());
         }
-        let _guard = self.ready(None)?;
+        let guard = self.ready(None)?;
+        self.read_slot(&guard, key)
+    }
+
+    fn read_slot(
+        &self,
+        guard: &Recovery,
+        key: SharedSlot<'_>,
+    ) -> Result<Option<NbtCompound>, Error> {
+        if let Some(slot) = guard.slot(key)? {
+            return Ok(Some(slot.clone()));
+        }
         let data = Self::read_data(&key.path(self)?)?;
         if let Some(slot) = &data {
             revision(slot)?;
@@ -211,7 +230,7 @@ impl PlayerDataStorage {
         if !self.save_enabled || width == 0 {
             return Err(invalid());
         }
-        let _guard = self.ready(None)?;
+        let guard = self.ready(None)?;
         let mut cache = self.shared_index.lock().map_err(|_| invalid())?;
         if cache.is_none() {
             let mut index = SlotIndex::new();
@@ -230,6 +249,20 @@ impl PlayerDataStorage {
             *cache = Some(index);
         }
         let prefix = key.prefix()?;
+        if let Recovery::Buffered {
+            prefix: active,
+            slots,
+            ..
+        } = &*guard
+            && active == &prefix
+        {
+            cache
+                .as_mut()
+                .ok_or_else(invalid)?
+                .entry(prefix.clone())
+                .or_default()
+                .extend(slots.keys().copied());
+        }
         let Some(slots) = cache.as_mut().and_then(|index| index.get_mut(&prefix)) else {
             return Ok((0, None));
         };
@@ -242,8 +275,9 @@ impl PlayerDataStorage {
             if last == Some(first) {
                 continue;
             }
-            let data =
-                Self::read_data(&SharedSlot { slot, ..key }.path(self)?)?.ok_or_else(invalid)?;
+            let data = self
+                .read_slot(&guard, SharedSlot { slot, ..key })?
+                .ok_or_else(invalid)?;
             revision(&data)?;
             if data.get("Item").is_none() {
                 empty.push(slot);
@@ -284,29 +318,56 @@ impl PlayerDataStorage {
             }
             key.path(self)?;
         }
-        let legacy = updates.len() == 1;
-        let player_file = self.stage(player.clone())?;
-        let mut paths = Vec::with_capacity(updates.len());
-        let mut expecteds = Vec::with_capacity(updates.len());
-        let mut slot_files = Vec::with_capacity(updates.len());
-        let mut entries = Vec::with_capacity(updates.len());
+        let prefix = updates[0].0.prefix()?;
+        let mut pending = self.recovery_pending.write().map_err(|_| invalid())?;
+        // Keep the existing replay format: one player, one vault, at most 54 cells.
+        let mut slots = match &*pending {
+            Recovery::Buffered {
+                player,
+                prefix: active,
+                slots,
+            } if *player == uuid
+                && *active == prefix
+                && slots.len()
+                    + seen
+                        .iter()
+                        .filter(|slot| !slots.contains_key(*slot))
+                        .count()
+                    <= 54 =>
+            {
+                slots.clone()
+            }
+            _ => {
+                self.recover(&mut pending)?;
+                BTreeMap::new()
+            }
+        };
         for (key, expected, mut slot) in updates {
-            // Stage privately before serializing publication; only matching revisions may install.
+            let current = self
+                .read_slot(&pending, key)?
+                .as_ref()
+                .map(revision)
+                .transpose()?
+                .unwrap_or(0);
+            if current != expected {
+                return Ok(false);
+            }
             slot.put_long("Revision", expected.checked_add(1).ok_or_else(invalid)?);
-            paths.push(key.path(self)?);
-            expecteds.push(expected);
-            slot_files.push(self.stage(slot.clone())?);
+            slots.insert(key.slot, slot);
+        }
+        let mut entries = Vec::with_capacity(slots.len());
+        for (&number, slot) in &slots {
             let mut entry = NbtCompound::new();
-            entry.put_string("Owner", key.owner.to_owned());
-            entry.put_long("Storage", key.storage.cast_signed());
-            entry.put_int("Slot", key.slot.cast_signed());
-            entry.put_compound("Shared", slot);
+            entry.put_string("Owner", owner.to_owned());
+            entry.put_long("Storage", storage.cast_signed());
+            entry.put_int("Slot", number.cast_signed());
+            entry.put_compound("Shared", slot.clone());
             entries.push(entry);
         }
         let mut record = NbtCompound::new();
         record.put_string("Player", uuid.to_string());
         record.put_compound("Data", player);
-        if legacy {
+        if entries.len() == 1 {
             record
                 .child_tags
                 .extend(entries.pop().ok_or_else(invalid)?.child_tags);
@@ -321,25 +382,20 @@ impl PlayerDataStorage {
         if Self::read_data(staged.path())?.as_ref() != Some(&record) {
             return Err(invalid());
         }
-        let mut pending = self.recovery_pending.write().map_err(|_| invalid())?;
-        self.recover(&mut pending)?;
-        for (path, expected) in paths.iter().zip(&expecteds) {
-            let current = Self::read_data(path)?
-                .as_ref()
-                .map(revision)
-                .transpose()?
-                .unwrap_or(0);
-            if current != *expected {
-                return Ok(false);
-            }
+        let path = self.data_path.join(JOURNAL);
+        if matches!(*pending, Recovery::Buffered { .. }) {
+            staged.persist(path).map_err(|e| e.error)?;
+        } else {
+            staged.persist_noclobber(path).map_err(|e| e.error)?;
         }
-        staged
-            .persist_noclobber(self.data_path.join(JOURNAL))
-            .map_err(|e| e.error)?;
         *pending = Recovery::Player(uuid);
-        self.apply(&record, Some((player_file, slot_files)))
-            .map_err(|e| Error::Published(Box::new(e)))?;
-        *pending = Recovery::Clean;
+        self.sync_directory()
+            .map_err(|e| Error::Published(Box::new(e.into())))?;
+        *pending = Recovery::Buffered {
+            player: uuid,
+            prefix,
+            slots,
+        };
         Ok(true)
     }
 

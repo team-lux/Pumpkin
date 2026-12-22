@@ -570,7 +570,8 @@ impl ServerPlayerData {
         }
         // Main slots, plugin slots and the storage cursor share one snapshot lock.
         // Offhand is serialized separately and throws publish a world item.
-        let deferred = keys.is_empty()
+        let shared_transfer = !keys.is_empty();
+        let deferred = !shared_transfer
             && match &request {
                 Transfer::Single(_, _, SlotMove::Cursor(action)) => action.throw.is_none(),
                 Transfer::Single(_, index, _) => usize::from(*index) < PlayerInventory::MAIN_SIZE,
@@ -785,7 +786,7 @@ impl ServerPlayerData {
         } else {
             drop(cursor);
         }
-        if moved && deferred {
+        if moved && (deferred || shared_transfer) {
             gui.storage_dirty = true;
         }
         outcome.map(|()| moved)

@@ -271,7 +271,14 @@ impl EntityEquipmentGuard<'_> {
     /// of every occupied slot.
     #[must_use]
     pub fn take_all(&mut self) -> HashMap<EquipmentSlot, ItemStack> {
-        self.state.take_all()
+        let policy = self.state.armor_trim_policy().copied();
+        let mut taken = self.state.take_all();
+        if let Some(policy) = policy {
+            for (slot, stack) in &mut taken {
+                *stack = clean_outgoing_trim(&policy, slot, stack);
+            }
+        }
+        taken
     }
 
     /// Clears all equipped items, bumping every occupied slot's mutation

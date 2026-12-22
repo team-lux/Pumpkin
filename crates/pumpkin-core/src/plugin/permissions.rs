@@ -87,6 +87,10 @@ pub const MANAGEMENT_PLAYER_NOTICES_RECEIVE: &str = "management.player-notices.r
 /// Allows receiving host-captured console output through a mailbox.
 pub const MANAGEMENT_CONSOLE_OUTPUT_RECEIVE: &str = "management.console-output.receive";
 
+/// Allows submitting console commands, which run as the server console, through
+/// the opt-in console command admission interface.
+pub const MANAGEMENT_CONSOLE_COMMAND_SUBMIT: &str = "management.console-command.submit";
+
 /// Returns whether a permission is optional and requires explicit allowlisting.
 #[must_use]
 pub fn is_optional_permission(permission: &str) -> bool {
@@ -97,6 +101,7 @@ pub fn is_optional_permission(permission: &str) -> bool {
             | MANAGEMENT_COMMANDS_RECEIVE
             | MANAGEMENT_PLAYER_NOTICES_RECEIVE
             | MANAGEMENT_CONSOLE_OUTPUT_RECEIVE
+            | MANAGEMENT_CONSOLE_COMMAND_SUBMIT
     )
 }
 
@@ -193,6 +198,9 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
         MANAGEMENT_CONSOLE_OUTPUT_RECEIVE => {
             Some("Allows receiving host-captured console output through a mailbox.")
         }
+        MANAGEMENT_CONSOLE_COMMAND_SUBMIT => Some(
+            "Allows submitting commands that run as the server console through the opt-in console command admission interface.",
+        ),
         p if p.starts_with(SYS_ENV_PREFIX) => {
             Some("Allows the plugin to read specific environment variables.")
         }

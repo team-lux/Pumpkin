@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 
 pub mod api;
 pub mod cache;
+pub mod console_admission;
 mod deny_rules;
 mod entity_spawn_deny_rules;
 pub mod loader;
@@ -643,6 +644,7 @@ struct LoadedPlugin {
     context: Arc<Context>,
     path: PathBuf,
     mailbox: Option<SyncMutex<mailbox::Mailbox>>,
+    console_admission: Arc<console_admission::ConsoleCommandAdmission>,
 }
 
 /// Error types for plugin management
@@ -1116,6 +1118,9 @@ impl PluginManager {
                     context: context.clone(),
                     path,
                     mailbox: None,
+                    console_admission: Arc::new(
+                        console_admission::ConsoleCommandAdmission::default(),
+                    ),
                 });
                 states.insert(metadata.name.clone(), PluginState::Loading);
                 Ok(())
@@ -1236,6 +1241,7 @@ impl PluginManager {
                             .map(|p| {
                                 p.unloading = true;
                                 p.mailbox = None;
+                                p.console_admission.close();
                             })
                             .is_some();
                         if held {

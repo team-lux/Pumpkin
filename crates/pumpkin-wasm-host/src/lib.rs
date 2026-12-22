@@ -41,6 +41,8 @@ pub mod boss_bar;
 pub mod commands;
 pub mod common;
 pub mod concurrent_store;
+pub mod console_command_admission;
+mod console_command_admission_bindings;
 pub mod context;
 pub mod core_slime;
 pub mod damage_admission;
@@ -1156,9 +1158,15 @@ pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<(
         _,
         HasSelf<_>,
     >(linker, |state: &mut PluginHostState| state)?;
-    // Keep the generated native trait but replace Wasm's eager list lifts for this import.
+    console_command_admission_bindings::pumpkin::plugin::console_command_admission::add_to_linker::<
+        _,
+        HasSelf<_>,
+    >(linker, |state: &mut PluginHostState| state)?;
+    // Keep the generated native traits but replace Wasm's eager string/list lifts
+    // with functions that check permission and bounds before copying.
     linker.allow_shadowing(true);
-    let result = ipc::add_post_to_linker(linker);
+    let result = ipc::add_post_to_linker(linker)
+        .and_then(|()| console_command_admission::add_preflight_to_linker(linker));
     linker.allow_shadowing(false);
     result
 }

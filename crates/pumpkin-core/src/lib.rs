@@ -931,13 +931,24 @@ pub(crate) async fn process_console_command(server: &Arc<Server>, command: &str)
 }
 
 pub(crate) async fn process_console_command_locked(server: &Arc<Server>, command: &str) -> bool {
+    if !fire_console_command_event(server, command).await {
+        return false;
+    }
+    dispatch_console_command(server, command);
+    true
+}
+
+/// Fires `ServerCommandEvent` for a console command and returns whether it was not cancelled.
+pub(crate) async fn fire_console_command_event(server: &Arc<Server>, command: &str) -> bool {
     let event = server
         .plugin_manager
         .fire(server, ServerCommandEvent::new(command.to_owned()))
         .await;
-    if event.cancelled {
-        return false;
-    }
+    !event.cancelled
+}
+
+/// Dispatches a console command whose event passed. The caller holds `console_command_lock`.
+pub(crate) fn dispatch_console_command(server: &Arc<Server>, command: &str) {
     server.command_dispatcher.load().handle_command(
         &command::CommandSender::Console.into_source(server),
         command,
@@ -945,7 +956,6 @@ pub(crate) async fn process_console_command_locked(server: &Arc<Server>, command
     #[cfg(target_os = "linux")]
     server.management_hub.publish_local_console_command(command);
     server.publish_plugin_console_command(command);
-    true
 }
 
 fn scrub_address(ip: &str) -> String {

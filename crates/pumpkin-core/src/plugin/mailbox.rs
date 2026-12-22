@@ -199,7 +199,9 @@ impl Context {
     pub fn register_mailbox(&self) -> Result<(), MailboxError> {
         validate_plugin_id(&self.get_metadata().name)?;
         let mut plugins = try_write_plugins(&self.plugin_manager)?;
-        let index = self.mailbox_caller_index(&plugins)?;
+        let index = self
+            .active_caller_index(&plugins)
+            .ok_or(MailboxError::CallerUnavailable)?;
         plugins[index]
             .mailbox
             .get_or_insert_with(|| Mutex::new(Mailbox::default()));
@@ -220,7 +222,9 @@ impl Context {
         }
 
         let plugins = try_read_plugins(&self.plugin_manager)?;
-        let caller = &plugins[self.mailbox_caller_index(&plugins)?];
+        let caller = &plugins[self
+            .active_caller_index(&plugins)
+            .ok_or(MailboxError::CallerUnavailable)?];
         if !caller.is_active {
             return Err(MailboxError::CallerUnavailable);
         }
@@ -243,7 +247,9 @@ impl Context {
     /// Removes the oldest message queued for this active load.
     pub fn poll_mailbox_message(&self) -> Result<Option<MailboxMessage>, MailboxError> {
         let plugins = try_read_plugins(&self.plugin_manager)?;
-        let caller = &plugins[self.mailbox_caller_index(&plugins)?];
+        let caller = &plugins[self
+            .active_caller_index(&plugins)
+            .ok_or(MailboxError::CallerUnavailable)?];
         if !caller.is_active {
             return Err(MailboxError::CallerUnavailable);
         }
@@ -251,14 +257,11 @@ impl Context {
         Ok(try_lock_mailbox(slot)?.pop())
     }
 
-    fn mailbox_caller_index(&self, plugins: &[LoadedPlugin]) -> Result<usize, MailboxError> {
+    pub(super) fn active_caller_index(&self, plugins: &[LoadedPlugin]) -> Option<usize> {
         // A retired store can outlive its load; matching the name would give it the new queue.
-        plugins
-            .iter()
-            .position(|p| {
-                !p.unloading && std::ptr::eq(p.context.as_ref(), self) && !self.is_closed()
-            })
-            .ok_or(MailboxError::CallerUnavailable)
+        plugins.iter().position(|p| {
+            !p.unloading && std::ptr::eq(p.context.as_ref(), self) && !self.is_closed()
+        })
     }
 }
 
@@ -377,7 +380,7 @@ fn try_lock_mailbox(
     }
 }
 
-fn try_read_plugins(
+pub(super) fn try_read_plugins(
     manager: &PluginManager,
 ) -> Result<std::sync::RwLockReadGuard<'_, Vec<LoadedPlugin>>, MailboxError> {
     match manager.plugins.try_read() {

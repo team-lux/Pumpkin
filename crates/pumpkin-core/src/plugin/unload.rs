@@ -346,6 +346,7 @@ impl PluginManager {
                         && load.is_none_or(|token| p.token == token)
                 })
                 .ok_or_else(|| ManagerError::PluginNotFound(name.to_string()))?;
+            plugin.console_admission.close();
             plugin.is_active = false;
             plugin.unloading = true;
             plugin.mailbox = None;

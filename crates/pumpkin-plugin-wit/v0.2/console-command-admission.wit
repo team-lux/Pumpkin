@@ -1,0 +1,208 @@
+package pumpkin:plugin@0.2.1;
+
+/// Host-owned admission for plugin-submitted server console commands.
+///
+/// This is a separate interface from `server` and `command`; the canonical
+/// `plugin` world and its published interfaces are unchanged. A guest that
+/// wants to submit console commands must use an opt-in world that imports this
+/// interface and must be granted the optional
+/// `management.console-command.submit` permission by explicit server
+/// configuration. In this increment the v0.2 host supports the opt-in worlds
+/// for Wasm guests only; native WIT guests stay on the canonical `plugin`
+/// world.
+///
+/// `submit-command` is synchronous and nonblocking: it validates and reserves
+/// a queue slot and a result slot, appends to a host-owned bounded FIFO queue
+/// for the calling plugin load, and returns without invoking a guest callback.
+/// A detached host worker dispatches queued commands in order through the
+/// host's existing console command lock. It fires `ServerCommandEvent` without
+/// holding the admission lock, then rechecks unload and observed stop
+/// cancellation before committing the dispatch boundary under that lock. It
+/// releases the admission lock before invoking a guest callback or the command
+/// dispatcher. The worker only reports whether the host committed dispatch or
+/// cancelled the command; it does not report command success or delivery.
+///
+/// The admission lock synchronizes the unload and dispatch boundary: if unload
+/// closes the load before the worker commits dispatch, the command is
+/// cancelled and never dispatched. Server stop is checked under that lock when
+/// observed, not atomically with concurrent stop-token cancellation: if stop
+/// is observed before commit, the command is cancelled and not dispatched; if
+/// stop is not observed before commit, the command may still dispatch even
+/// though stop begins concurrently. Once dispatch is committed, neither
+/// unload nor stop recalls it, and unload does not wait for an in-flight
+/// dispatch to finish.
+///
+/// Accepted commands run as the server console with console privileges,
+/// including destructive commands such as `stop`. Grant the required
+/// permission only to trusted plugins.
+///
+/// Queue entries, result reservations, and keys belong to one plugin load.
+/// Unloading and an observed server stop clear queued work and results without
+/// replaying them, and a later load starts with an empty queue and no results.
+/// A later `take-result` after server stop observes stop also discards the
+/// load's results instead of returning them. Nothing is persisted or replayed
+/// across a restart or server stop. A completed result is retained until
+/// `take-result` removes it; an untaken result still reserves its key and
+/// counts toward the bounded result set.
+interface console-command-admission {
+    /// The immediate result of `submit-command`.
+    enum submit-result {
+        /// The host reserved the key, queued the trimmed command, and will
+        /// dispatch it if it reaches the dispatch boundary before unload or
+        /// before server stop is observed.
+        accepted,
+        /// The key already has a pending or untaken result for this load. No
+        /// new command was queued.
+        duplicate,
+        /// The bounded command queue or result reservations are full, or the
+        /// host registry or load state was contended. Nothing changed; retry
+        /// later.
+        busy,
+        /// The caller lacks the required permission, has not been granted it,
+        /// or supplied an invalid key or command (including non-UTF-8 bytes).
+        denied,
+        /// The calling plugin load is not active, the server is stopping, or
+        /// the host cannot accept the submission now.
+        unavailable,
+    }
+
+    /// The outcome of one accepted command.
+    ///
+    /// `dispatched` means the worker committed the dispatch boundary after
+    /// `ServerCommandEvent` returned not cancelled and passed the command to
+    /// the host dispatcher. It does not mean the command succeeded, was known,
+    /// or had any effect, and the command may still be running after unload or
+    /// stop begins. `cancelled` means the host did not commit dispatch: the
+    /// event was cancelled, unload closed the load first, or server stop was
+    /// observed before the boundary.
+    enum dispatch-result {
+        dispatched,
+        cancelled,
+    }
+
+    /// Submits one console command for asynchronous dispatch.
+    ///
+    /// `key` and `command` are canonical ABI byte arrays carrying UTF-8. The
+    /// host validates their byte lengths before decoding or copying them.
+    ///
+    /// Returns immediately without dispatching the command, invoking a guest
+    /// callback, or waiting on the console lock. On `accepted`, the host has
+    /// trimmed the command and reserved both a bounded queue entry and a
+    /// bounded result entry under `key` for this plugin load. The key must be
+    /// 1 to 256 valid UTF-8 bytes without control characters. The command must
+    /// be at most 2000 valid UTF-8 bytes without control characters and
+    /// non-empty after trimming. Accepted commands are considered in queue
+    /// order under the existing console command lock and `ServerCommandEvent`,
+    /// and the worker rechecks unload and observed stop cancellation after the
+    /// event before committing dispatch.
+    ///
+    /// A key stays reserved from `accepted` until `take-result` consumes its
+    /// completed result; submitting the same key again while pending or while
+    /// its result remains untaken returns `duplicate`. A full 64-entry pending
+    /// queue or 128-entry result set returns `busy`, and a contending host lock
+    /// returns `busy`, without changing the queue or result set.
+    submit-command: func(key: list<u8>, command: list<u8>) -> submit-result;
+
+    /// Takes the completed dispatch result for UTF-8 `key` bytes, if any, and
+    /// releases its reservation.
+    ///
+    /// The host validates the key byte length before decoding it. Returns
+    /// `none` while the command is pending or not yet dispatched, when the key
+    /// is unknown or invalid, when the caller lacks the required permission,
+    /// when the calling load is not active, or when the server is stopping; a
+    /// call while the server is stopping also discards that load's results.
+    /// A completed result is returned once and removed; the key may be
+    /// submitted again afterward. Results belong to this load, are discarded
+    /// on unload or an observed server stop, and are never persisted or
+    /// replayed.
+    take-result: func(key: list<u8>) -> option<dispatch-result>;
+}
+
+/// Opt-in guest world that keeps the canonical `plugin` world unchanged and
+/// imports the separate console command admission interface.
+///
+/// A guest using this world requires a host that provides
+/// `console-command-admission`; older hosts that only provide `plugin` reject
+/// it. This increment supports the opt-in world for Wasm guests only.
+world plugin-with-console-command-admission {
+    include plugin;
+    import console-command-admission;
+}
+
+/// Opt-in world combining the damage-admission export world with console
+/// command admission.
+world plugin-with-damage-admission-and-console-command-admission {
+    include plugin-with-damage-admission;
+    import console-command-admission;
+}
+
+/// Opt-in world combining the dimension-scoped item-rule worlds with console
+/// command admission.
+world plugin-with-rule-dimension-scope-and-console-command-admission {
+    include plugin-with-rule-dimension-scope;
+    import console-command-admission;
+}
+
+/// Opt-in world combining the damage-admission and dimension-scoped item-rule
+/// worlds with console command admission.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission {
+    include plugin-with-damage-admission-and-rule-dimension-scope;
+    import console-command-admission;
+}
+
+/// Opt-in world combining stored Tab state access with console command
+/// admission.
+world plugin-with-player-tab-state-and-console-command-admission {
+    include plugin-with-player-tab-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining damage admission and stored Tab state access with
+/// console command admission.
+world plugin-with-damage-admission-and-player-tab-state-and-console-command-admission {
+    include plugin-with-damage-admission-and-player-tab-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining dimension-scoped item rules and stored Tab state
+/// access with console command admission.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission {
+    include plugin-with-rule-dimension-scope-and-player-tab-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining damage admission, dimension-scoped item rules, and
+/// stored Tab state access with console command admission.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining stored Tab state and custom-scoreboard access with
+/// console command admission.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission {
+    include plugin-with-player-tab-state-and-player-scoreboard-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining damage admission, stored Tab state, and
+/// custom-scoreboard access with console command admission.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining dimension-scoped item rules, stored Tab state, and
+/// custom-scoreboard access with console command admission.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state;
+    import console-command-admission;
+}
+
+/// Opt-in world combining damage admission, dimension-scoped item rules,
+/// stored Tab state, and custom-scoreboard access with console command
+/// admission.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state;
+    import console-command-admission;
+}

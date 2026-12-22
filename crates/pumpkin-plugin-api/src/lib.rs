@@ -87,6 +87,47 @@ pub mod player_scoreboard_state {
     //! under concurrent scoreboard updates.
     pub use crate::wit::pumpkin::plugin::player_scoreboard_state::has_custom_scoreboard;
 }
+#[cfg(feature = "console-command-admission")]
+pub mod console_command_admission {
+    //! Opt-in submission of server console commands through host admission.
+    //!
+    //! Enable the `console-command-admission` feature and target one of the
+    //! opt-in worlds that imports `console-command-admission`. The canonical
+    //! `plugin` world is unchanged, and native WIT guests stay on the canonical
+    //! world. The host requires the optional
+    //! `management.console-command.submit` permission to be requested and
+    //! explicitly allowed in configuration.
+    //!
+    //! [`submit_command`] is synchronous and nonblocking: it reserves a bounded
+    //! queue entry and result slot for the calling plugin load and returns
+    //! whether the command was accepted, duplicate, busy, denied, or
+    //! unavailable. The host dispatches accepted commands asynchronously through
+    //! its console lock and `ServerCommandEvent`, without calling back into the
+    //! guest during submission. Unload is synchronized with the dispatch
+    //! boundary; server stop is checked when observed. After the event, the host
+    //! cancels the command if unload closed the load or stop was observed before
+    //! dispatch is committed. Once committed, unload or stop does not recall the
+    //! dispatch, which may still run after unload or stop begins. [`take_result`]
+    //! returns a completed [`DispatchResult`] once and removes it;
+    //! [`DispatchResult::Dispatched`] means only that dispatch was committed,
+    //! not that the command succeeded.
+    //!
+    //! Both functions encode their string inputs as UTF-8 bytes for the WIT
+    //! `list<u8>` parameters; invalid or oversized bytes are rejected by the host.
+    pub use crate::host::console_command_admission::{DispatchResult, SubmitResult};
+
+    /// Submits one console command under `key`; both are encoded as UTF-8.
+    #[must_use]
+    pub fn submit_command(key: &str, command: &str) -> SubmitResult {
+        crate::host::console_command_admission::submit_command(key.as_bytes(), command.as_bytes())
+    }
+
+    /// Takes one completed dispatch result for `key`, encoded as UTF-8.
+    #[must_use]
+    pub fn take_result(key: &str) -> Option<DispatchResult> {
+        crate::host::console_command_admission::take_result(key.as_bytes())
+    }
+}
 pub mod recipe;
 pub mod remove_on_interaction_rules;
 #[cfg(feature = "rule-dimension-scope")]
@@ -133,28 +174,32 @@ pub mod wit {
     #[cfg(all(
         not(feature = "damage-admission"),
         not(feature = "rule-dimension-scope"),
-        not(feature = "player-tab-state")
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin");
 
     #[cfg(all(
         feature = "damage-admission",
         not(feature = "rule-dimension-scope"),
-        not(feature = "player-tab-state")
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-damage-admission");
 
     #[cfg(all(
         not(feature = "damage-admission"),
         feature = "rule-dimension-scope",
-        not(feature = "player-tab-state")
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-rule-dimension-scope");
 
     #[cfg(all(
         feature = "damage-admission",
         feature = "rule-dimension-scope",
-        not(feature = "player-tab-state")
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-damage-admission-and-rule-dimension-scope");
 
@@ -162,7 +207,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
-        not(feature = "player-scoreboard-state")
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-player-tab-state");
 
@@ -170,7 +216,8 @@ pub mod wit {
         feature = "damage-admission",
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
-        not(feature = "player-scoreboard-state")
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-damage-admission-and-player-tab-state");
 
@@ -178,7 +225,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
-        not(feature = "player-scoreboard-state")
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-rule-dimension-scope-and-player-tab-state");
 
@@ -186,7 +234,8 @@ pub mod wit {
         feature = "damage-admission",
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
-        not(feature = "player-scoreboard-state")
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state");
 
@@ -194,7 +243,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
-        feature = "player-scoreboard-state"
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission")
     ))]
     generate_world!("plugin-with-player-tab-state-and-player-scoreboard-state");
 
@@ -202,7 +252,8 @@ pub mod wit {
         feature = "damage-admission",
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
-        feature = "player-scoreboard-state"
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state"
@@ -212,7 +263,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
-        feature = "player-scoreboard-state"
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission")
     ))]
     generate_world!(
         "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state"
@@ -222,10 +274,131 @@ pub mod wit {
         feature = "damage-admission",
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
-        feature = "player-scoreboard-state"
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!("plugin-with-console-command-admission");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!("plugin-with-damage-admission-and-console-command-admission");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!("plugin-with-rule-dimension-scope-and-console-command-admission");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!("plugin-with-player-tab-state-and-console-command-admission");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-player-tab-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
     );
 }
 

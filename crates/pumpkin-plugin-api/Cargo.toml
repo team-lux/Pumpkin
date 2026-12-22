@@ -20,6 +20,11 @@ player-tab-state = []
 # that also import the stored Tab state getters. Requires `player-tab-state` and
 # a host providing both interfaces; this increment supports Wasm guests only.
 player-scoreboard-state = ["player-tab-state"]
+# Adds the separate console command admission interface and opt-in worlds.
+# Console-command guests require a host providing `console-command-admission`
+# and the optional `management.console-command.submit` permission; this
+# increment supports Wasm guests only.
+console-command-admission = []
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

@@ -38,6 +38,8 @@ pub mod args;
 mod bindings;
 pub mod block_entity;
 pub mod boss_bar;
+pub mod chat_decoration;
+mod chat_decoration_bindings;
 pub mod commands;
 pub mod common;
 pub mod concurrent_store;
@@ -1162,11 +1164,16 @@ pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<(
         _,
         HasSelf<_>,
     >(linker, |state: &mut PluginHostState| state)?;
+    chat_decoration_bindings::pumpkin::plugin::chat_decoration::add_to_linker::<_, HasSelf<_>>(
+        linker,
+        |state: &mut PluginHostState| state,
+    )?;
     // Keep the generated native traits but replace Wasm's eager string/list lifts
     // with functions that check permission and bounds before copying.
     linker.allow_shadowing(true);
     let result = ipc::add_post_to_linker(linker)
-        .and_then(|()| console_command_admission::add_preflight_to_linker(linker));
+        .and_then(|()| console_command_admission::add_preflight_to_linker(linker))
+        .and_then(|()| chat_decoration::add_preflight_to_linker(linker));
     linker.allow_shadowing(false);
     result
 }

@@ -120,6 +120,7 @@ impl JavaClient {
                     return;
                 }
                 info!("<chat> {}: {}", gameprofile.name, event.message);
+                let chat_decoration = format_event.chat_decoration().cloned();
                 let decorated_message = format_event.format;
 
                 if server.basic_config.allow_chat_reports {
@@ -142,11 +143,20 @@ impl JavaClient {
                             &gameprofile.name,
                             outgoing.signed_content(),
                         );
-                        server.publish_plugin_global_chat(
-                            gameprofile.id,
-                            &gameprofile.name,
-                            outgoing.signed_content(),
-                        );
+                        if let Some(decoration) = chat_decoration.as_ref() {
+                            server.publish_plugin_global_chat_with_decoration(
+                                gameprofile.id,
+                                &gameprofile.name,
+                                outgoing.signed_content(),
+                                decoration,
+                            );
+                        } else {
+                            server.publish_plugin_global_chat(
+                                gameprofile.id,
+                                &gameprofile.name,
+                                outgoing.signed_content(),
+                            );
+                        }
                     }
                 }
             }

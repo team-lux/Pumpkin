@@ -77,6 +77,12 @@ pub const MANAGEMENT_NATION_CHAT_PUBLISH: &str = "management.nation-chat.publish
 /// Allows receiving host-published Java global chat notifications through a mailbox.
 pub const MANAGEMENT_GLOBAL_CHAT_RECEIVE: &str = "management.global-chat.receive";
 
+/// Allows receiving v2 global chat notifications carrying optional plain prefix and suffix text.
+pub const MANAGEMENT_GLOBAL_CHAT_RECEIVE_V2: &str = "management.global-chat.receive.v2";
+
+/// Allows attaching optional plain prefix and suffix text to an AsyncPlayerChatEvent for v2 global chat.
+pub const MANAGEMENT_GLOBAL_CHAT_DECORATE: &str = "management.global-chat.decorate";
+
 /// Allows receiving host-published dispatched command notifications, including
 /// arguments, through a mailbox.
 pub const MANAGEMENT_COMMANDS_RECEIVE: &str = "management.commands.receive";
@@ -98,6 +104,8 @@ pub fn is_optional_permission(permission: &str) -> bool {
         permission,
         MANAGEMENT_NATION_CHAT_PUBLISH
             | MANAGEMENT_GLOBAL_CHAT_RECEIVE
+            | MANAGEMENT_GLOBAL_CHAT_RECEIVE_V2
+            | MANAGEMENT_GLOBAL_CHAT_DECORATE
             | MANAGEMENT_COMMANDS_RECEIVE
             | MANAGEMENT_PLAYER_NOTICES_RECEIVE
             | MANAGEMENT_CONSOLE_OUTPUT_RECEIVE
@@ -188,6 +196,12 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
         ),
         MANAGEMENT_GLOBAL_CHAT_RECEIVE => Some(
             "Allows receiving host-published Java global chat notifications through a mailbox.",
+        ),
+        MANAGEMENT_GLOBAL_CHAT_RECEIVE_V2 => Some(
+            "Allows receiving v2 global chat notifications carrying optional plain prefix and suffix text through a mailbox.",
+        ),
+        MANAGEMENT_GLOBAL_CHAT_DECORATE => Some(
+            "Allows attaching optional plain prefix and suffix text to an AsyncPlayerChatEvent for v2 global chat.",
         ),
         MANAGEMENT_COMMANDS_RECEIVE => Some(
             "Allows receiving host-published dispatched command notifications, including arguments, through a mailbox.",

@@ -128,6 +128,48 @@ pub mod console_command_admission {
         crate::host::console_command_admission::take_result(key.as_bytes())
     }
 }
+#[cfg(feature = "chat-decoration")]
+pub mod chat_decoration {
+    //! Opt-in attachment of plain prefix and suffix text to a live chat event.
+    //!
+    //! Enable the `chat-decoration` feature and target one of the opt-in
+    //! worlds that imports `chat-decoration`. The canonical `plugin` world,
+    //! its published interfaces, and the native WIT ABI are unchanged. The
+    //! host requires the optional `management.global-chat.decorate` permission
+    //! to be requested and explicitly allowed in configuration.
+    //!
+    //! [`set_async_player_chat_decoration`] writes to exactly the supplied live
+    //! `AsyncPlayerChatEvent` during a blocking handler. Passing `None` for
+    //! both sides clears the decoration. Each supplied side is encoded as
+    //! UTF-8 bytes for the WIT `list<u8>` parameters and must be nonempty, at
+    //! most 128 UTF-8 bytes, and contain no control characters or `§`. The
+    //! decoration is invalidated if a later handler changes the event format.
+    pub use crate::host::chat_decoration::ChatDecorationError;
+
+    /// Attaches optional plain prefix and suffix text to `event`.
+    ///
+    /// This targets exactly the live event resource; it is not a callback or
+    /// per-player hint. Call it after writing the event format, or expect a
+    /// later format change to invalidate the decoration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChatDecorationError::Denied`] without the optional permission,
+    /// [`ChatDecorationError::Invalid`] for empty, non-UTF-8, oversized, or
+    /// control-bearing text, and [`ChatDecorationError::Unavailable`] when the
+    /// event is not a mutable `AsyncPlayerChatEvent`.
+    pub fn set_async_player_chat_decoration(
+        event: &crate::Event,
+        prefix: Option<&str>,
+        suffix: Option<&str>,
+    ) -> Result<(), ChatDecorationError> {
+        crate::host::chat_decoration::set_async_player_chat_decoration(
+            event,
+            prefix.map(str::as_bytes),
+            suffix.map(str::as_bytes),
+        )
+    }
+}
 pub mod recipe;
 pub mod remove_on_interaction_rules;
 #[cfg(feature = "rule-dimension-scope")]
@@ -175,7 +217,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         not(feature = "rule-dimension-scope"),
         not(feature = "player-tab-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin");
 
@@ -183,7 +226,8 @@ pub mod wit {
         feature = "damage-admission",
         not(feature = "rule-dimension-scope"),
         not(feature = "player-tab-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-damage-admission");
 
@@ -191,7 +235,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         feature = "rule-dimension-scope",
         not(feature = "player-tab-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-rule-dimension-scope");
 
@@ -199,7 +244,8 @@ pub mod wit {
         feature = "damage-admission",
         feature = "rule-dimension-scope",
         not(feature = "player-tab-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-damage-admission-and-rule-dimension-scope");
 
@@ -208,7 +254,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-player-tab-state");
 
@@ -217,7 +264,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-damage-admission-and-player-tab-state");
 
@@ -226,7 +274,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-rule-dimension-scope-and-player-tab-state");
 
@@ -235,7 +284,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state");
 
@@ -244,7 +294,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-player-tab-state-and-player-scoreboard-state");
 
@@ -253,7 +304,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state"
@@ -264,7 +316,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state"
@@ -275,7 +328,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        not(feature = "console-command-admission")
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state"
@@ -285,7 +339,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         not(feature = "rule-dimension-scope"),
         not(feature = "player-tab-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-console-command-admission");
 
@@ -293,7 +348,8 @@ pub mod wit {
         feature = "damage-admission",
         not(feature = "rule-dimension-scope"),
         not(feature = "player-tab-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-damage-admission-and-console-command-admission");
 
@@ -301,7 +357,8 @@ pub mod wit {
         not(feature = "damage-admission"),
         feature = "rule-dimension-scope",
         not(feature = "player-tab-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-rule-dimension-scope-and-console-command-admission");
 
@@ -309,7 +366,8 @@ pub mod wit {
         feature = "damage-admission",
         feature = "rule-dimension-scope",
         not(feature = "player-tab-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission"
@@ -320,7 +378,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!("plugin-with-player-tab-state-and-console-command-admission");
 
@@ -329,7 +388,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-player-tab-state-and-console-command-admission"
@@ -340,7 +400,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission"
@@ -351,7 +412,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         not(feature = "player-scoreboard-state"),
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission"
@@ -362,7 +424,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
@@ -373,7 +436,8 @@ pub mod wit {
         not(feature = "rule-dimension-scope"),
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
@@ -384,7 +448,8 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
@@ -395,10 +460,273 @@ pub mod wit {
         feature = "rule-dimension-scope",
         feature = "player-tab-state",
         feature = "player-scoreboard-state",
-        feature = "console-command-admission"
+        feature = "console-command-admission",
+        not(feature = "chat-decoration")
     ))]
     generate_world!(
         "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-chat-decoration");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-damage-admission-and-chat-decoration");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-rule-dimension-scope-and-chat-decoration");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-damage-admission-and-rule-dimension-scope-and-chat-decoration");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-player-tab-state-and-chat-decoration");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-damage-admission-and-player-tab-state-and-chat-decoration");
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-rule-dimension-scope-and-player-tab-state-and-chat-decoration");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-player-tab-state-and-player-scoreboard-state-and-chat-decoration");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        not(feature = "console-command-admission"),
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!("plugin-with-console-command-admission-and-chat-decoration");
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        not(feature = "player-tab-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-player-tab-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-player-tab-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        not(feature = "player-scoreboard-state"),
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        not(feature = "rule-dimension-scope"),
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        not(feature = "damage-admission"),
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration"
+    );
+
+    #[cfg(all(
+        feature = "damage-admission",
+        feature = "rule-dimension-scope",
+        feature = "player-tab-state",
+        feature = "player-scoreboard-state",
+        feature = "console-command-admission",
+        feature = "chat-decoration"
+    ))]
+    generate_world!(
+        "plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration"
     );
 }
 

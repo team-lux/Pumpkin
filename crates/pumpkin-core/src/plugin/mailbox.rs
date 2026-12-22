@@ -274,7 +274,32 @@ impl PluginManager {
         permission: &str,
         message: &[u8],
     ) -> usize {
-        self.publish_host_message(plugins_config, permission, message, HostQueueKind::Notice)
+        self.publish_host_message(
+            plugins_config,
+            permission,
+            message,
+            HostQueueKind::Notice,
+            None,
+        )
+    }
+
+    /// Enqueues a host-originated notification, using `alternate_message` for recipients
+    /// explicitly granted both `permission` and `alternate_permission`.
+    pub(crate) fn publish_host_mailbox_message_alternate(
+        &self,
+        plugins_config: &PluginsConfig,
+        permission: &str,
+        alternate_permission: &str,
+        message: &[u8],
+        alternate_message: Option<&[u8]>,
+    ) -> usize {
+        self.publish_host_message(
+            plugins_config,
+            permission,
+            message,
+            HostQueueKind::Notice,
+            alternate_message.map(|alternate| (alternate_permission, alternate)),
+        )
     }
 
     /// Enqueues captured console output on the separate host console subqueue.
@@ -284,7 +309,13 @@ impl PluginManager {
         permission: &str,
         message: &[u8],
     ) -> usize {
-        self.publish_host_message(plugins_config, permission, message, HostQueueKind::Console)
+        self.publish_host_message(
+            plugins_config,
+            permission,
+            message,
+            HostQueueKind::Console,
+            None,
+        )
     }
 
     /// Returns whether any active, opted-in plugin would accept a host mailbox post.
@@ -313,9 +344,14 @@ impl PluginManager {
         permission: &str,
         message: &[u8],
         kind: HostQueueKind,
+        alternate: Option<(&str, &[u8])>,
     ) -> usize {
         if !permissions::is_optional_permission(permission)
             || message.len() > MAX_HOST_MESSAGE_BYTES
+            || alternate.is_some_and(|(alternate_permission, alternate_message)| {
+                !permissions::is_optional_permission(alternate_permission)
+                    || alternate_message.len() > MAX_HOST_MESSAGE_BYTES
+            })
         {
             return 0;
         }
@@ -331,6 +367,18 @@ impl PluginManager {
             let Some(slot) = plugin.mailbox.as_ref() else {
                 continue;
             };
+            let payload = match alternate {
+                Some((alternate_permission, alternate_message))
+                    if permissions::optional_permission_granted(
+                        plugins_config,
+                        &plugin.metadata,
+                        alternate_permission,
+                    ) =>
+                {
+                    alternate_message
+                }
+                _ => message,
+            };
             let mut mailbox = match slot.try_lock() {
                 Ok(mailbox) => mailbox,
                 Err(TryLockError::WouldBlock) => {
@@ -342,11 +390,11 @@ impl PluginManager {
             let push_result = match kind {
                 HostQueueKind::Notice => mailbox.push_host(MailboxMessage {
                     sender: HOST_SENDER.to_owned(),
-                    message: message.to_vec(),
+                    message: payload.to_vec(),
                 }),
                 HostQueueKind::Console => mailbox.push_host_console(MailboxMessage {
                     sender: HOST_SENDER.to_owned(),
-                    message: message.to_vec(),
+                    message: payload.to_vec(),
                 }),
             };
             match push_result {

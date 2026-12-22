@@ -1262,7 +1262,7 @@ impl ToFromWasmEvent for AsyncPlayerChatEvent {
     fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
         let returned = Self::from_wasm_event(data, state);
         self.cancelled = returned.cancelled;
-        self.format = returned.format;
+        self.set_format(returned.format);
     }
 
     fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {

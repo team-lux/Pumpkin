@@ -5,12 +5,19 @@
 //! and no trailing newline. The exact version 1 contract is:
 //!
 //! - `{"v":1,"op":"global_chat","id":"<uuid>","name":"<name>","message":"<message>"}`
+//! - `{"v":2,"op":"global_chat","id":"<uuid>","name":"<name>","message":"<message>","prefix":"<prefix>","suffix":"<suffix>"}`
 //! - `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<name>","command":"<command>"}`
 //! - `{"v":1,"op":"command_dispatched","source":"console","command":"<command>"}`
 //! - `{"v":1,"op":"player_join","id":"<uuid>","name":"<name>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_leave","id":"<uuid>","name":"<name>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_death","id":"<uuid>","name":"<name>","message":"<death message>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_advancement","id":"<uuid>","name":"<name>","advancement_id":"<advancement id>","title":"<title>","icon":"<item id>","timestamp_ms":<u64>}`
+//!
+//! Version 2 `global_chat` is sent instead to recipients granted both
+//! `management.global-chat.receive` and `management.global-chat.receive.v2`
+//! when a provider attached at least one valid prefix or suffix to that event.
+//! Its `prefix` and `suffix` fields are optional and omitted when absent; all
+//! other eligible recipients keep the exact version 1 envelope.
 //!
 //! `timestamp_ms` is the checked UTC Unix-epoch millisecond time when the notice
 //! is published. It is wall-clock time, not a shared monotonic clock; consumers
@@ -31,11 +38,16 @@ use uuid::Uuid;
 
 use crate::{
     net::java::play::ChatError,
-    plugin::{mailbox::MAX_HOST_MESSAGE_BYTES, permissions},
+    plugin::{
+        events::player::async_player_chat::{ChatDecoration, is_valid_chat_decoration_text},
+        mailbox::MAX_HOST_MESSAGE_BYTES,
+        permissions,
+    },
     server::Server,
 };
 
 const HOST_NOTIFICATION_VERSION: u8 = 1;
+const HOST_NOTIFICATION_V2_VERSION: u8 = 2;
 pub(super) const MAX_PLAYER_NAME_BYTES: usize = 256;
 // Used by the Linux-only local event stream and the notification unit tests.
 #[cfg(any(target_os = "linux", test))]
@@ -61,6 +73,19 @@ struct GlobalChatEnvelope<'a> {
     id: Uuid,
     name: &'a str,
     message: &'a str,
+}
+
+#[derive(Serialize)]
+struct GlobalChatV2Envelope<'a> {
+    v: u8,
+    op: &'static str,
+    id: Uuid,
+    name: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suffix: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -161,6 +186,36 @@ fn encode_global_chat(id: Uuid, name: &str, message: &str) -> Option<Vec<u8>> {
         id,
         name,
         message,
+    })
+}
+
+fn encode_global_chat_v2(
+    id: Uuid,
+    name: &str,
+    message: &str,
+    decoration: &ChatDecoration,
+) -> Option<Vec<u8>> {
+    if !is_valid_player_name(name) || !is_valid_chat_body(message) {
+        return None;
+    }
+    let prefix = decoration.prefix();
+    let suffix = decoration.suffix();
+    if prefix.is_none() && suffix.is_none() {
+        return None;
+    }
+    if prefix.is_some_and(|text| !is_valid_chat_decoration_text(text))
+        || suffix.is_some_and(|text| !is_valid_chat_decoration_text(text))
+    {
+        return None;
+    }
+    bounded(&GlobalChatV2Envelope {
+        v: HOST_NOTIFICATION_V2_VERSION,
+        op: OP_GLOBAL_CHAT,
+        id,
+        name,
+        message,
+        prefix,
+        suffix,
     })
 }
 
@@ -309,6 +364,26 @@ impl Server {
             &self.advanced_config.plugins,
             permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE,
             &payload,
+        );
+    }
+
+    pub(crate) fn publish_plugin_global_chat_with_decoration(
+        &self,
+        id: Uuid,
+        name: &str,
+        message: &str,
+        decoration: &ChatDecoration,
+    ) {
+        let Some(payload) = encode_global_chat(id, name, message) else {
+            return;
+        };
+        let v2_payload = encode_global_chat_v2(id, name, message, decoration);
+        self.plugin_manager.publish_host_mailbox_message_alternate(
+            &self.advanced_config.plugins,
+            permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE,
+            permissions::MANAGEMENT_GLOBAL_CHAT_RECEIVE_V2,
+            &payload,
+            v2_payload.as_deref(),
         );
     }
 

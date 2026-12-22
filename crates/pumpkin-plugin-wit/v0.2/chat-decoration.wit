@@ -1,0 +1,204 @@
+package pumpkin:plugin@0.2.1;
+
+/// Host-side attachment of optional plain prefix and suffix text to a live
+/// `AsyncPlayerChatEvent` for the host's v2 `global_chat` mailbox notification.
+///
+/// This is a separate interface from `event`; the canonical `plugin` world,
+/// its published interfaces, and the native WIT ABI are unchanged. A guest that
+/// wants to attach decoration must use an opt-in world that imports this
+/// interface and must be granted the optional
+/// `management.global-chat.decorate` permission by explicit server
+/// configuration. This increment supports the opt-in worlds for Wasm guests
+/// only; native WIT guests stay on the canonical `plugin` world.
+///
+/// The decoration belongs to exactly one live `AsyncPlayerChatEvent` resource
+/// passed by the handler. It is stored on that event only, is never cached by
+/// player or matched against message text, and is invalidated if a later
+/// handler changes the event format. The host does not add a callback, extra
+/// plugin await, or per-player hint. A v2 `global_chat` mailbox notification
+/// is offered only on the existing confirmed ordinary Java public chat path
+/// and only to recipients explicitly granted both `management.global-chat.receive`
+/// and `management.global-chat.receive.v2`; all other recipients keep the exact
+/// version 1 envelope. No extra notification is published.
+interface chat-decoration {
+    use event.{event};
+
+    /// Why attaching a decoration was rejected.
+    enum chat-decoration-error {
+        /// The calling plugin lacks the optional
+        /// `management.global-chat.decorate` permission.
+        denied,
+        /// A supplied prefix or suffix is empty, not valid UTF-8, longer than
+        /// 128 UTF-8 bytes, or contains a control character or `§`.
+        invalid,
+        /// The resource is not a live mutable `AsyncPlayerChatEvent` owned by
+        /// the current blocking handler.
+        unavailable,
+    }
+
+    /// Attaches optional plain prefix and suffix text to the live
+    /// `AsyncPlayerChatEvent` currently being handled.
+    ///
+    /// Only a blocking handler's mutable `AsyncPlayerChatEvent` is accepted;
+    /// notification handlers and other event kinds return `unavailable`.
+    /// `none` leaves that side absent; passing `none` for both sides clears
+    /// the decoration. Each supplied side is encoded as UTF-8 bytes in a
+    /// `list<u8>` so the host checks permission and byte length before
+    /// decoding or copying the bytes. A supplied side must be nonempty, at
+    /// most 128 UTF-8 bytes, and contain no control characters or `§`.
+    ///
+    /// Call this after writing the event format, or expect a subsequent
+    /// format writeback that changes the format to invalidate the decoration.
+    /// The attached text is literal untrusted data; it is never parsed as
+    /// MiniMessage and is not derived from the formatted component or matched
+    /// against the message body.
+    set-async-player-chat-decoration: func(
+        event: borrow<event>,
+        prefix: option<list<u8>>,
+        suffix: option<list<u8>>,
+    ) -> result<_, chat-decoration-error>;
+}
+
+/// Opt-in Wasm guest world that keeps the canonical `plugin` world unchanged and imports the separate chat decoration interface.
+world plugin-with-chat-decoration {
+    include plugin;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-chat-decoration {
+    include plugin-with-damage-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope` and imports the separate chat decoration interface.
+world plugin-with-rule-dimension-scope-and-chat-decoration {
+    include plugin-with-rule-dimension-scope;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-chat-decoration {
+    include plugin-with-damage-admission-and-rule-dimension-scope;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state` and imports the separate chat decoration interface.
+world plugin-with-player-tab-state-and-chat-decoration {
+    include plugin-with-player-tab-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-player-tab-state-and-chat-decoration {
+    include plugin-with-damage-admission-and-player-tab-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state` and imports the separate chat decoration interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-chat-decoration {
+    include plugin-with-rule-dimension-scope-and-player-tab-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-chat-decoration {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-player-scoreboard-state` and imports the separate chat decoration interface.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-chat-decoration {
+    include plugin-with-player-tab-state-and-player-scoreboard-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state` and imports the separate chat decoration interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-chat-decoration {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-console-command-admission-and-chat-decoration {
+    include plugin-with-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-console-command-admission-and-chat-decoration {
+    include plugin-with-damage-admission-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-rule-dimension-scope-and-console-command-admission-and-chat-decoration {
+    include plugin-with-rule-dimension-scope-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission-and-chat-decoration {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-player-tab-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-player-tab-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-player-tab-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-damage-admission-and-player-tab-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-damage-admission-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    import chat-decoration;
+}
+
+/// Opt-in Wasm guest world that includes `plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission` and imports the separate chat decoration interface.
+world plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission-and-chat-decoration {
+    include plugin-with-damage-admission-and-rule-dimension-scope-and-player-tab-state-and-player-scoreboard-state-and-console-command-admission;
+    import chat-decoration;
+}

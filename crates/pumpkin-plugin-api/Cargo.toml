@@ -25,6 +25,11 @@ player-scoreboard-state = ["player-tab-state"]
 # and the optional `management.console-command.submit` permission; this
 # increment supports Wasm guests only.
 console-command-admission = []
+# Adds the separate chat decoration interface and opt-in worlds.
+# Chat-decoration guests require a host providing `chat-decoration` and the
+# optional `management.global-chat.decorate` permission; this increment
+# supports Wasm guests only.
+chat-decoration = []
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

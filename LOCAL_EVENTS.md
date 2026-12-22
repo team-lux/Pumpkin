@@ -199,14 +199,28 @@ the current player roster as unknown.
 
 Independently of this local event socket, the cross-platform host can enqueue
 public-chat, dispatched-command, player event, and console output notifications
-into an opted-in plugin's existing mailbox without invoking the plugin. Four
+into an opted-in plugin's existing mailbox without invoking the plugin. Five
 optional permissions gate receipt and never prompt for confirmation:
 
 - `management.global-chat.receive` gates `global_chat` notifications.
+- `management.global-chat.receive.v2` additionally selects the version 2
+  `global_chat` envelope for recipients that also hold the base permission.
 - `management.commands.receive` gates `command_dispatched` notifications.
 - `management.player-notices.receive` gates `player_join`, `player_leave`,
   `player_death`, and `player_advancement` notifications.
 - `management.console-output.receive` gates `console_output` notifications.
+
+A sixth optional permission, `management.global-chat.decorate`, gates the
+separate opt-in Wasm `chat-decoration` interface. A guest using an opt-in world
+that imports it can attach optional plain prefix and suffix text to the live
+`AsyncPlayerChatEvent` resource it is currently handling. The decoration is
+stored on exactly that event, is never cached by player or matched against the
+message, and is invalidated when a later handler changes the event format. The
+host adds no plugin callback or extra await. Supplying neither side clears the
+decoration; a supplied side is UTF-8 bytes, nonempty, at most 128 UTF-8 bytes,
+and contains no control characters or `§`. The canonical `plugin` world, its
+published interfaces, and the native WIT ABI are unchanged; native WIT guests
+stay on the canonical world.
 
 A permission is granted only when the plugin requests it in its metadata and
 the server configuration explicitly allowlists it for that plugin or globally.
@@ -228,7 +242,22 @@ are not part of this contract. Every text field is untrusted literal text.
   with no plugin-specified audience and an unchanged sender. `message` is the
   plain chat body and satisfies the Java plain-text checks (at most 256 UTF-16
   code units, no `§`, ASCII control characters, or DEL). Bedrock chat, nation
-  chat, and `/nc` lines are excluded.
+  chat, and `/nc` lines are excluded. Recipients with both
+  `management.global-chat.receive` and `management.global-chat.receive.v2`
+  receive instead the version 2 envelope below when a provider attached at
+  least one valid prefix or suffix to the event; every other eligible recipient
+  receives the exact version 1 envelope above. Each recipient receives one
+  notification, never both. If the version 2 envelope cannot be encoded within
+  the payload bound, eligible recipients fall back to the version 1 envelope.
+- Global chat version 2:
+  `{"v":2,"op":"global_chat","id":"<uuid>","name":"<player name>","message":"<message>","prefix":"<prefix>","suffix":"<suffix>"}`
+  `prefix` and `suffix` are optional fields omitted when absent, and at least
+  one is present. They are the plain text attached to that event by a provider
+  holding `management.global-chat.decorate`; they are untrusted literal text,
+  never parsed as MiniMessage, never derived from the formatted component, and
+  never matched against the message body. Each is nonempty, at most 128 UTF-8
+  bytes, and contains no control characters or `§`. The fields keep the same
+  `id`, `name`, and `message` values and publication conditions as version 1.
 - Player command:
   `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<player name>","command":"<command>"}`
   Published after `PlayerCommandPreprocessEvent` passes without cancellation
@@ -343,7 +372,10 @@ bytes, and contain no control characters. `message`, `advancement_id`, `title`,
 and optional `icon` must be nonempty and contain no control characters or `§`,
 limited to 512, 256, 128, and 256 UTF-8 bytes respectively. A notice that cannot
 meet these bounds or fit the 2,047-byte payload limit is dropped without
-affecting gameplay. The fields are untrusted literal text.
+affecting gameplay. The fields are untrusted literal text. For version 2 global
+chat, `prefix` and `suffix` are each limited to 128 UTF-8 bytes with no control
+characters or `§`; those bounds keep the largest escaping case within the
+2,047-byte payload limit.
 
 For command notifications, `command` is the full text handed to the dispatcher
 including arguments (for player commands, after `PlayerCommandPreprocessEvent`

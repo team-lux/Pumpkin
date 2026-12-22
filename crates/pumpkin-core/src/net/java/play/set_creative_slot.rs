@@ -1,6 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::item::potion::PotionContents;
+use pumpkin_inventory::screen_handler::player_screen_equipment_slot;
 
 impl JavaClient {
     pub fn handle_set_creative_slot(
@@ -61,20 +62,48 @@ impl JavaClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            let is_armor_equipped = player_screen_handler
-                .get_slot(packet.slot as usize)
-                .get_stack()
-                .are_equal(&item_stack);
-            if !is_armor_equipped {
-                player.sync_screen_slot_equipment(packet.slot as usize, &item_stack);
+            let screen_slot = packet.slot as usize;
+            let equipment_slot = player_screen_equipment_slot(screen_slot);
+            let previous_stack = player_screen_handler.get_slot(screen_slot).get_stack();
+            let mut stored_stack = item_stack.clone();
+            let mut equipment_transitioned = false;
+            if let Some(equipment_slot) = equipment_slot
+                .as_ref()
+                .filter(|_| (5..=8).contains(&screen_slot))
+            {
+                let equipment = &player.living_entity.entity_equipment;
+                let mut equipment = equipment.lock_ignore_poison();
+                let snapshot = equipment.snapshot_slot(equipment_slot);
+                let Some(transition) =
+                    equipment.transition_armor_slot_if_unchanged(&snapshot, &item_stack)
+                else {
+                    drop(equipment);
+                    drop(player_screen_handler);
+                    player.sync_inventory_to_client();
+                    return Ok(());
+                };
+                stored_stack = transition.stored;
+                equipment_transitioned = true;
             }
 
-            player_screen_handler
-                .get_slot(packet.slot as usize)
-                .set_stack(item_stack.clone());
-            player_screen_handler.set_received_stack(packet.slot as usize, item_stack);
+            if !previous_stack.are_equal(&stored_stack) {
+                let equipment_stack = match (equipment_slot.as_ref(), equipment_transitioned) {
+                    (Some(equipment_slot), true) => {
+                        let equipment = player.living_entity.entity_equipment.lock_ignore_poison();
+                        equipment.get(equipment_slot)
+                    }
+                    _ => item_stack.clone(),
+                };
+                player.sync_screen_slot_equipment(screen_slot, &equipment_stack);
+            }
+
+            if !equipment_transitioned {
+                player_screen_handler
+                    .get_slot(screen_slot)
+                    .set_stack(stored_stack.clone());
+            }
+            player_screen_handler.set_received_stack(screen_slot, item_stack.clone());
             player_screen_handler.send_content_updates();
-            drop(player_screen_handler);
         } else if is_negative && is_legal {
             // Item drop
             player.drop_item(item_stack);

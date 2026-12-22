@@ -8,6 +8,7 @@
 //! - `{"v":1,"op":"command_dispatched","source":"player","id":"<uuid>","name":"<name>","command":"<command>"}`
 //! - `{"v":1,"op":"command_dispatched","source":"console","command":"<command>"}`
 //! - `{"v":1,"op":"player_join","id":"<uuid>","name":"<name>","timestamp_ms":<u64>}`
+//! - `{"v":1,"op":"player_leave","id":"<uuid>","name":"<name>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_death","id":"<uuid>","name":"<name>","message":"<death message>","timestamp_ms":<u64>}`
 //! - `{"v":1,"op":"player_advancement","id":"<uuid>","name":"<name>","advancement_id":"<advancement id>","title":"<title>","icon":"<item id>","timestamp_ms":<u64>}`
 //!
@@ -49,6 +50,7 @@ const COMMAND_TRUNCATED_SUFFIX: &str = " [truncated]";
 const OP_GLOBAL_CHAT: &str = "global_chat";
 const OP_COMMAND_DISPATCHED: &str = "command_dispatched";
 const OP_PLAYER_JOIN: &str = "player_join";
+const OP_PLAYER_LEAVE: &str = "player_leave";
 const OP_PLAYER_DEATH: &str = "player_death";
 const OP_PLAYER_ADVANCEMENT: &str = "player_advancement";
 
@@ -62,7 +64,7 @@ struct GlobalChatEnvelope<'a> {
 }
 
 #[derive(Serialize)]
-struct PlayerJoinEnvelope<'a> {
+struct PlayerPresenceEnvelope<'a> {
     v: u8,
     op: &'static str,
     id: Uuid,
@@ -162,17 +164,30 @@ fn encode_global_chat(id: Uuid, name: &str, message: &str) -> Option<Vec<u8>> {
     })
 }
 
-fn encode_player_join(id: Uuid, name: &str, timestamp_ms: u64) -> Option<Vec<u8>> {
+fn encode_player_presence(
+    op: &'static str,
+    id: Uuid,
+    name: &str,
+    timestamp_ms: u64,
+) -> Option<Vec<u8>> {
     if !is_valid_player_name(name) {
         return None;
     }
-    bounded(&PlayerJoinEnvelope {
+    bounded(&PlayerPresenceEnvelope {
         v: HOST_NOTIFICATION_VERSION,
-        op: OP_PLAYER_JOIN,
+        op,
         id,
         name,
         timestamp_ms,
     })
+}
+
+fn encode_player_join(id: Uuid, name: &str, timestamp_ms: u64) -> Option<Vec<u8>> {
+    encode_player_presence(OP_PLAYER_JOIN, id, name, timestamp_ms)
+}
+
+fn encode_player_leave(id: Uuid, name: &str, timestamp_ms: u64) -> Option<Vec<u8>> {
+    encode_player_presence(OP_PLAYER_LEAVE, id, name, timestamp_ms)
 }
 
 fn encode_player_death(id: Uuid, name: &str, message: &str, timestamp_ms: u64) -> Option<Vec<u8>> {
@@ -297,6 +312,14 @@ impl Server {
         );
     }
 
+    fn publish_plugin_player_notice(&self, payload: &[u8]) {
+        self.plugin_manager.publish_host_mailbox_message(
+            &self.advanced_config.plugins,
+            permissions::MANAGEMENT_PLAYER_NOTICES_RECEIVE,
+            payload,
+        );
+    }
+
     pub(crate) fn publish_plugin_player_join(&self, id: Uuid, name: &str) {
         let Some(timestamp_ms) = current_epoch_ms() else {
             return;
@@ -304,11 +327,17 @@ impl Server {
         let Some(payload) = encode_player_join(id, name, timestamp_ms) else {
             return;
         };
-        self.plugin_manager.publish_host_mailbox_message(
-            &self.advanced_config.plugins,
-            permissions::MANAGEMENT_PLAYER_NOTICES_RECEIVE,
-            &payload,
-        );
+        self.publish_plugin_player_notice(&payload);
+    }
+
+    pub(crate) fn publish_plugin_player_leave(&self, id: Uuid, name: &str) {
+        let Some(timestamp_ms) = current_epoch_ms() else {
+            return;
+        };
+        let Some(payload) = encode_player_leave(id, name, timestamp_ms) else {
+            return;
+        };
+        self.publish_plugin_player_notice(&payload);
     }
 
     pub(crate) fn publish_plugin_player_death(&self, id: Uuid, name: &str, message: &str) {

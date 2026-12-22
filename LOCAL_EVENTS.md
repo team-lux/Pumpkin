@@ -204,8 +204,8 @@ optional permissions gate receipt and never prompt for confirmation:
 
 - `management.global-chat.receive` gates `global_chat` notifications.
 - `management.commands.receive` gates `command_dispatched` notifications.
-- `management.player-notices.receive` gates `player_join`, `player_death`,
-  and `player_advancement` notifications.
+- `management.player-notices.receive` gates `player_join`, `player_leave`,
+  `player_death`, and `player_advancement` notifications.
 - `management.console-output.receive` gates `console_output` notifications.
 
 A permission is granted only when the plugin requests it in its metadata and
@@ -250,6 +250,27 @@ are not part of this contract. Every text field is untrusted literal text.
   must tolerate clock steps; a clock before the epoch or an out-of-range value
   drops the notice. The existing local management
   `minecraft:notification/players/joined` event and its earlier timing are
+  unchanged. No plugin event handler is added or called by this notice.
+- Player leave:
+  `{"v":1,"op":"player_leave","id":"<uuid canonical>","name":"<player name>","timestamp_ms":<u64>}`
+  Published after the awaited `PlayerLeaveEvent` handlers finish and the event
+  was not cancelled, after the leave broadcast and log line, only on the
+  actual-leave path through `World::remove_player` with event firing. A
+  cancelled `PlayerLeaveEvent` suppresses it. Dimension changes,
+  cross-dimension respawns, and credits-entry transfers do not publish this
+  notice. A rare concurrent disconnect that finds the player detached between
+  worlds during a transfer can miss this notice because no leave event runs for
+  that detached path. The notice is published at most once per leave; later
+  removal calls after the player has been detached do not publish again. `id`
+  and `name` are the leaving player's game profile UUID and name, matching
+  `player_join`. `timestamp_ms` uses the same checked UTC Unix-epoch millisecond
+  meaning as `player_join`: it is wall-clock time rather than a shared monotonic
+  clock, so consumers coalescing a window must tolerate clock steps, and a clock
+  before the epoch or an out-of-range value drops the notice. Only these
+  identity and time fields are published; the leave message, kick or disconnect
+  reason, address, and player data are not included. The existing shutdown kick
+  and leave handling and the local management
+  `minecraft:notification/players/left` event and its earlier timing are
   unchanged. No plugin event handler is added or called by this notice.
 - Player death:
   `{"v":1,"op":"player_death","id":"<uuid>","name":"<player name>","message":"<death message>","timestamp_ms":<u64>}`
@@ -365,8 +386,8 @@ Pending host notifications and captured console output are discarded when the
 recipient unloads; unloading another plugin leaves them queued. All three queues
 are drained in enqueue order by `poll-message`, so ordering is FIFO per
 recipient mailbox only; there is no total order across concurrent players,
-chat versus commands, joins, deaths, advancements, console output, or this
-local event stream.
+chat versus commands, joins, leaves, deaths, advancements, console output, or
+this local event stream.
 
 ## Plugin configuration folder
 

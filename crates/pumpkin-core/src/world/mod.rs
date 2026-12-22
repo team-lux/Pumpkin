@@ -6729,6 +6729,10 @@ impl World {
                             recipient.send_system_message(&event.leave_message);
                         }
                         info!("{}", event.leave_message.to_pretty_console());
+                        server.publish_plugin_player_leave(
+                            player.gameprofile.id,
+                            &player.gameprofile.name,
+                        );
                     }
                 }
             }

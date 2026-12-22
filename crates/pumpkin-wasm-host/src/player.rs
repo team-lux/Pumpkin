@@ -4325,6 +4325,22 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             &packet,
             pumpkin_data::packet::CURRENT_MC_VERSION,
         ) {
+            if let pumpkin::plugin::java_packets::ClientboundPacket::CSetPassengers(data) = &packet
+                && accessor.with(|mut host| host.get().name.as_deref() == Some("lux-style"))
+            {
+                // This packet replaces all riders. Serialize the nonblocking enqueue
+                // with real mounts, not just the guest's earlier passenger snapshot.
+                let Some(sender) = player.world().get_player_by_id(data.entity_id) else {
+                    return Ok(());
+                };
+                let Ok(riders) = sender.living_entity.entity.passengers.try_lock() else {
+                    return Ok(());
+                };
+                if riders.is_empty() {
+                    client.try_enqueue_packet_data(bytes);
+                }
+                return Ok(());
+            }
             client.try_enqueue_packet_data(bytes);
         } else if let pumpkin::plugin::java_packets::ClientboundPacket::CWaypoint(data) = &packet
             && let Some(bytes) = crate::player_waypoint::serialize_waypoint_packet(

@@ -3596,6 +3596,8 @@ impl Player {
     pub fn send_hurt_velocity(&self) {
         let entity = self.get_entity();
         let Some(velocity) = self.fire_velocity_event(entity.velocity.load()) else {
+            entity.velocity.store(entity.movement.load());
+            entity.velocity_dirty.store(true, Ordering::SeqCst);
             return;
         };
         entity.velocity.store(velocity);

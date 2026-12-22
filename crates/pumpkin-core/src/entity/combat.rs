@@ -275,6 +275,7 @@ pub fn sync_hit_player_velocity(victim: &dyn EntityBase, old_movement: Vector3<f
     if let Some(direct_player) = victim.get_player() {
         // Paper fires PlayerVelocityEvent with the movement captured before the hit.
         let Some(event_velocity) = direct_player.fire_velocity_event(old_movement) else {
+            entity.velocity.store(old_movement);
             return;
         };
         if event_velocity != old_movement {

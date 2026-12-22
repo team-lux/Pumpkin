@@ -5990,7 +5990,7 @@ impl LivingEntity {
 
         // Full blocks returned early, so `!blocked || damage > 0` always holds here
         if took_full_damage {
-            if !damage_type.has_tag(&tag::DamageType::MINECRAFT_NO_IMPACT) && !was_blocked {
+            if !damage_type.has_tag(&tag::DamageType::MINECRAFT_NO_IMPACT) {
                 self.entity.mark_hurt();
             }
             // Vanilla knocks back lethal hits too -> `pvp.knockback` turns it off for player hits

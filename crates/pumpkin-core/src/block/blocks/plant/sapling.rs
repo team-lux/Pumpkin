@@ -48,6 +48,9 @@ impl SaplingBlock {
         if OakSaplingLikeProperties::handles_block_id(block.id) {
             let mut props = OakSaplingLikeProperties::from_state_id(state_id);
             if props.stage == 0 {
+                let Some(_permit) = world.acquire_break_permit(pos) else {
+                    return;
+                };
                 props.stage = 1;
                 world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
                 return;

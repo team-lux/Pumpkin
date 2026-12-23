@@ -27,9 +27,9 @@ use crate::world::World;
 pub struct WorldGenerationCache {
     world: Arc<World>,
     center: ProtoChunk,
-    pending: Vec<(BlockPos, BlockStateId)>,
+    pending: Vec<(BlockPos, BlockStateId, BlockFlags)>,
     overlay: FxHashMap<BlockPos, BlockStateId>,
-    block_entities: Vec<NbtCompound>,
+    block_entities: Vec<(BlockPos, NbtCompound)>,
 }
 
 impl WorldGenerationCache {
@@ -69,19 +69,36 @@ impl WorldGenerationCache {
             })
     }
 
-    pub fn apply(self) {
+    pub(crate) fn stage_block(&mut self, pos: BlockPos, state: BlockStateId, flags: BlockFlags) {
+        self.overlay.insert(pos, state);
+        self.pending.push((pos, state, flags));
+    }
+
+    pub fn apply(self) -> bool {
+        // Reserve the entire footprint before the first write, including sapling removal.
+        let world = self.world.clone();
+        let positions = self
+            .overlay
+            .keys()
+            .chain(self.block_entities.iter().map(|(pos, _)| pos));
+        let Some(_permits) = positions
+            .map(|pos| world.acquire_break_permit(pos))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
         self.apply_while(|| true);
+        true
     }
 
     pub(super) fn apply_while(self, current: impl Fn() -> bool) {
-        for (pos, state_id) in self.pending {
+        for (pos, state_id, flags) in self.pending {
             if !current() {
                 return;
             }
-            self.world
-                .set_block_state(&pos, state_id, BlockFlags::NOTIFY_ALL);
+            self.world.set_block_state(&pos, state_id, flags);
         }
-        for nbt in self.block_entities {
+        for (_, nbt) in self.block_entities {
             if !current() {
                 return;
             }
@@ -158,16 +175,14 @@ impl GenerationCache for WorldGenerationCache {
     }
 
     fn set_block_state(&mut self, pos: &Vector3<i32>, block_state: &BlockState) {
-        let position = BlockPos(*pos);
-        self.overlay.insert(position, block_state.id);
-        self.pending.push((position, block_state.id));
+        self.stage_block(BlockPos(*pos), block_state.id, BlockFlags::NOTIFY_ALL);
     }
 
     fn add_block_entity(&mut self, pos: &Vector3<i32>, mut nbt: NbtCompound) {
         nbt.put_int("x", pos.x);
         nbt.put_int("y", pos.y);
         nbt.put_int("z", pos.z);
-        self.block_entities.push(nbt);
+        self.block_entities.push((BlockPos(*pos), nbt));
     }
 
     fn top_motion_blocking_block_height_exclusive(&self, x: i32, z: i32) -> i32 {

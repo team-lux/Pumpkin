@@ -184,27 +184,11 @@ impl TreeGrower {
         None
     }
 
-    fn remove_saplings(world: &Arc<World>, saplings: &[(BlockPos, BlockStateId)]) {
-        for (pos, state_id) in saplings {
-            let new_state = if state_id.is_waterlogged() {
-                Block::WATER.default_state.id
-            } else {
-                Block::AIR.default_state.id
-            };
-            world.set_block_state(pos, new_state, BlockFlags::NOTIFY_LISTENERS);
-        }
-    }
-
-    fn reset_saplings(world: &Arc<World>, saplings: &[(BlockPos, BlockStateId)]) {
-        for (pos, state_id) in saplings {
-            world.set_block_state(pos, *state_id, BlockFlags::NOTIFY_LISTENERS);
-        }
-    }
-
     fn place(
         world: &Arc<World>,
         key: FeatureKey,
         pos: BlockPos,
+        saplings: &[(BlockPos, BlockStateId)],
         random: &mut RandomGenerator,
     ) -> bool {
         let Some(ConfiguredFeature::Tree(tree)) = CONFIGURED_FEATURES.get(&key) else {
@@ -215,11 +199,15 @@ impl TreeGrower {
             return false;
         };
         let mut cache = WorldGenerationCache::new(world.clone(), &pos);
-        if !tree.generate(&**portal, &mut cache, random, pos) {
-            return false;
+        for &(sapling, state) in saplings {
+            let replacement = if state.is_waterlogged() {
+                Block::WATER.default_state.id
+            } else {
+                Block::AIR.default_state.id
+            };
+            cache.stage_block(sapling, replacement, BlockFlags::NOTIFY_LISTENERS);
         }
-        cache.apply();
-        true
+        tree.generate(&**portal, &mut cache, random, pos) && cache.apply()
     }
 
     #[must_use]
@@ -268,13 +256,8 @@ impl TreeGrower {
         if let Some(mega) = Self::pick(self.mega_trees, random)
             && let Some(two_by_two) = Self::find_two_by_two(world, block, pos)
         {
-            Self::remove_saplings(world, &two_by_two.saplings);
             let origin = pos.offset(Vector3::new(two_by_two.offset_x, 0, two_by_two.offset_z));
-            if Self::place(world, mega, origin, random) {
-                return true;
-            }
-            Self::reset_saplings(world, &two_by_two.saplings);
-            return false;
+            return Self::place(world, mega, origin, &two_by_two.saplings, random);
         }
 
         let has_flowers = Self::has_flowers(world, pos);
@@ -286,12 +269,6 @@ impl TreeGrower {
         let Some(key) = Self::pick(list, random) else {
             return false;
         };
-        let sapling = [(*pos, state_id)];
-        Self::remove_saplings(world, &sapling);
-        if Self::place(world, key, *pos, random) {
-            return true;
-        }
-        Self::reset_saplings(world, &sapling);
-        false
+        Self::place(world, key, *pos, &[(*pos, state_id)], random)
     }
 }

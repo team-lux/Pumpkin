@@ -68,6 +68,9 @@ impl MangrovePropaguleBlock {
         bone_meal: bool,
     ) {
         if props.stage == 0 {
+            let Some(_permit) = world.acquire_break_permit(pos) else {
+                return;
+            };
             props.stage = 1;
             world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
         } else {
@@ -130,7 +133,9 @@ impl BlockBehaviour for MangrovePropaguleBlock {
             if rand::random::<u8>().is_multiple_of(7) {
                 Self::advance_tree(args.world, args.position, args.block, props, false);
             }
-        } else if props.age < MAX_AGE {
+        } else if props.age < MAX_AGE
+            && let Some(_permit) = args.world.acquire_break_permit(args.position)
+        {
             props.age += 1;
             args.world.set_block_state(
                 args.position,
@@ -157,6 +162,9 @@ impl BlockBehaviour for MangrovePropaguleBlock {
     fn perform_bonemeal(&self, args: BonemealArgs<'_>) {
         let mut props = MangrovePropaguleLikeProperties::from_state_id(args.state_id);
         if props.hanging && props.age < MAX_AGE {
+            let Some(_permit) = args.world.acquire_break_permit(args.position) else {
+                return;
+            };
             props.age += 1;
             args.world.set_block_state(
                 args.position,

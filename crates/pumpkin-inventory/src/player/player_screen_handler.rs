@@ -23,13 +23,15 @@ use crate::crafting::crafting_inventory::CraftingInventory;
 use crate::crafting::crafting_screen_handler::CraftingScreenHandler;
 use crate::crafting::recipes::{RecipeFinderScreenHandler, RecipeInputInventory};
 use crate::inventory::Inventory;
-use crate::screen_handler::{InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour};
+use crate::screen_handler::{
+    InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, player_screen_equipment_slot,
+};
 use crate::slot::{ArmorSlot, NormalSlot, Slot};
 use pumpkin_data::data_component_impl::{EquipmentSlot, EquipmentType, EquippableImpl};
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::screen::WindowType;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 /// Screen handler for the player's inventory.
 ///
@@ -111,6 +113,362 @@ impl PlayerScreenHandler {
 
         player_screen_handler
     }
+
+    fn try_quick_move_armor(
+        &self,
+        player: &dyn InventoryPlayer,
+        inventory: &Arc<PlayerInventory>,
+        slot: &Arc<dyn Slot>,
+        slot_index: i32,
+        stack_prev: &ItemStack,
+    ) -> Option<ItemStack> {
+        if (5..9).contains(&slot_index) {
+            let Some(destinations) =
+                player_inventory_indices(&self.get_behaviour().slots, inventory, 9, 45)
+            else {
+                return Some(ItemStack::EMPTY.clone());
+            };
+            return Some(quick_move_from_armor(
+                player,
+                inventory,
+                slot,
+                slot_index as usize,
+                stack_prev,
+                &destinations,
+            ));
+        }
+
+        if slot_index < 9 {
+            return None;
+        }
+        let equipment_slot = stack_prev
+            .get_data_component::<EquippableImpl>()
+            .map_or_else(
+                || EquipmentSlot::MAIN_HAND.clone(),
+                |equippable| equippable.slot.clone(),
+            );
+        if equipment_slot.slot_type() != EquipmentType::HumanoidArmor {
+            return None;
+        }
+        let armor_screen_slot = (5..9).find(|&armor_slot| {
+            player_screen_equipment_slot(armor_slot).as_ref() == Some(&equipment_slot)
+        })?;
+        let armor_slot = self.get_slot(armor_screen_slot);
+        let source_index = slot.get_index();
+        let source_is_main = source_index < PlayerInventory::MAIN_SIZE;
+        let source_is_offhand = source_index == PlayerInventory::OFF_HAND_SLOT
+            && inventory.equipment_slots.get(&source_index) == Some(&EquipmentSlot::OFF_HAND);
+        if !slot_uses_player_inventory(slot, inventory)
+            || (!source_is_main && !source_is_offhand)
+            || !slot_uses_player_inventory(&armor_slot, inventory)
+            || inventory.equipment_slots.get(&armor_slot.get_index()) != Some(&equipment_slot)
+            || !armor_slot.get_cloned_stack().is_empty()
+            || !armor_slot.can_insert(stack_prev)
+        {
+            return None;
+        }
+        let max_count = armor_slot.get_max_item_count_for_stack(stack_prev);
+        Some(quick_move_into_armor(
+            player,
+            inventory,
+            slot,
+            stack_prev,
+            &equipment_slot,
+            max_count,
+        ))
+    }
+}
+
+struct ArmorMoveOutcome {
+    taken: ItemStack,
+    equipped: ItemStack,
+    offhand: Option<ItemStack>,
+}
+
+fn slot_uses_player_inventory(slot: &Arc<dyn Slot>, inventory: &Arc<PlayerInventory>) -> bool {
+    let inventory: Arc<dyn Inventory> = inventory.clone();
+    Arc::ptr_eq(&slot.get_inventory(), &inventory)
+}
+
+fn player_inventory_indices(
+    slots: &[Arc<dyn Slot>],
+    inventory: &Arc<PlayerInventory>,
+    start: usize,
+    end: usize,
+) -> Option<Vec<usize>> {
+    slots
+        .get(start..end)?
+        .iter()
+        .map(|slot| {
+            if !slot_uses_player_inventory(slot, inventory) {
+                return None;
+            }
+            let index = slot.get_index();
+            (index < PlayerInventory::MAIN_SIZE).then_some(index)
+        })
+        .collect()
+}
+
+fn insert_stack_into_slots(
+    slots: &mut [ItemStack],
+    stack: &mut ItemStack,
+    max_per_stack: u8,
+) -> bool {
+    let mut success = false;
+    if stack.is_stackable() {
+        for target in slots.iter_mut() {
+            if stack.is_empty() {
+                break;
+            }
+            if !target.is_empty() && target.are_items_and_components_equal(stack) {
+                let combined = target.item_count.saturating_add(stack.item_count);
+                let max_slot_count = max_per_stack.min(target.get_max_stack_size());
+                if combined <= max_slot_count {
+                    target.set_count(combined);
+                    stack.set_count(0);
+                    success = true;
+                } else if target.item_count < max_slot_count {
+                    let moved = max_slot_count - target.item_count;
+                    target.set_count(max_slot_count);
+                    stack.decrement(moved);
+                    success = true;
+                }
+            }
+        }
+    }
+
+    if !stack.is_empty() {
+        for target in slots.iter_mut() {
+            if target.is_empty() {
+                let max_count = max_per_stack.min(stack.get_max_stack_size());
+                let moved = max_count.min(stack.item_count);
+                if moved != 0 {
+                    *target = stack.split(moved);
+                    success = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    success
+}
+
+fn transfer_armor_to_player_inventory(
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    expected: &ItemStack,
+    destinations: &[usize],
+    max_per_stack: u8,
+) -> Option<ArmorMoveOutcome> {
+    if destinations
+        .iter()
+        .any(|&index| index >= PlayerInventory::MAIN_SIZE)
+    {
+        return None;
+    }
+    // Lock main inventory before equipment, matching the other player transfers.
+    let mut main = inventory
+        .main_inventory()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut equipment = inventory
+        .entity_equipment
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let snapshot = equipment.snapshot_slot(equipment_slot);
+    let current = snapshot.stack();
+    if current.is_empty() || !current.are_equal(expected) {
+        return None;
+    }
+    let cleaned = equipment.clean_outgoing_trim_clone(equipment_slot, current);
+    // Simulate the main inventory writes so the armor transition commits first.
+    let originals: Vec<ItemStack> = destinations
+        .iter()
+        .map(|&index| main[index].clone())
+        .collect();
+    let mut simulated = originals.clone();
+    let mut to_move = cleaned.clone();
+    if !insert_stack_into_slots(&mut simulated, &mut to_move, max_per_stack) {
+        return None;
+    }
+    let moved_count = cleaned.item_count - to_move.item_count;
+    if moved_count == 0 {
+        return None;
+    }
+    let residual = if moved_count >= current.item_count {
+        ItemStack::EMPTY.clone()
+    } else {
+        current.copy_with_count(current.item_count - moved_count)
+    };
+    let transition = equipment.transition_armor_slot_if_unchanged(&snapshot, &residual)?;
+    for (position, &index) in destinations.iter().enumerate() {
+        if !simulated[position].are_equal(&originals[position]) {
+            main[index] = simulated[position].clone();
+        }
+    }
+    let mut outgoing = transition.outgoing;
+    let taken = outgoing.split(moved_count);
+    Some(ArmorMoveOutcome {
+        taken,
+        equipped: transition.stored,
+        offhand: None,
+    })
+}
+
+fn transfer_player_inventory_to_armor(
+    inventory: &PlayerInventory,
+    source_index: usize,
+    source_is_offhand: bool,
+    equipment_slot: &EquipmentSlot,
+    expected_source: &ItemStack,
+    max_count: u8,
+) -> Option<ArmorMoveOutcome> {
+    let moved_count = max_count.min(expected_source.item_count);
+    if moved_count == 0 {
+        return None;
+    }
+    if source_is_offhand {
+        if source_index != PlayerInventory::OFF_HAND_SLOT {
+            return None;
+        }
+        let mut equipment = inventory
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = equipment.get(&EquipmentSlot::OFF_HAND);
+        if current.is_empty() || !current.are_equal(expected_source) {
+            return None;
+        }
+        let armor_snapshot = equipment.snapshot_slot(equipment_slot);
+        if !armor_snapshot.stack().is_empty() {
+            return None;
+        }
+        let mut source_after = current;
+        let incoming = source_after.split(moved_count);
+        let transition =
+            equipment.transition_armor_slot_if_unchanged(&armor_snapshot, &incoming)?;
+        let source_after = if source_after.is_empty() {
+            ItemStack::EMPTY.clone()
+        } else {
+            source_after
+        };
+        equipment.put(&EquipmentSlot::OFF_HAND, source_after.clone());
+        return Some(ArmorMoveOutcome {
+            taken: incoming,
+            equipped: transition.stored,
+            offhand: Some(source_after),
+        });
+    }
+    if source_index >= PlayerInventory::MAIN_SIZE {
+        return None;
+    }
+    // Lock main inventory before equipment, matching the other player transfers.
+    let mut main = inventory
+        .main_inventory()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut equipment = inventory
+        .entity_equipment
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let current = main[source_index].clone();
+    if current.is_empty() || !current.are_equal(expected_source) {
+        return None;
+    }
+    let armor_snapshot = equipment.snapshot_slot(equipment_slot);
+    if !armor_snapshot.stack().is_empty() {
+        return None;
+    }
+    let mut source_after = current;
+    let incoming = source_after.split(moved_count);
+    let transition = equipment.transition_armor_slot_if_unchanged(&armor_snapshot, &incoming)?;
+    main[source_index] = if source_after.is_empty() {
+        ItemStack::EMPTY.clone()
+    } else {
+        source_after
+    };
+    Some(ArmorMoveOutcome {
+        taken: incoming,
+        equipped: transition.stored,
+        offhand: None,
+    })
+}
+
+fn quick_move_from_armor(
+    player: &dyn InventoryPlayer,
+    inventory: &Arc<PlayerInventory>,
+    slot: &Arc<dyn Slot>,
+    screen_slot: usize,
+    expected: &ItemStack,
+    destinations: &[usize],
+) -> ItemStack {
+    let Some(equipment_slot) = player_screen_equipment_slot(screen_slot)
+        .filter(|equipment_slot| equipment_slot.slot_type() == EquipmentType::HumanoidArmor)
+    else {
+        return ItemStack::EMPTY.clone();
+    };
+    if !slot_uses_player_inventory(slot, inventory)
+        || inventory.equipment_slots.get(&slot.get_index()) != Some(&equipment_slot)
+    {
+        return ItemStack::EMPTY.clone();
+    }
+    let max_per_stack = inventory.get_max_count_per_stack();
+    let mut outcome = None;
+    let allowed = slot.with_take_items_allowed(player, &mut || {
+        outcome = transfer_armor_to_player_inventory(
+            inventory,
+            &equipment_slot,
+            expected,
+            destinations,
+            max_per_stack,
+        );
+    });
+    let Some(outcome) = outcome else {
+        return ItemStack::EMPTY.clone();
+    };
+    if !allowed || outcome.taken.is_empty() {
+        return ItemStack::EMPTY.clone();
+    }
+    slot.on_take_item(player, &outcome.taken);
+    player.enqueue_equipment_change(&equipment_slot, &outcome.equipped);
+    expected.clone()
+}
+
+fn quick_move_into_armor(
+    player: &dyn InventoryPlayer,
+    inventory: &Arc<PlayerInventory>,
+    slot: &Arc<dyn Slot>,
+    expected: &ItemStack,
+    equipment_slot: &EquipmentSlot,
+    max_count: u8,
+) -> ItemStack {
+    let source_index = slot.get_index();
+    let source_is_offhand = source_index == PlayerInventory::OFF_HAND_SLOT
+        && inventory.equipment_slots.get(&source_index) == Some(&EquipmentSlot::OFF_HAND);
+    let mut outcome = None;
+    let allowed = slot.with_take_items_allowed(player, &mut || {
+        outcome = transfer_player_inventory_to_armor(
+            inventory,
+            source_index,
+            source_is_offhand,
+            equipment_slot,
+            expected,
+            max_count,
+        );
+    });
+    let Some(outcome) = outcome else {
+        return ItemStack::EMPTY.clone();
+    };
+    if !allowed || outcome.taken.is_empty() {
+        return ItemStack::EMPTY.clone();
+    }
+    slot.on_take_item(player, &outcome.taken);
+    player.enqueue_equipment_change(equipment_slot, &outcome.equipped);
+    if let Some(offhand) = outcome.offhand {
+        player.enqueue_equipment_change(&EquipmentSlot::OFF_HAND, &offhand);
+    }
+    expected.clone()
 }
 
 impl ScreenHandler for PlayerScreenHandler {
@@ -151,8 +509,14 @@ impl ScreenHandler for PlayerScreenHandler {
         if !slot.has_stack() {
             return ItemStack::EMPTY.clone();
         }
+        let inventory = player.get_inventory();
         let mut slot_stack = slot.get_stack();
         let stack_prev = slot_stack.clone();
+        if let Some(moved) =
+            self.try_quick_move_armor(player, &inventory, &slot, slot_index, &stack_prev)
+        {
+            return moved;
+        }
         let mut success = false;
         let mut stack = ItemStack::EMPTY.clone();
         let mut taken_stack = ItemStack::EMPTY.clone();
@@ -168,32 +532,6 @@ impl ScreenHandler for PlayerScreenHandler {
             } else if (1..5).contains(&slot_index) {
                 // From craft ingredient slots (1-4) -> Player Inventory (9-45, from start)
                 self.insert_item(&mut slot_stack, 9, 45, false)
-            } else if (5..9).contains(&slot_index) {
-                // From armour slots (5-8) -> Player Inventory (9-45, from start)
-                let result = self.insert_item(&mut slot_stack, 9, 45, false);
-
-                if result {
-                    player.enqueue_equipment_change(equipment_slot, ItemStack::EMPTY);
-                }
-                result
-            } else if equipment_slot.slot_type() == EquipmentType::HumanoidArmor
-                && self
-                    .get_slot((8 - equipment_slot.get_entity_slot_id()) as usize)
-                    .get_cloned_stack()
-                    .is_empty()
-                && self
-                    .get_slot((8 - equipment_slot.get_entity_slot_id()) as usize)
-                    .can_insert(&slot_stack)
-            {
-                // Into empty armour slots (5-8)
-                let index = 8 - equipment_slot.get_entity_slot_id();
-                let result = self.insert_item(&mut slot_stack, index, index + 1, false);
-
-                if result {
-                    let equipped = self.get_slot(index as usize).get_cloned_stack();
-                    player.enqueue_equipment_change(equipment_slot, &equipped);
-                }
-                result
             } else if matches!(equipment_slot, EquipmentSlot::OffHand(_))
                 && slot_index != 45
                 && self.get_slot(45).get_cloned_stack().is_empty()

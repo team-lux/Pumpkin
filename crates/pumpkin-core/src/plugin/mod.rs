@@ -2561,7 +2561,10 @@ impl PluginManager {
         result.expect("blocking dispatch returned the event")
     }
 
-    fn block_on_dispatch(server: &Arc<Server>, dispatch: Pin<&mut dyn Future<Output = ()>>) {
+    pub(crate) fn block_on_dispatch(
+        server: &Arc<Server>,
+        dispatch: Pin<&mut dyn Future<Output = ()>>,
+    ) {
         let dispatch = || server.runtime.block_on(dispatch);
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(dispatch);

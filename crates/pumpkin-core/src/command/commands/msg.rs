@@ -1,7 +1,7 @@
 use pumpkin_data::world::{MSG_COMMAND_INCOMING, MSG_COMMAND_OUTGOING};
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
-use pumpkin_util::text::TextComponent;
+use pumpkin_util::text::{TextComponent, color::NamedColor};
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command};
 use crate::command::argument_types::client_parsed::MessageArgumentType;
@@ -12,6 +12,7 @@ use crate::command::node::Redirection;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::entity::EntityBase;
+use crate::plugin::PluginManager;
 use tracing::info;
 
 const NAMES: [&str; 3] = ["msg", "tell", "w"];
@@ -19,6 +20,25 @@ const DESCRIPTION: &str = "Sends a private message to one or more players.";
 const PERMISSION: &str = "minecraft:command.msg";
 
 struct MsgExecutor;
+
+fn whisper_prefix(context: &CommandContext, from: &str, to: &str) -> Option<TextComponent> {
+    let server = context.server();
+    let request = serde_json::to_vec(&["whisper", from, to]).ok()?;
+    let mut prefix = None;
+    PluginManager::block_on_dispatch(
+        server,
+        std::pin::pin!(async {
+            if let Ok(Ok(reply)) = server
+                .plugin_manager
+                .send_message("pumpkin", "lux-style", &request)
+                .await
+            {
+                prefix = serde_json::from_slice(&reply).ok();
+            }
+        }),
+    );
+    prefix
+}
 
 impl CommandExecutor for MsgExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
@@ -28,8 +48,24 @@ impl CommandExecutor for MsgExecutor {
         let sender_name = &context.source.display_name;
         let msg_text = TextComponent::text(msg.to_string());
 
-        if let Some(player) = context.source.player_or_none() {
-            for target in &targets {
+        let sender = context.source.player_or_none();
+        let from = sender.as_ref().map_or_else(
+            || sender_name.clone().get_text_java(),
+            |player| player.gameprofile.name.clone(),
+        );
+        for target in &targets {
+            // Only the names go to the formatter. Delivery and the literal body stay here.
+            if let Some(prefix) = whisper_prefix(context, &from, &target.gameprofile.name) {
+                let line = prefix.add_child(msg_text.clone().color_named(NamedColor::White));
+                target.send_system_message(&line);
+                if let Some(player) = &sender {
+                    player.send_system_message(&line);
+                } else if context.source.output.is_console() && !context.source.silent {
+                    info!("{}", line.to_pretty_console());
+                } else {
+                    context.source.send_feedback(line, false);
+                }
+            } else if let Some(player) = &sender {
                 player.send_message(
                     &msg_text,
                     MSG_COMMAND_OUTGOING,
@@ -42,9 +78,7 @@ impl CommandExecutor for MsgExecutor {
                     &player.get_display_name(),
                     Some(&target.get_display_name()),
                 );
-            }
-        } else {
-            for target in &targets {
+            } else {
                 let target_name = target.get_display_name();
                 target.send_message(
                     &msg_text,

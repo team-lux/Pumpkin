@@ -27,6 +27,7 @@
 
 use crate::{
     container_click::MouseClick,
+    entity_equipment::ArmorSlotTransition,
     player::player_inventory::PlayerInventory,
     slot::{NormalSlot, Slot},
     sync_handler::{SyncHandler, TrackedStack},
@@ -77,6 +78,394 @@ use tracing::warn;
 
 /// Slot index indicating a click outside the inventory.
 const SLOT_INDEX_OUTSIDE: i32 = -999;
+
+struct PlayerArmorPickupEffect {
+    taken: Option<ItemStack>,
+    equipment: Option<ItemStack>,
+}
+
+impl PlayerArmorPickupEffect {
+    const NONE: Self = Self {
+        taken: None,
+        equipment: None,
+    };
+}
+
+enum PlayerArmorTakeResult {
+    Applied {
+        removed: ItemStack,
+        stored: ItemStack,
+    },
+    Conflict(ItemStack),
+    Denied,
+}
+
+enum PlayerArmorReplaceResult {
+    Applied(ArmorSlotTransition),
+    Conflict(ItemStack),
+    Denied,
+}
+
+fn player_armor_equipment_slot(
+    player: &dyn InventoryPlayer,
+    slot: &Arc<dyn Slot>,
+) -> Option<EquipmentSlot> {
+    let inventory = player.get_inventory();
+    let inventory_dyn: Arc<dyn Inventory> = inventory.clone();
+    if !Arc::ptr_eq(&slot.get_inventory(), &inventory_dyn) {
+        return None;
+    }
+    let equipment_slot = inventory.equipment_slots.get(&slot.get_index())?;
+    (equipment_slot.slot_type() == EquipmentType::HumanoidArmor).then(|| equipment_slot.clone())
+}
+
+fn transition_player_armor_slot(
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    expected: &ItemStack,
+    incoming: &ItemStack,
+) -> Result<ArmorSlotTransition, ItemStack> {
+    let mut equipment = inventory.entity_equipment.lock_ignore_poison();
+    let snapshot = equipment.snapshot_slot(equipment_slot);
+    if !snapshot.stack().are_equal(expected) {
+        return Err(snapshot.stack().clone());
+    }
+    equipment
+        .transition_armor_slot_if_unchanged(&snapshot, incoming)
+        .ok_or_else(|| snapshot.stack().clone())
+}
+
+fn take_player_armor_slot(
+    player: &dyn InventoryPlayer,
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    slot: &Arc<dyn Slot>,
+    expected: &ItemStack,
+    min: u8,
+    max: u8,
+) -> PlayerArmorTakeResult {
+    let take_count = min.min(max).min(expected.item_count);
+    let remaining_count = expected.item_count - take_count;
+    let remaining = if remaining_count == 0 {
+        ItemStack::EMPTY.clone()
+    } else {
+        expected.copy_with_count(remaining_count)
+    };
+    let mut transition_result = None;
+    let mut denied = false;
+    let allowed = slot.with_take_items_allowed(player, &mut || {
+        if !slot.allow_modification(player) && slot.get_cloned_stack().item_count > max {
+            // Same partial-take rule as `Slot::try_take_stack_range_under_permit`.
+            denied = true;
+            return;
+        }
+        if take_count == 0 {
+            denied = true;
+            return;
+        }
+        transition_result = Some(transition_player_armor_slot(
+            inventory,
+            equipment_slot,
+            expected,
+            &remaining,
+        ));
+    });
+    if !allowed || denied {
+        return PlayerArmorTakeResult::Denied;
+    }
+    match transition_result {
+        Some(Ok(transition)) => {
+            let mut outgoing = transition.outgoing;
+            let removed = outgoing.split(take_count);
+            PlayerArmorTakeResult::Applied {
+                removed,
+                stored: transition.stored,
+            }
+        }
+        Some(Err(current)) => PlayerArmorTakeResult::Conflict(current),
+        None => PlayerArmorTakeResult::Denied,
+    }
+}
+
+fn replace_player_armor_slot_with_take_guard(
+    player: &dyn InventoryPlayer,
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    slot: &Arc<dyn Slot>,
+    expected: &ItemStack,
+    incoming: &ItemStack,
+) -> PlayerArmorReplaceResult {
+    let mut transition_result = None;
+    let allowed = slot.with_take_items_allowed(player, &mut || {
+        transition_result = Some(transition_player_armor_slot(
+            inventory,
+            equipment_slot,
+            expected,
+            incoming,
+        ));
+    });
+    if !allowed {
+        return PlayerArmorReplaceResult::Denied;
+    }
+    match transition_result {
+        Some(Ok(transition)) => PlayerArmorReplaceResult::Applied(transition),
+        Some(Err(current)) => PlayerArmorReplaceResult::Conflict(current),
+        None => PlayerArmorReplaceResult::Denied,
+    }
+}
+
+fn apply_player_armor_pickup_effect(
+    player: &dyn InventoryPlayer,
+    slot: &Arc<dyn Slot>,
+    equipment_slot: &EquipmentSlot,
+    effect: PlayerArmorPickupEffect,
+) {
+    if let Some(taken) = effect.taken {
+        slot.on_take_item(player, &taken);
+    }
+    if let Some(stack) = effect.equipment {
+        player.enqueue_equipment_change(equipment_slot, &stack);
+    }
+}
+
+fn pickup_player_armor_slot(
+    player: &dyn InventoryPlayer,
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    slot: &Arc<dyn Slot>,
+    slot_stack: &ItemStack,
+    cursor_stack: &mut ItemStack,
+    click_type: &MouseClick,
+    can_put: bool,
+    can_grab: bool,
+) -> PlayerArmorPickupEffect {
+    if slot_stack.is_empty() {
+        if !can_put || cursor_stack.is_empty() || !slot.can_insert(cursor_stack) {
+            return PlayerArmorPickupEffect::NONE;
+        }
+        let mut remainder = cursor_stack.clone();
+        let incoming = remainder.split(1);
+        return match transition_player_armor_slot(inventory, equipment_slot, slot_stack, &incoming)
+        {
+            Ok(transition) => {
+                *cursor_stack = if remainder.is_empty() {
+                    ItemStack::EMPTY.clone()
+                } else {
+                    remainder
+                };
+                PlayerArmorPickupEffect {
+                    taken: None,
+                    equipment: Some(transition.stored),
+                }
+            }
+            Err(current) => PlayerArmorPickupEffect {
+                taken: None,
+                equipment: Some(current),
+            },
+        };
+    }
+
+    if !slot.can_take_items(player) {
+        return PlayerArmorPickupEffect::NONE;
+    }
+
+    if cursor_stack.is_empty() && can_grab {
+        let take_count = if click_type == &MouseClick::Left {
+            slot_stack.item_count
+        } else if click_type == &MouseClick::Right {
+            slot_stack.item_count.div_ceil(2)
+        } else {
+            return PlayerArmorPickupEffect::NONE;
+        };
+        return match take_player_armor_slot(
+            player,
+            inventory,
+            equipment_slot,
+            slot,
+            slot_stack,
+            take_count,
+            u8::MAX,
+        ) {
+            PlayerArmorTakeResult::Applied { removed, stored } => {
+                *cursor_stack = removed.clone();
+                PlayerArmorPickupEffect {
+                    taken: Some(removed),
+                    equipment: Some(stored),
+                }
+            }
+            PlayerArmorTakeResult::Conflict(current) => PlayerArmorPickupEffect {
+                taken: None,
+                equipment: Some(current),
+            },
+            PlayerArmorTakeResult::Denied => PlayerArmorPickupEffect::NONE,
+        };
+    }
+
+    if can_put && slot.can_insert(cursor_stack) {
+        let matching_stack = ItemStack::are_items_and_components_equal(slot_stack, cursor_stack);
+        if matching_stack || !can_grab {
+            return PlayerArmorPickupEffect::NONE;
+        }
+        if cursor_stack.item_count > slot.get_max_item_count_for_stack(cursor_stack) {
+            return PlayerArmorPickupEffect::NONE;
+        }
+        let incoming = cursor_stack.clone();
+        return match replace_player_armor_slot_with_take_guard(
+            player,
+            inventory,
+            equipment_slot,
+            slot,
+            slot_stack,
+            &incoming,
+        ) {
+            PlayerArmorReplaceResult::Applied(transition) => {
+                *cursor_stack = transition.outgoing.clone();
+                PlayerArmorPickupEffect {
+                    taken: Some(transition.outgoing),
+                    equipment: Some(transition.stored),
+                }
+            }
+            PlayerArmorReplaceResult::Conflict(current) => PlayerArmorPickupEffect {
+                taken: None,
+                equipment: Some(current),
+            },
+            PlayerArmorReplaceResult::Denied => PlayerArmorPickupEffect::NONE,
+        };
+    }
+
+    if can_grab && ItemStack::are_items_and_components_equal(slot_stack, cursor_stack) {
+        let max_count = cursor_stack
+            .get_max_stack_size()
+            .saturating_sub(cursor_stack.item_count);
+        let take_count = slot_stack.item_count.min(max_count);
+        if take_count == 0 {
+            return PlayerArmorPickupEffect::NONE;
+        }
+        return match take_player_armor_slot(
+            player,
+            inventory,
+            equipment_slot,
+            slot,
+            slot_stack,
+            slot_stack.item_count,
+            max_count,
+        ) {
+            PlayerArmorTakeResult::Applied { removed, stored } => {
+                cursor_stack.increment(removed.item_count);
+                PlayerArmorPickupEffect {
+                    taken: Some(removed),
+                    equipment: Some(stored),
+                }
+            }
+            PlayerArmorTakeResult::Conflict(current) => PlayerArmorPickupEffect {
+                taken: None,
+                equipment: Some(current),
+            },
+            PlayerArmorTakeResult::Denied => PlayerArmorPickupEffect::NONE,
+        };
+    }
+
+    PlayerArmorPickupEffect::NONE
+}
+
+fn pickup_player_armor_into_cursor_bundle(
+    player: &dyn InventoryPlayer,
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    slot: &Arc<dyn Slot>,
+    slot_stack: &ItemStack,
+    cursor_stack: &mut ItemStack,
+    can_grab: bool,
+) -> PlayerArmorPickupEffect {
+    if !can_grab
+        || !pumpkin_data::data_component_impl::BundleContentsImpl::can_item_be_in_bundle(slot_stack)
+    {
+        return PlayerArmorPickupEffect::NONE;
+    }
+    let max_to_add = cursor_stack
+        .get_data_component::<pumpkin_data::data_component_impl::BundleContentsImpl>()
+        .map_or(0, |bundle| bundle.max_amount_to_add(slot_stack));
+    if max_to_add == 0 {
+        return PlayerArmorPickupEffect::NONE;
+    }
+    match take_player_armor_slot(
+        player,
+        inventory,
+        equipment_slot,
+        slot,
+        slot_stack,
+        slot_stack.item_count,
+        max_to_add,
+    ) {
+        PlayerArmorTakeResult::Applied { removed, stored } => {
+            let mut bundle_stack = removed.clone();
+            if let Some(bundle) = cursor_stack
+                .get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
+            {
+                let _ = bundle.try_insert(&mut bundle_stack);
+            }
+            PlayerArmorPickupEffect {
+                taken: Some(removed),
+                equipment: Some(stored),
+            }
+        }
+        PlayerArmorTakeResult::Conflict(current) => PlayerArmorPickupEffect {
+            taken: None,
+            equipment: Some(current),
+        },
+        PlayerArmorTakeResult::Denied => PlayerArmorPickupEffect::NONE,
+    }
+}
+
+fn pickup_player_armor_from_cursor_bundle(
+    inventory: &PlayerInventory,
+    equipment_slot: &EquipmentSlot,
+    slot: &Arc<dyn Slot>,
+    slot_stack: &ItemStack,
+    cursor_stack: &mut ItemStack,
+    can_put: bool,
+) -> PlayerArmorPickupEffect {
+    if !can_put || !slot_stack.is_empty() {
+        return PlayerArmorPickupEffect::NONE;
+    }
+    let mut proposed_cursor = cursor_stack.clone();
+    let extracted = proposed_cursor
+        .get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
+        .and_then(pumpkin_data::data_component_impl::BundleContentsImpl::try_extract);
+    let Some(extracted) = extracted else {
+        return PlayerArmorPickupEffect::NONE;
+    };
+    let max_count = slot.get_max_item_count_for_stack(&extracted);
+    let insert_count = extracted.item_count.min(max_count);
+    if insert_count == 0 || !slot.can_insert(&extracted) {
+        return PlayerArmorPickupEffect::NONE;
+    }
+    let mut remainder = extracted;
+    let incoming = remainder.split(insert_count);
+    if !remainder.is_empty() {
+        let Some(bundle) = proposed_cursor
+            .get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
+        else {
+            return PlayerArmorPickupEffect::NONE;
+        };
+        // Keep the remainder intact even if the cloned bundle is overweight;
+        // try_insert can refuse it after extraction.
+        bundle.items.insert(0, remainder);
+    }
+    match transition_player_armor_slot(inventory, equipment_slot, slot_stack, &incoming) {
+        Ok(transition) => {
+            *cursor_stack = proposed_cursor;
+            PlayerArmorPickupEffect {
+                taken: None,
+                equipment: Some(transition.stored),
+            }
+        }
+        Err(current) => PlayerArmorPickupEffect {
+            taken: None,
+            equipment: Some(current),
+        },
+    }
+}
 
 /// A tracked property for container UI elements.
 ///
@@ -1123,6 +1512,8 @@ pub trait ScreenHandler: Send + Sync {
                 }
 
                 let slot_stack = slot.get_cloned_stack();
+                let armor_target = player_armor_equipment_slot(player, &slot)
+                    .map(|equipment_slot| (player.get_inventory(), equipment_slot));
                 let can_put = self.get_behaviour().can_put_in_slot(slot_index as usize);
                 let can_grab = self.get_behaviour().can_grab_from_slot(slot_index as usize);
                 let mut cursor_stack = self
@@ -1138,6 +1529,21 @@ pub trait ScreenHandler: Send + Sync {
                     .is_some()
                 {
                     if click_type == MouseClick::Left && !slot_stack.is_empty() {
+                        if let Some((inventory, equipment_slot)) = &armor_target {
+                            let effect = pickup_player_armor_into_cursor_bundle(
+                                player,
+                                inventory,
+                                equipment_slot,
+                                &slot,
+                                &slot_stack,
+                                &mut *cursor_stack,
+                                can_grab,
+                            );
+                            drop(cursor_stack);
+                            apply_player_armor_pickup_effect(player, &slot, equipment_slot, effect);
+                            slot.mark_dirty();
+                            return;
+                        }
                         if can_grab
                             && pumpkin_data::data_component_impl::BundleContentsImpl::can_item_be_in_bundle(&slot_stack)
                         {
@@ -1167,6 +1573,20 @@ pub trait ScreenHandler: Send + Sync {
                         slot.mark_dirty();
                         return;
                     } else if click_type == MouseClick::Right && slot_stack.is_empty() {
+                        if let Some((inventory, equipment_slot)) = &armor_target {
+                            let effect = pickup_player_armor_from_cursor_bundle(
+                                inventory,
+                                equipment_slot,
+                                &slot,
+                                &slot_stack,
+                                &mut *cursor_stack,
+                                can_put,
+                            );
+                            drop(cursor_stack);
+                            apply_player_armor_pickup_effect(player, &slot, equipment_slot, effect);
+                            slot.mark_dirty();
+                            return;
+                        }
                         if can_put
                             && let Some(bundle) = cursor_stack.get_data_component_mut::<pumpkin_data::data_component_impl::BundleContentsImpl>()
                             && let Some(extracted) = bundle.try_extract()
@@ -1254,10 +1674,6 @@ pub trait ScreenHandler: Send + Sync {
                     }
                 }
 
-                let equipment_slot = cursor_stack
-                    .get_data_component::<EquippableImpl>()
-                    .map_or(&EquipmentSlot::MAIN_HAND, |equippable| equippable.slot);
-
                 if self.handle_slot_click(
                     player,
                     click_type.clone(),
@@ -1268,17 +1684,27 @@ pub trait ScreenHandler: Send + Sync {
                     return;
                 }
 
+                if let Some((inventory, equipment_slot)) = &armor_target {
+                    let effect = pickup_player_armor_slot(
+                        player,
+                        inventory,
+                        equipment_slot,
+                        &slot,
+                        &slot_stack,
+                        &mut *cursor_stack,
+                        &click_type,
+                        can_put,
+                        can_grab,
+                    );
+                    drop(cursor_stack);
+                    apply_player_armor_pickup_effect(player, &slot, equipment_slot, effect);
+                    slot.mark_dirty();
+                    return;
+                }
+
                 if slot_stack.is_empty() {
                     if can_put && !cursor_stack.is_empty() {
-                        if self.window_type().is_none()
-                            && equipment_slot.slot_type() == EquipmentType::HumanoidArmor
-                            && (5..9).contains(&slot_index)
-                            && slot.can_insert(&cursor_stack)
-                        {
-                            let equipped = cursor_stack.copy_with_count(1);
-                            player.enqueue_equipment_change(equipment_slot, &equipped);
-                        } else if self.window_type().is_none() && slot_index == OFF_HAND_SCREEN_SLOT
-                        {
+                        if self.window_type().is_none() && slot_index == OFF_HAND_SCREEN_SLOT {
                             let transfer_count = if click_type == MouseClick::Left {
                                 cursor_stack.item_count
                             } else {
@@ -1315,16 +1741,7 @@ pub trait ScreenHandler: Send + Sync {
                         if allowed && let Some(taken) = taken {
                             slot.on_take_item(player, &taken);
 
-                            if self.window_type().is_none() && (5..9).contains(&slot_index) {
-                                let equipment_slot = cursor_stack
-                                    .get_data_component::<EquippableImpl>()
-                                    .map_or(&EquipmentSlot::MAIN_HAND, |equippable| {
-                                        equippable.slot
-                                    });
-                                player.enqueue_equipment_change(equipment_slot, ItemStack::EMPTY);
-                            } else if self.window_type().is_none()
-                                && slot_index == OFF_HAND_SCREEN_SLOT
-                            {
+                            if self.window_type().is_none() && slot_index == OFF_HAND_SCREEN_SLOT {
                                 // A right click leaves half the stack in the offhand
                                 let remaining = slot.get_cloned_stack();
                                 player.enqueue_equipment_change(
@@ -1343,13 +1760,7 @@ pub trait ScreenHandler: Send + Sync {
                         if !matching_stack && !can_grab {
                             return;
                         }
-                        if self.window_type().is_none()
-                            && equipment_slot.slot_type() == EquipmentType::HumanoidArmor
-                            && (5..9).contains(&slot_index)
-                        {
-                            player.enqueue_equipment_change(equipment_slot, &cursor_stack);
-                        } else if self.window_type().is_none() && slot_index == OFF_HAND_SCREEN_SLOT
-                        {
+                        if self.window_type().is_none() && slot_index == OFF_HAND_SCREEN_SLOT {
                             player
                                 .enqueue_equipment_change(&EquipmentSlot::OFF_HAND, &cursor_stack);
                         }

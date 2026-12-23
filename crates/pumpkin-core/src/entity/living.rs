@@ -4443,6 +4443,39 @@ impl LivingEntity {
         }
     }
 
+    fn localized_death_messages(
+        message: TextComponent,
+        vanilla: &TextComponent,
+    ) -> (TextComponent, Option<TextComponent>) {
+        use pumpkin_util::text::{TextContent, color::NamedColor};
+
+        // The event carries one component. Resolve the two Lux variants before
+        // sending packets so clients need no resource pack or translation key.
+        if let TextContent::Translate {
+            translate, with, ..
+        } = message.0.content.as_ref()
+            && translate == "lux.death.localized"
+            && let [english, korean] = with.as_slice()
+        {
+            let mut en = TextComponent(english.clone());
+            let mut ko = TextComponent(korean.clone());
+            if let TextContent::Translate {
+                translate, with, ..
+            } = vanilla.0.content.as_ref()
+                && translate.ends_with(".item")
+                && let [_, _, weapon] = with.as_slice()
+            {
+                let name = TextComponent(weapon.clone()).get_text_java();
+                let suffix =
+                    TextComponent::text(format!(" [{name}]")).color_named(NamedColor::LightPurple);
+                en = en.add_child(suffix.clone());
+                ko = ko.add_child(suffix);
+            }
+            return (en, Some(ko));
+        }
+        (message, None)
+    }
+
     fn broadcast_death_message(
         &self,
         dyn_self: &dyn EntityBase,
@@ -4454,31 +4487,46 @@ impl LivingEntity {
         let show_death_messages = { world.level_info.load().game_rules.show_death_messages };
         if self.entity.entity_type == &EntityType::PLAYER {
             let death_message = Self::get_death_message(dyn_self, damage_type, source, cause);
-            let mut final_death_message = death_message;
+            let mut final_death_message = death_message.clone();
+            let mut korean = None;
             let player = dyn_self.get_player();
-            if let Some(player) = player {
-                if let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
-                    && let Some(server) = world.server.upgrade()
-                {
-                    let mut event =
-                        crate::plugin::api::events::entity::entity_death::PlayerDeathEvent::new(
-                            player_arc,
-                            final_death_message.clone(),
-                            0,
-                        );
-                    event = server.plugin_manager.fire_blocking(&server, event);
-                    if event.cancelled {
-                        return;
-                    }
-                    final_death_message = event.death_message;
+            if let Some(player) = player
+                && let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
+                && let Some(server) = world.server.upgrade()
+            {
+                let mut event =
+                    crate::plugin::api::events::entity::entity_death::PlayerDeathEvent::new(
+                        player_arc,
+                        final_death_message,
+                        0,
+                    );
+                event = server.plugin_manager.fire_blocking(&server, event);
+                if event.cancelled {
+                    return;
                 }
-
-                player.handle_killed(&final_death_message);
+                (final_death_message, korean) =
+                    Self::localized_death_messages(event.death_message, &death_message);
+            }
+            let message_for = |viewer: &crate::entity::player::Player| {
+                korean
+                    .as_ref()
+                    .filter(|_| {
+                        viewer
+                            .config
+                            .load()
+                            .locale
+                            .get(..2)
+                            .is_some_and(|lang| lang.eq_ignore_ascii_case("ko"))
+                    })
+                    .unwrap_or(&final_death_message)
+            };
+            if let Some(player) = player {
+                player.handle_killed(message_for(player));
             }
 
             if show_death_messages && let Some(server) = world.server.upgrade() {
                 for recipient in server.get_all_players() {
-                    recipient.send_system_message(&final_death_message);
+                    recipient.send_system_message(message_for(&recipient));
                 }
                 let message = final_death_message.get_text_java();
                 #[cfg(target_os = "linux")]

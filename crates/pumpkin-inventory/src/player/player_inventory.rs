@@ -1362,10 +1362,12 @@ impl PlayerInventory {
                 if !current.are_equal(snapshot.stack()) {
                     return None;
                 }
+                let replacement =
+                    equipment.normalize_incoming_trim_clone(equipment_slot, &replacement);
                 if !equipment.replace_if_generation(
                     equipment_slot,
                     snapshot.generation,
-                    replacement.clone(),
+                    replacement,
                 ) {
                     return None;
                 }
@@ -1374,7 +1376,7 @@ impl PlayerInventory {
                     slot: snapshot.slot,
                     target: SlotSnapshotTarget::Equipment(equipment_slot.clone()),
                     storage_identity: snapshot.storage_identity,
-                    stack: replacement,
+                    stack: equipment.get(equipment_slot),
                     generation,
                     selection_generation: snapshot.selection_generation,
                 })
@@ -2030,7 +2032,7 @@ impl Inventory for PlayerInventory {
             if !stack.is_empty() && amount > 0 {
                 let split = stack.split(amount);
                 equipment.put(slot, stack);
-                split
+                equipment.clean_outgoing_trim_clone(slot, &split)
             } else {
                 ItemStack::EMPTY.clone()
             }

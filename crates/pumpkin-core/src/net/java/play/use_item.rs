@@ -325,7 +325,7 @@ impl JavaClient {
                     HandArmorSwapResult::Swapped(swapped) => {
                         player.enqueue_equipment_change(&slot, &swapped.equipped);
                         if let Some(displaced) = swapped.displaced {
-                            inventory.offer(displaced, false, player.as_ref());
+                            inventory.offer(displaced, true, player.as_ref());
                         }
                         sync_exact_slot(player, hand_snapshot.slot());
                         if let Some(armor_slot) = inventory

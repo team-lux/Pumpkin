@@ -280,6 +280,23 @@ impl Context {
 
         let mut node = node.into();
         node.meta.source = Some(self.metadata.name.clone());
+        // The Wasm command API exposes only the root permission. Mirror the
+        // manager check on the rank branches so help and completion respect it.
+        if full_permission_node == "lux-ranks:command.rank" {
+            for child in node.children.values_mut() {
+                if let crate::command::node::detached::DetachedNode::Literal(literal) = child
+                    && !matches!(literal.meta.literal.as_ref(), "help" | "도움말")
+                {
+                    literal
+                        .owned
+                        .requirements
+                        .0
+                        .push(crate::command::node::Requirement(Arc::new(|source| {
+                            source.has_permission("lux-ranks:command.rankmanage")
+                        })));
+                }
+            }
+        }
         node.owned
             .requirements
             .0

@@ -51,7 +51,7 @@ fn is_enabled_unshadowed_root_literal(
     lowercase: &str,
     literal: &str,
 ) -> bool {
-    !dispatcher.is_disabled(lowercase)
+    !dispatcher.is_hidden(lowercase)
         && (!literal.starts_with("//") || dispatcher.tree.get(&literal[1..]).is_none())
 }
 
@@ -120,6 +120,7 @@ pub fn send_c_commands_packet(
         let redirect_target = node
             .redirect()
             .and_then(|redirection| dispatcher.tree.resolve(redirection))
+            .filter(|id| dispatcher.tree.can_use(*id, source))
             .map(|id| (id.0.get() - 1) as i32);
 
         let satisfies_requirements = node.requirements().evaluate(source);
@@ -185,11 +186,45 @@ pub fn send_c_commands_packet(
     }
 
     let root_node_index = ROOT_NODE_ID.0.get() - 1;
+    redact_unreachable(&mut proto_nodes, root_node_index);
     let packet = CCommands::new(proto_nodes.into(), VarInt(root_node_index as i32));
     player.try_send_client_packet(&packet);
 }
 
+fn redact_unreachable(nodes: &mut [ProtoNode<'_>], root: usize) {
+    let mut visible = vec![false; nodes.len()];
+    let mut pending = vec![root];
+    while let Some(index) = pending.pop() {
+        if std::mem::replace(&mut visible[index], true) {
+            continue;
+        }
+        let node = &nodes[index];
+        pending.extend(node.children.iter().map(|child| child.0 as usize));
+        if let ProtoNodeType::Literal {
+            redirect_target: Some(id),
+            ..
+        }
+        | ProtoNodeType::Argument {
+            redirect_target: Some(id),
+            ..
+        } = node.node_type
+        {
+            pending.push(id as usize);
+        }
+    }
+    // Preserve wire indices for redirects without sending hidden names or arguments.
+    for (node, reachable) in nodes.iter_mut().zip(visible) {
+        if !reachable {
+            *node = ProtoNode {
+                children: Box::default(),
+                node_type: ProtoNodeType::Root,
+            };
+        }
+    }
+}
+
 struct BuilderContext<'a> {
+    source: &'a super::CommandSource,
     enum_values: &'a mut Vec<String>,
     enums: &'a mut Vec<EnumData>,
 }
@@ -202,6 +237,7 @@ pub fn send_bedrock_commands_packet(
     let mut enum_values: Vec<String> = Vec::new();
     let mut enums: Vec<EnumData> = Vec::new();
     let mut commands: Vec<CommandData> = Vec::new();
+    let source = &super::CommandSender::Player(player.clone()).into_source(server);
 
     let tree_nodes: Vec<&AttachedNode> = dispatcher.tree.iter().collect();
 
@@ -239,7 +275,9 @@ pub fn send_bedrock_commands_packet(
             _ => continue,
         };
 
-        if !is_enabled_unshadowed_root_literal(dispatcher, lowercase, name) {
+        if !node.requirements().evaluate(source)
+            || !is_enabled_unshadowed_root_literal(dispatcher, lowercase, name)
+        {
             continue;
         }
 
@@ -258,6 +296,7 @@ pub fn send_bedrock_commands_packet(
         }
 
         let mut ctx = BuilderContext {
+            source,
             enum_values: &mut enum_values,
             enums: &mut enums,
         };
@@ -327,6 +366,9 @@ fn collect_overloads_from_attached(
     for &child_id in child_ids {
         let idx = child_id.0.get() - 1;
         let Some(node) = tree.get(idx) else { continue };
+        if !node.requirements().evaluate(ctx.source) {
+            continue;
+        }
 
         match node {
             AttachedNode::Literal(lit) => {

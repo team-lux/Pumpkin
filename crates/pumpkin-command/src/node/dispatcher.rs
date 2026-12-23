@@ -167,6 +167,11 @@ impl<S: CommandSource> CommandDispatcher<S> {
             || Self::contains_command_name(&self.inactive_plugin_commands, name)
     }
 
+    /// Internal chat routing still dispatches as the player.
+    pub fn is_hidden(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("lux-nations-internal-chat") || self.is_disabled(name)
+    }
+
     fn contains_command_name(commands: &FxHashSet<String>, name: &str) -> bool {
         let name = Self::normalize_command_name(name);
         if commands.contains(&name) {
@@ -652,6 +657,11 @@ impl<S: CommandSource> CommandDispatcher<S> {
         let mut suggestions = Vec::with_capacity(children.len());
 
         for child in children {
+            if !self.tree.can_use(child, &context.source)
+                || (suggestion_parent == ROOT_NODE_ID && self.is_hidden(&self.tree[child].name()))
+            {
+                continue;
+            }
             let builder = SuggestionsBuilder::new(truncated_input, start);
 
             match self.tree.classify_id(child) {
@@ -749,7 +759,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
         for command in self.tree.get_root_children() {
             if self.tree.can_use(command.into(), source) {
                 let meta = &self.tree[command].meta;
-                if self.is_disabled(&meta.literal_lowercase) {
+                if self.is_hidden(&meta.literal_lowercase) {
                     continue;
                 }
                 commands.insert(&meta.literal_lowercase, &meta.description);
@@ -831,6 +841,9 @@ impl<S: CommandSource> CommandDispatcher<S> {
     /// Returns the usage of the given command node.
     #[must_use]
     pub fn get_usage_of_command(&self, command_node: CommandNodeId, source: &S) -> Option<String> {
+        if self.is_hidden(&self.tree[command_node].meta.literal_lowercase) {
+            return None;
+        }
         // We know the root DOES NOT have an executor, so we pass false to `is_optional`.
         self.get_usage_recursive(command_node.into(), source, false, false, None)
             .map(|mut usage| {
@@ -860,6 +873,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
     pub fn get_usage_of_commands(&self, source: &S) -> FxHashMap<CommandNodeId, String> {
         self.get_usage_of_children(ROOT_NODE_ID, source)
             .into_iter()
+            .filter(|(id, _)| !self.is_hidden(&self.tree[*id].name()))
             // This is safe because every child of the root child is a command node.
             .map(|(k, mut v)| {
                 // We add a slash at the beginning for command usage.

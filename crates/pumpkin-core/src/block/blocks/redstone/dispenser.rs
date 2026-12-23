@@ -1472,9 +1472,13 @@ impl DispenserBlock {
 
             let stack = item.split(1);
             equipment.put(slot, stack.clone());
+            let stored = equipment.get(slot);
             drop(equipment);
 
-            living.send_equipment_changes(&[(slot.clone(), stack)]);
+            living.send_equipment_changes(&[(slot.clone(), stored)]);
+            if let Some(player) = entity.get_player() {
+                player.sync_inventory_to_client();
+            }
             let pos = entity.get_entity().pos.load();
             ctx.world.emit_game_event(GameEvent::Equip.name(), pos);
             if let Some(mob) = entity.get_mob() {

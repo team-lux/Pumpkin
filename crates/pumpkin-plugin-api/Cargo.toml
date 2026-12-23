@@ -34,6 +34,12 @@ chat-decoration = []
 # Server-stopping guests require a host that detects the export; this increment
 # supports Wasm guests only, and native WIT guests stay on the canonical world.
 server-stopping = []
+# Adds the separate armor trim policy setter and the opt-in
+# `plugin-with-armor-trim-policy` guest world. Armor-trim-policy guests require
+# a host providing `armor-trim-policy`; only `lux-gui` may call it. This
+# increment supports the standalone world for Wasm guests only; combined-world
+# generation with other opt-in features is not provided yet.
+armor-trim-policy = []
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }

@@ -1,0 +1,31 @@
+package pumpkin:plugin@0.2.1;
+
+/// Opt-in control of the four humanoid armor trim slots on a player.
+interface armor-trim-policy {
+    use player.{player};
+
+    /// An absent pattern and material selects NoTrim. Otherwise both names must
+    /// be valid Minecraft trim registry keys.
+    record trim-choice {
+        pattern: option<string>,
+        material: option<string>,
+    }
+
+    /// Installs the player's four-slot trim policy on a connected player.
+    /// Only `lux-gui` may call this interface. Equipment sync is handled by
+    /// the host. Rejected calls change nothing.
+    set-player-trim-policy: func(
+        player: borrow<player>,
+        head: trim-choice,
+        chest: trim-choice,
+        legs: trim-choice,
+        feet: trim-choice,
+    ) -> result<_, string>;
+}
+
+/// Wasm world that opts into armor trim policy control without changing the
+/// canonical `plugin` world.
+world plugin-with-armor-trim-policy {
+    include plugin;
+    import armor-trim-policy;
+}

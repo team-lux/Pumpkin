@@ -35,6 +35,8 @@ use wasmtime::{Engine, Store};
 
 pub mod advancement;
 pub mod args;
+mod armor_trim_policy;
+mod armor_trim_policy_bindings;
 mod bindings;
 pub mod block_entity;
 pub mod boss_bar;
@@ -1170,6 +1172,10 @@ pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<(
         HasSelf<_>,
     >(linker, |state: &mut PluginHostState| state)?;
     player_tab_state_bindings::pumpkin::plugin::player_tab_state::add_to_linker::<_, HasSelf<_>>(
+        linker,
+        |state: &mut PluginHostState| state,
+    )?;
+    armor_trim_policy_bindings::pumpkin::plugin::armor_trim_policy::add_to_linker::<_, HasSelf<_>>(
         linker,
         |state: &mut PluginHostState| state,
     )?;

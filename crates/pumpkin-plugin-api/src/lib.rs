@@ -32,6 +32,35 @@ use std::sync::{Arc, OnceLock};
 pub use registry::LocalBoxFuture;
 
 pub mod block;
+#[cfg(all(
+    feature = "armor-trim-policy",
+    not(feature = "damage-admission"),
+    not(feature = "rule-dimension-scope"),
+    not(feature = "player-tab-state"),
+    not(feature = "player-scoreboard-state"),
+    not(feature = "console-command-admission"),
+    not(feature = "chat-decoration"),
+    not(feature = "server-stopping"),
+))]
+pub mod armor_trim_policy {
+    //! Opt-in installation of a connected player's four-slot armor trim policy.
+    //!
+    //! Enable the `armor-trim-policy` feature and target the standalone
+    //! `plugin-with-armor-trim-policy` world. The canonical `plugin` world and
+    //! its published interfaces are unchanged, and native WIT guests stay on
+    //! the canonical world. Combined-world generation with other opt-in
+    //! features is not provided yet; with another feature enabled this module
+    //! is not generated.
+    //!
+    //! Only `lux-gui` may call [`set_player_trim_policy`]. Each slot choice
+    //! is either both fields absent for No Trim or both fields set to canonical
+    //! `minecraft:<name>` trim pattern and trim material registry ids. The host
+    //! rejects a disconnected player or invalid choice without changing state,
+    //! normalizes equipped humanoid armor under the equipment lock, and syncs
+    //! the resulting equipment and owner inventory. Unload cleanup is not
+    //! provided in this increment.
+    pub use crate::wit::pumpkin::plugin::armor_trim_policy::{TrimChoice, set_player_trim_policy};
+}
 pub mod core_slime;
 #[cfg(feature = "damage-admission")]
 pub mod damage_admission;
@@ -220,8 +249,21 @@ pub mod wit {
         not(feature = "console-command-admission"),
         not(feature = "chat-decoration"),
         not(feature = "server-stopping"),
+        not(feature = "armor-trim-policy"),
     ))]
     generate_world!("plugin");
+
+    #[cfg(all(
+        feature = "armor-trim-policy",
+        not(feature = "damage-admission"),
+        not(feature = "rule-dimension-scope"),
+        not(feature = "player-tab-state"),
+        not(feature = "player-scoreboard-state"),
+        not(feature = "console-command-admission"),
+        not(feature = "chat-decoration"),
+        not(feature = "server-stopping"),
+    ))]
+    generate_world!("plugin-with-armor-trim-policy");
 
     #[cfg(all(
         feature = "damage-admission",

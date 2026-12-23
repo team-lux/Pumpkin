@@ -28,7 +28,7 @@
 use crate::{
     container_click::MouseClick,
     entity_equipment::{ArmorSlotTransition, EquipmentSlotSnapshot},
-    player::player_inventory::PlayerInventory,
+    player::player_inventory::{PlayerArmorSlotSwapResult, PlayerInventory},
     slot::{NormalSlot, Slot},
     sync_handler::{SyncHandler, TrackedStack},
 };
@@ -544,6 +544,87 @@ fn apply_player_armor_throw_effect(
     }
     if let Some(stack) = effect.equipment {
         player.enqueue_equipment_change(equipment_slot, &stack);
+    }
+}
+
+fn apply_player_armor_swap_effect(
+    player: &dyn InventoryPlayer,
+    slot: &Arc<dyn Slot>,
+    target: &PlayerArmorTarget,
+    button: usize,
+    result: PlayerArmorSlotSwapResult,
+) {
+    let PlayerArmorSlotSwapResult::Swapped(swap) = result else {
+        return;
+    };
+    if let Some(taken) = swap.taken {
+        slot.on_take_item(player, &taken);
+    }
+    if let Some(mut displaced) = swap.displaced {
+        target.inventory.insert_stack_anywhere(&mut displaced);
+        if !displaced.is_empty() {
+            player.drop_item(displaced, true);
+        }
+    }
+    player.enqueue_equipment_change(target.snapshot.slot(), &swap.armor);
+    if button == PlayerInventory::OFF_HAND_SLOT {
+        player.enqueue_equipment_change(&EquipmentSlot::OFF_HAND, &swap.button);
+    }
+    slot.mark_dirty();
+}
+
+fn swap_player_armor_slot(
+    player: &dyn InventoryPlayer,
+    target: &PlayerArmorTarget,
+    slot: &Arc<dyn Slot>,
+    button: usize,
+    can_put: bool,
+    can_grab: bool,
+) {
+    let inventory = &target.inventory;
+    let Some(button_snapshot) = inventory.snapshot_slot(button) else {
+        return;
+    };
+    let button_stack = button_snapshot.stack().clone();
+    let armor_stack = target.snapshot.stack().clone();
+    if button_stack.is_empty() && armor_stack.is_empty() {
+        return;
+    }
+
+    if !button_stack.is_empty() && (!can_put || !slot.can_insert(&button_stack)) {
+        return;
+    }
+    if !armor_stack.is_empty() && !can_grab {
+        return;
+    }
+    // 0 for an empty button stack: nothing is put into the armor slot.
+    let max_count = if button_stack.is_empty() {
+        0
+    } else {
+        slot.get_max_item_count_for_stack(&button_stack)
+    };
+    let swap = || {
+        inventory.swap_slot_with_armor_if_unchanged(
+            button,
+            &button_snapshot,
+            &target.snapshot,
+            max_count,
+        )
+    };
+    let result = if armor_stack.is_empty() {
+        Some(swap())
+    } else {
+        let mut result = None;
+        let allowed = slot.with_take_items_allowed(player, &mut || {
+            result = Some(swap());
+        });
+        if !allowed {
+            return;
+        }
+        result
+    };
+    if let Some(result) = result {
+        apply_player_armor_swap_effect(player, slot, target, button, result);
     }
 }
 
@@ -1935,11 +2016,24 @@ pub trait ScreenHandler: Send + Sync {
                 return;
             }
             let player_inventory = player.get_inventory();
-            let mut button_stack = player_inventory.get_stack(button as usize);
             let source_slot = self.get_behaviour().slots[slot_index as usize].clone();
-            let source_stack = source_slot.get_cloned_stack();
             let can_put = self.get_behaviour().can_put_in_slot(slot_index as usize);
             let can_grab = self.get_behaviour().can_grab_from_slot(slot_index as usize);
+
+            if let Some(target) = capture_player_armor_target(player, &source_slot) {
+                swap_player_armor_slot(
+                    player,
+                    &target,
+                    &source_slot,
+                    button as usize,
+                    can_put,
+                    can_grab,
+                );
+                return;
+            }
+
+            let mut button_stack = player_inventory.get_stack(button as usize);
+            let source_stack = source_slot.get_cloned_stack();
 
             if !button_stack.is_empty() || !source_stack.is_empty() {
                 if button_stack.is_empty() {

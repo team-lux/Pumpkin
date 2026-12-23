@@ -12,7 +12,7 @@ use crate::screen_handler::InventoryPlayer;
 use crate::storage_identity::{StorageIdentity, next_generation};
 
 use crate::inventory::{Clearable, Inventory};
-use pumpkin_data::data_component_impl::{EquipmentSlot, EquippableImpl};
+use pumpkin_data::data_component_impl::{EquipmentSlot, EquipmentType, EquippableImpl};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_nbt::{NbtCompound, tag::NbtTag};
@@ -365,6 +365,20 @@ pub struct HandArmorSwap {
 
 pub enum HandArmorSwapResult {
     Swapped(HandArmorSwap),
+    Conflict,
+    Unchanged,
+}
+
+/// Result of an atomic hotbar/off-hand swap with a player armor slot.
+pub struct PlayerArmorSlotSwap {
+    pub button: ItemStack,
+    pub armor: ItemStack,
+    pub taken: Option<ItemStack>,
+    pub displaced: Option<ItemStack>,
+}
+
+pub enum PlayerArmorSlotSwapResult {
+    Swapped(PlayerArmorSlotSwap),
     Conflict,
     Unchanged,
 }
@@ -1132,6 +1146,118 @@ impl PlayerInventory {
             hand: next_hand,
             equipped: transition.stored,
             displaced: (multiple && !transition.outgoing.is_empty()).then_some(transition.outgoing),
+        })
+    }
+
+    /// Atomically swaps a hotbar or off-hand slot with a validated humanoid
+    /// armor slot under the installed trim policy.
+    ///
+    /// `displaced` is returned when the button stack overflowed the armor slot
+    /// over an occupied one, so callers can insert or drop it after releasing
+    /// all inventory locks. No slot callbacks or packet sends run here.
+    #[must_use]
+    pub fn swap_slot_with_armor_if_unchanged(
+        &self,
+        button: usize,
+        button_snapshot: &SlotSnapshot,
+        armor_snapshot: &EquipmentSlotSnapshot,
+        max_count: u8,
+    ) -> PlayerArmorSlotSwapResult {
+        if armor_snapshot.slot().slot_type() != EquipmentType::HumanoidArmor {
+            return PlayerArmorSlotSwapResult::Unchanged;
+        }
+        let is_main = button < Self::HOTBAR_SIZE;
+        let is_offhand = button == Self::OFF_HAND_SLOT;
+        if (!is_main && !is_offhand) || button_snapshot.slot != button {
+            return PlayerArmorSlotSwapResult::Conflict;
+        }
+        if is_main {
+            if !matches!(button_snapshot.target, SlotSnapshotTarget::Main)
+                || self.main_inventory.identity() != button_snapshot.storage_identity
+            {
+                return PlayerArmorSlotSwapResult::Conflict;
+            }
+        } else if self.equipment_slots.get(&button) != Some(&EquipmentSlot::OFF_HAND)
+            || !matches!(
+                &button_snapshot.target,
+                SlotSnapshotTarget::Equipment(slot) if slot == &EquipmentSlot::OFF_HAND
+            )
+        {
+            return PlayerArmorSlotSwapResult::Conflict;
+        }
+        let source = button_snapshot.stack();
+        let armor = armor_snapshot.stack();
+        if source.is_empty() && armor.is_empty() {
+            return PlayerArmorSlotSwapResult::Unchanged;
+        }
+        if !source.is_empty() && max_count == 0 {
+            return PlayerArmorSlotSwapResult::Unchanged;
+        }
+
+        // Lock main before equipment to match the other player transfers.
+        let mut main = self
+            .main_inventory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut equipment = self
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if is_main {
+            if self.main_inventory.identity() != button_snapshot.storage_identity
+                || main.generation(button) != Some(button_snapshot.generation)
+                || !main[button].are_equal(button_snapshot.stack())
+            {
+                return PlayerArmorSlotSwapResult::Conflict;
+            }
+        } else if equipment.storage_identity() != button_snapshot.storage_identity
+            || equipment.generation(&EquipmentSlot::OFF_HAND) != button_snapshot.generation
+            || !equipment
+                .get(&EquipmentSlot::OFF_HAND)
+                .are_equal(button_snapshot.stack())
+        {
+            return PlayerArmorSlotSwapResult::Conflict;
+        }
+        if !equipment.matches_snapshot(armor_snapshot) {
+            return PlayerArmorSlotSwapResult::Conflict;
+        }
+
+        let source_is_empty = source.is_empty();
+        let armor_is_empty = armor.is_empty();
+        let exceeds = !source_is_empty && source.item_count > max_count;
+        let (incoming, split_button) = if source_is_empty {
+            (ItemStack::EMPTY.clone(), None)
+        } else if exceeds {
+            let mut remainder = source.clone();
+            let incoming = remainder.split(max_count);
+            (incoming, Some(remainder))
+        } else {
+            (source.clone(), None)
+        };
+        let Some(ArmorSlotTransition { stored, outgoing }) =
+            equipment.transition_armor_slot_if_unchanged(armor_snapshot, &incoming)
+        else {
+            return PlayerArmorSlotSwapResult::Conflict;
+        };
+        let next_button = if !source_is_empty && (armor_is_empty || exceeds) {
+            split_button.unwrap_or_else(|| ItemStack::EMPTY.clone())
+        } else {
+            outgoing.clone()
+        };
+        let taken = (source_is_empty || !armor_is_empty).then(|| outgoing.clone());
+        let displaced = (!source_is_empty && !armor_is_empty && exceeds).then_some(outgoing);
+        if is_main {
+            // Generation was verified above under this same write lock, so
+            // this write cannot race a stale snapshot.
+            main[button] = next_button.clone();
+        } else {
+            equipment.put(&EquipmentSlot::OFF_HAND, next_button.clone());
+        }
+        PlayerArmorSlotSwapResult::Swapped(PlayerArmorSlotSwap {
+            button: next_button,
+            armor: stored,
+            taken,
+            displaced,
         })
     }
 

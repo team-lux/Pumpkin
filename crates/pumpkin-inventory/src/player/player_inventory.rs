@@ -7,12 +7,12 @@
 //! The first 9 slots of the main inventory are the hotbar (accessible with number keys).
 //! Slots 0-35 are the main inventory, with slot 40 being the off-hand slot.
 
-use crate::entity_equipment::EntityEquipment;
+use crate::entity_equipment::{ArmorSlotTransition, EntityEquipment, EquipmentSlotSnapshot};
 use crate::screen_handler::InventoryPlayer;
 use crate::storage_identity::{StorageIdentity, next_generation};
 
 use crate::inventory::{Clearable, Inventory};
-use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::data_component_impl::{EquipmentSlot, EquippableImpl};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_nbt::{NbtCompound, tag::NbtTag};
@@ -354,6 +354,19 @@ pub enum SnapshotSlotRemoval {
     /// The slot still matched the snapshot, but it was empty or the predicate
     /// rejected its stack, so nothing was removed.
     NotMatched,
+}
+
+/// Result of an atomic hand-to-humanoid-armor transition.
+pub struct HandArmorSwap {
+    pub hand: ItemStack,
+    pub equipped: ItemStack,
+    pub displaced: Option<ItemStack>,
+}
+
+pub enum HandArmorSwapResult {
+    Swapped(HandArmorSwap),
+    Conflict,
+    Unchanged,
 }
 
 impl SlotSnapshot {
@@ -981,6 +994,145 @@ impl PlayerInventory {
                 Some(action(selection_generation))
             }
         }
+    }
+
+    /// Swaps one item from a hand into a validated humanoid armor slot.
+    ///
+    /// `displaced` is returned only when the hand had more than one item, so
+    /// callers can offer it after all inventory locks have been released.
+    #[must_use]
+    pub fn swap_hand_to_armor_if_unchanged(
+        &self,
+        hand: Hand,
+        hand_snapshot: &SlotSnapshot,
+        armor_snapshot: &EquipmentSlotSnapshot,
+        creative: bool,
+    ) -> HandArmorSwapResult {
+        let _selection = self
+            .selection_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match hand {
+            Hand::Left if hand_snapshot.slot != Self::OFF_HAND_SLOT => {
+                return HandArmorSwapResult::Conflict;
+            }
+            Hand::Right
+                if hand_snapshot.slot >= Self::HOTBAR_SIZE
+                    || self.selected_slot.load(Ordering::Relaxed) as usize
+                        != hand_snapshot.slot
+                    || hand_snapshot.selection_generation
+                        != Some(self.selection_generation.load(Ordering::Relaxed)) =>
+            {
+                return HandArmorSwapResult::Conflict;
+            }
+            _ => {}
+        }
+        if armor_snapshot.slot() != &EquipmentSlot::HEAD
+            && armor_snapshot.slot() != &EquipmentSlot::CHEST
+            && armor_snapshot.slot() != &EquipmentSlot::LEGS
+            && armor_snapshot.slot() != &EquipmentSlot::FEET
+        {
+            return HandArmorSwapResult::Unchanged;
+        }
+
+        let mut main = self
+            .main_inventory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut equipment = self
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hand_is_main = matches!(hand_snapshot.target, SlotSnapshotTarget::Main)
+            && hand_snapshot.slot < Self::MAIN_SIZE
+            && self.main_inventory.identity() == hand_snapshot.storage_identity
+            && main.generation(hand_snapshot.slot) == Some(hand_snapshot.generation)
+            && main[hand_snapshot.slot].are_equal(hand_snapshot.stack());
+        let hand_equipment_slot = match (&hand, &hand_snapshot.target) {
+            (Hand::Left, SlotSnapshotTarget::Equipment(slot))
+                if *slot == EquipmentSlot::OFF_HAND =>
+            {
+                Some(slot)
+            }
+            _ => None,
+        };
+        let hand_is_equipment = hand_equipment_slot.is_some_and(|slot| {
+            self.equipment_slots.get(&hand_snapshot.slot) == Some(slot)
+                && equipment.storage_identity() == hand_snapshot.storage_identity
+                && equipment.generation(slot) == hand_snapshot.generation
+                && equipment.get(slot).are_equal(hand_snapshot.stack())
+        });
+        if (!hand_is_main && !hand_is_equipment) || !equipment.matches_snapshot(armor_snapshot) {
+            return HandArmorSwapResult::Conflict;
+        }
+
+        let held = hand_snapshot.stack();
+        if held.is_empty() {
+            return HandArmorSwapResult::Conflict;
+        }
+        let Some(equippable) = held.get_data_component::<EquippableImpl>() else {
+            return HandArmorSwapResult::Unchanged;
+        };
+        if !equippable.swappable
+            || equippable.slot != armor_snapshot.slot()
+            || equippable
+                .allowed_entities
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&pumpkin_data::entity::EntityType::PLAYER))
+        {
+            return HandArmorSwapResult::Unchanged;
+        }
+        let current = equipment.get(armor_snapshot.slot());
+        if current.has_prevent_armor_change() && !creative
+            || current.are_items_and_components_equal(held)
+        {
+            return HandArmorSwapResult::Unchanged;
+        }
+        let multiple = held.item_count > 1;
+        let (next_hand, incoming) = if multiple {
+            (
+                if creative {
+                    held.clone()
+                } else {
+                    held.copy_with_count(held.item_count - 1)
+                },
+                held.copy_with_count(1),
+            )
+        } else {
+            (
+                if creative && current.is_empty() {
+                    held.clone()
+                } else {
+                    equipment.clean_outgoing_trim_clone(armor_snapshot.slot(), &current)
+                },
+                held.clone(),
+            )
+        };
+        let Some(transition): Option<ArmorSlotTransition> =
+            equipment.transition_armor_slot_if_unchanged(armor_snapshot, &incoming)
+        else {
+            return HandArmorSwapResult::Conflict;
+        };
+        if hand_is_main {
+            let replaced = main.replace_if_generation(
+                hand_snapshot.slot,
+                hand_snapshot.generation,
+                next_hand.clone(),
+            );
+            if !replaced {
+                return HandArmorSwapResult::Conflict;
+            }
+        } else {
+            let Some(slot) = hand_equipment_slot else {
+                return HandArmorSwapResult::Conflict;
+            };
+            equipment.put(slot, next_hand.clone());
+        }
+        HandArmorSwapResult::Swapped(HandArmorSwap {
+            hand: next_hand,
+            equipped: transition.stored,
+            displaced: (multiple && !transition.outgoing.is_empty()).then_some(transition.outgoing),
+        })
     }
 
     /// Returns whether the exact slot of `snapshot` still belongs to the same

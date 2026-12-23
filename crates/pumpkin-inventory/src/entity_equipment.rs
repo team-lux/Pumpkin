@@ -243,6 +243,12 @@ impl Deref for EntityEquipmentGuard<'_> {
 }
 
 impl EntityEquipmentGuard<'_> {
+    pub(crate) fn matches_snapshot(&self, snapshot: &EquipmentSlotSnapshot) -> bool {
+        snapshot.storage_identity == self.identity
+            && self.state.generation(snapshot.slot()) == snapshot.generation()
+            && self.state.get(snapshot.slot()).are_equal(snapshot.stack())
+    }
+
     /// Equips an item in a slot, returning the previous item and bumping the
     /// slot's mutation generation.
     pub fn put(&mut self, slot: &EquipmentSlot, stack: ItemStack) -> ItemStack {

@@ -5,7 +5,9 @@ use crate::plugin::{
     java_remove_on_interaction_stack_in_slot_from_snapshot, potion_use_denied_in, use_denied_in,
 };
 use pumpkin_inventory::Inventory;
-use pumpkin_inventory::player::player_inventory::{SlotSnapshot, SnapshotSlotRemoval};
+use pumpkin_inventory::player::player_inventory::{
+    HandArmorSwapResult, SlotSnapshot, SnapshotSlotRemoval,
+};
 use pumpkin_util::version::JavaMinecraftVersion;
 
 enum PreparedActiveHand {
@@ -305,6 +307,68 @@ impl JavaClient {
             })
             .map(|equippable| equippable.slot.clone());
         if let Some(slot) = equipment_slot {
+            if slot.slot_type() == pumpkin_data::data_component_impl::EquipmentType::HumanoidArmor {
+                let Some(hand_snapshot) = hand_snapshot else {
+                    return prepared;
+                };
+                let armor_snapshot = inventory
+                    .entity_equipment
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot_slot(&slot);
+                match inventory.swap_hand_to_armor_if_unchanged(
+                    hand,
+                    hand_snapshot,
+                    &armor_snapshot,
+                    player.gamemode.load() == GameMode::Creative,
+                ) {
+                    HandArmorSwapResult::Swapped(swapped) => {
+                        player.enqueue_equipment_change(&slot, &swapped.equipped);
+                        if let Some(displaced) = swapped.displaced {
+                            inventory.offer(displaced, false, player.as_ref());
+                        }
+                        sync_exact_slot(player, hand_snapshot.slot());
+                        if let Some(armor_slot) = inventory
+                            .equipment_slots
+                            .iter()
+                            .find_map(|(index, mapped)| (*mapped == slot).then_some(*index))
+                        {
+                            force_inventory_slot(player, armor_slot);
+                        }
+                        player
+                            .player_screen_handler
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .send_content_updates();
+                    }
+                    HandArmorSwapResult::Conflict => {
+                        sync_exact_slot(player, hand_snapshot.slot());
+                        if let Some(armor_slot) = inventory
+                            .equipment_slots
+                            .iter()
+                            .find_map(|(index, mapped)| (*mapped == slot).then_some(*index))
+                        {
+                            force_inventory_slot(player, armor_slot);
+                        }
+                        let current = inventory
+                            .entity_equipment
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&slot);
+                        player
+                            .living_entity
+                            .send_equipment_changes(&[(slot, current)]);
+                        if let PreparedActiveHand::Started(generation) = prepared {
+                            player
+                                .living_entity
+                                .clear_active_hand_if_generation(generation);
+                        }
+                        return PreparedActiveHand::Rejected;
+                    }
+                    HandArmorSwapResult::Unchanged => {}
+                }
+                return prepared;
+            }
             // The equipment lock has to be released before touching the hand again:
             // the off hand lives in the same map, so holding it here would deadlock.
             let current_equipped = inventory

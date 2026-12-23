@@ -13,8 +13,10 @@
 //! Armor trim policy is opt-in and explicit. Installing a policy can rewrite
 //! equipped armor in place and bump only those slots' generations, so stack
 //! and slot clones read before installation are stale and callers must resync
-//! affected consumers. Incoming and outgoing trim helpers return new clones
-//! and never mutate storage or generations themselves.
+//! affected consumers. Direct writes through [`EntityEquipmentGuard::put`],
+//! [`EntityEquipmentGuard::remove`], and snapshot commits apply the installed
+//! policy; trim clone helpers return new clones and never mutate storage or
+//! generations themselves.
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -183,7 +185,8 @@ impl EntityEquipment {
     }
 
     /// Replaces a slot only while its storage identity and generation still
-    /// match the snapshot.
+    /// match the snapshot. An installed trim policy normalizes an eligible
+    /// trimmable armor replacement before writing.
     #[must_use]
     pub fn commit_slot_if_unchanged(
         &self,
@@ -249,32 +252,66 @@ impl EntityEquipmentGuard<'_> {
             && self.state.get(snapshot.slot()).are_equal(snapshot.stack())
     }
 
+    fn trim_policy_for_slot(&self, slot: &EquipmentSlot) -> Option<ArmorTrimPolicy> {
+        self.state
+            .armor_trim_policy()
+            .copied()
+            .filter(|policy| policy.selection(slot).is_some())
+    }
+
     /// Equips an item in a slot, returning the previous item and bumping the
     /// slot's mutation generation.
+    ///
+    /// Under an installed trim policy, trimmable armor written to a humanoid
+    /// armor slot is normalized for that slot, and the returned previous stack
+    /// has its trim cleared for the outgoing path. Other slots and disabled
+    /// policies pass both stacks through unchanged.
     pub fn put(&mut self, slot: &EquipmentSlot, stack: ItemStack) -> ItemStack {
-        self.state.put(slot, stack)
+        let Some(policy) = self.trim_policy_for_slot(slot) else {
+            return self.state.put(slot, stack);
+        };
+        let normalized = normalize_incoming_trim(&policy, slot, &stack);
+        let previous = self.state.put(slot, normalized);
+        clean_outgoing_trim(&policy, slot, &previous)
     }
 
     /// Removes an item from a slot, returning the removed stack and bumping the
-    /// slot's mutation generation.
+    /// slot's mutation generation. Under an installed trim policy, returned
+    /// trimmable armor in a humanoid armor slot has its trim cleared.
     pub fn remove(&mut self, slot: &EquipmentSlot) -> ItemStack {
-        self.state.remove(slot)
+        let Some(policy) = self.trim_policy_for_slot(slot) else {
+            return self.state.remove(slot);
+        };
+        let removed = self.state.remove(slot);
+        clean_outgoing_trim(&policy, slot, &removed)
     }
 
     /// Returns mutable access to an occupied slot, bumping its mutation
-    /// generation.
+    /// generation. Under an installed trim policy, stored humanoid armor is
+    /// normalized before access; mutations through the returned reference are
+    /// written as-is.
     pub fn get_mut(&mut self, slot: &EquipmentSlot) -> Option<&mut ItemStack> {
-        self.state.get_mut(slot)
+        let policy = self.trim_policy_for_slot(slot);
+        let stack = self.state.get_mut(slot)?;
+        if let Some(policy) = policy {
+            let normalized = normalize_incoming_trim(&policy, slot, stack);
+            if !stack.are_equal(&normalized) {
+                *stack = normalized;
+            }
+        }
+        Some(stack)
     }
 
     /// Returns mutable access to every stored entry, conservatively bumping
-    /// every occupied slot's mutation generation.
+    /// every occupied slot's mutation generation. Mutations through this
+    /// iterator are not re-normalized against an installed trim policy.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut ItemStack> + '_ {
         self.state.values_mut()
     }
 
     /// Takes and returns all stored equipment, bumping the mutation generation
-    /// of every occupied slot.
+    /// of every occupied slot. Under an installed trim policy, returned
+    /// trimmable armor in humanoid armor slots has its trim cleared.
     #[must_use]
     pub fn take_all(&mut self) -> HashMap<EquipmentSlot, ItemStack> {
         let policy = self.state.armor_trim_policy().copied();
@@ -335,8 +372,9 @@ impl EntityEquipmentGuard<'_> {
     /// [`ArmorTrimChoice::NoTrim`], only when a policy is installed, `slot` is
     /// one of the four humanoid armor slots, and `stack` is non-empty
     /// trimmable armor. Other components are preserved. The caller must write
-    /// the returned clone explicitly and resync affected consumers; [`Self::put`]
-    /// and [`Self::remove`] do not apply trim policy.
+    /// the returned clone explicitly and resync affected consumers. This
+    /// helper is a side-effect-free preview; [`Self::put`], snapshot commits,
+    /// and transitions apply the same normalization when writing.
     #[must_use]
     pub fn normalize_incoming_trim_clone(
         &self,
@@ -355,10 +393,12 @@ impl EntityEquipmentGuard<'_> {
     /// Clears `minecraft:trim` only when a policy is installed, `slot` is one
     /// of the four humanoid armor slots, and `stack` is non-empty trimmable
     /// armor. Cleanup also covers equipment whose slot component changed
-    /// while worn. Other components are preserved. The caller must discard or
+    /// while worn. Other components are preserved. Outgoing cleanup is also
+    /// applied by [`Self::put`] to its returned previous stack, by
+    /// [`Self::remove`], [`Self::take_all`], and by transitions; this helper
+    /// remains for non-mutating pre-read clones. The caller must discard or
     /// resync any pre-read clones and explicitly return this clone from
-    /// removal/drop paths; [`Self::put`] and [`Self::remove`] do not apply trim
-    /// policy.
+    /// removal/drop paths.
     #[must_use]
     pub fn clean_outgoing_trim_clone(&self, slot: &EquipmentSlot, stack: &ItemStack) -> ItemStack {
         self.state.armor_trim_policy().map_or_else(
@@ -381,10 +421,24 @@ impl EntityEquipmentGuard<'_> {
     /// Replaces a slot only while its storage identity and generation still
     /// match the snapshot.
     ///
-    /// A failed comparison writes nothing and leaves the generation unchanged;
-    /// a successful commit bumps the slot's generation once.
+    /// Under an installed trim policy, a trimmable armor replacement for a
+    /// humanoid armor slot is normalized before writing. A failed comparison
+    /// writes nothing and leaves the generation unchanged; a successful
+    /// commit bumps the slot's generation once.
     #[must_use]
     pub fn commit_slot_if_unchanged(
+        &mut self,
+        snapshot: &EquipmentSlotSnapshot,
+        replacement: ItemStack,
+    ) -> bool {
+        let replacement = match self.trim_policy_for_slot(&snapshot.slot) {
+            Some(policy) => normalize_incoming_trim(&policy, &snapshot.slot, &replacement),
+            None => replacement,
+        };
+        self.commit_slot_if_unchanged_raw(snapshot, replacement)
+    }
+
+    fn commit_slot_if_unchanged_raw(
         &mut self,
         snapshot: &EquipmentSlotSnapshot,
         replacement: ItemStack,
@@ -427,7 +481,7 @@ impl EntityEquipmentGuard<'_> {
             Some(policy) => normalize_incoming_trim(&policy, snapshot.slot(), incoming),
             None => incoming.clone(),
         };
-        if !self.commit_slot_if_unchanged(snapshot, stored.clone()) {
+        if !self.commit_slot_if_unchanged_raw(snapshot, stored.clone()) {
             return None;
         }
         Some(ArmorSlotTransition {

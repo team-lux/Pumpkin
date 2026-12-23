@@ -1299,9 +1299,23 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         let player = self.get(&player)?;
         let server = self.require_server()?;
 
+        // Permission changes must apply a new chunk-send radius promptly, not
+        // only at the next chunk crossing.
+        let affects_view_distance = server
+            .advanced_config
+            .networking
+            .java
+            .additional_view_distance
+            .contains_key(&node);
         server
             .permission_manager
             .set_permission(player.gameprofile.id, node, value);
+        if affects_view_distance {
+            let task_player = player.clone();
+            player.spawn_task(async move {
+                pumpkin_core::world::chunker::update_position(&task_player);
+            });
+        }
 
         Ok(())
     }
@@ -1310,9 +1324,21 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         let player = self.get(&player)?;
         let server = self.require_server()?;
 
+        let affects_view_distance = server
+            .advanced_config
+            .networking
+            .java
+            .additional_view_distance
+            .contains_key(&node);
         server
             .permission_manager
             .unset_permission(&player.gameprofile.id, &node);
+        if affects_view_distance {
+            let task_player = player.clone();
+            player.spawn_task(async move {
+                pumpkin_core::world::chunker::update_position(&task_player);
+            });
+        }
 
         Ok(())
     }

@@ -1,9 +1,12 @@
 use pumpkin_util::math::vector2::Vector2;
-use std::{num::NonZero, sync::Arc};
+use std::{
+    num::NonZero,
+    sync::{Arc, atomic::Ordering},
+};
 
 use pumpkin_protocol::{
     bedrock::client::network_chunk_publisher_update::CNetworkChunkPublisherUpdate,
-    java::client::play::CCenterChunk,
+    java::client::play::{CCenterChunk, CSetChunkCacheRadius},
 };
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 
@@ -12,6 +15,9 @@ use crate::{
     net::ClientPlatform,
 };
 
+/// Base view distance: the client-requested value clamped to the configured
+/// maximum. Entity visibility uses this; chunk sending may exceed it via
+/// [`get_send_view_distance`].
 pub fn get_view_distance(player: &Player) -> NonZero<u8> {
     let fallback = NonZero::new(2).unwrap_or(NonZero::<u8>::MIN);
     let Some(server) = player.world().server.upgrade() else {
@@ -19,6 +25,77 @@ pub fn get_view_distance(player: &Player) -> NonZero<u8> {
     };
     let max_view_distance = match player.client.as_ref() {
         ClientPlatform::Java(_) => server.advanced_config.networking.java.view_distance,
+        ClientPlatform::Bedrock(_) => server.advanced_config.networking.bedrock.view_distance,
+        ClientPlatform::SimulatedPlayer(_) => fallback,
+    };
+    player
+        .config
+        .load()
+        .view_distance
+        .clamp(fallback, max_view_distance)
+}
+
+/// Highest additional view distance granted to the player by permission
+/// (`additional_view_distance` config), cached against the permission
+/// manager version. Java only; other platforms get no bonus.
+fn get_additional_view_distance(player: &Player, server: &crate::server::Server) -> u8 {
+    let epoch = server.permission_manager.version.load(Ordering::Relaxed);
+    if player.cached_additional_view_epoch.load(Ordering::Relaxed) == epoch {
+        return player
+            .cached_additional_view_distance
+            .load(Ordering::Relaxed);
+    }
+    let level = player.permission_lvl.load();
+    let bonus = server
+        .advanced_config
+        .networking
+        .java
+        .additional_view_distance
+        .iter()
+        .filter(|(node, _)| {
+            server
+                .permission_manager
+                .has_permission(&player.gameprofile.id, node, level)
+        })
+        .map(|(_, value)| *value)
+        .max()
+        .unwrap_or(0);
+    player
+        .cached_additional_view_distance
+        .store(bonus, Ordering::Relaxed);
+    player
+        .cached_additional_view_epoch
+        .store(epoch, Ordering::Relaxed);
+    bonus
+}
+
+/// Chunk-send view distance: like [`get_view_distance`], plus any additional
+/// distance granted by permission. Only widens the watched section (and its
+/// load ticket); entity visibility and simulation are unchanged.
+pub fn get_send_view_distance(player: &Player) -> NonZero<u8> {
+    let fallback = NonZero::new(2).unwrap_or(NonZero::<u8>::MIN);
+    let Some(server) = player.world().server.upgrade() else {
+        return fallback;
+    };
+    let max_view_distance = match player.client.as_ref() {
+        ClientPlatform::Java(_) => {
+            let base = server.advanced_config.networking.java.view_distance;
+            if server
+                .advanced_config
+                .networking
+                .java
+                .additional_view_distance
+                .is_empty()
+            {
+                base
+            } else {
+                let total = base
+                    .get()
+                    .saturating_add(get_additional_view_distance(player, &server))
+                    .min(pumpkin_config::MAX_VIEW_DISTANCE);
+                NonZero::new(total).unwrap_or(base)
+            }
+        }
         ClientPlatform::Bedrock(_) => server.advanced_config.networking.bedrock.view_distance,
         ClientPlatform::SimulatedPlayer(_) => fallback,
     };
@@ -58,7 +135,9 @@ pub fn update_position(player: &Arc<Player>) {
     //     return;
     // }
 
-    let view_distance = get_view_distance(player);
+    // Chunk sending uses the send distance (base + permission bonus); entity
+    // visibility keeps using the base distance in the entity tracker.
+    let view_distance = get_send_view_distance(player);
     let new_cylindrical = Cylindrical::new(new_chunk_center, view_distance);
 
     if old_cylindrical == new_cylindrical {
@@ -71,6 +150,17 @@ pub fn update_position(player: &Arc<Player>) {
                 chunk_x: new_chunk_center.x.into(),
                 chunk_z: new_chunk_center.y.into(),
             });
+            // The login packet only advertises the base view distance, so tell
+            // the client the effective send radius when it changes (or first).
+            if player.last_sent_chunk_radius.load(Ordering::Relaxed) != view_distance.get()
+                && java_client.try_send_packet(&CSetChunkCacheRadius::new(
+                    i32::from(view_distance.get()).into(),
+                ))
+            {
+                player
+                    .last_sent_chunk_radius
+                    .store(view_distance.get(), Ordering::Relaxed);
+            }
         }
         ClientPlatform::Bedrock(bedrock_client) => {
             if let Ok(data) = bedrock_client.serialize_packet(&CNetworkChunkPublisherUpdate::new(

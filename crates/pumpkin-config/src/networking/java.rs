@@ -1,5 +1,6 @@
 use crate::{AuthenticationConfig, BookSizeConfig, CompressionConfig, PacketLimiterConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZero;
 use toml_spanner::{Context, Failed, FromToml, Item};
@@ -30,6 +31,12 @@ pub struct JavaConfig {
     /// The maximum simulated view distance.
     #[toml(default = Self::default().simulation_distance, with = crate::toml_adapters::serde_value)]
     pub simulation_distance: NonZero<u8>,
+    /// Extra chunk-send view distance granted per permission node, added to
+    /// `view_distance` for players holding the node (highest granted value wins).
+    /// Entity visibility keeps using `view_distance`; simulation is unchanged.
+    /// The effective total is clamped to the maximum view distance.
+    #[toml(default = Self::default().additional_view_distance)]
+    pub additional_view_distance: HashMap<String, u8>,
     /// Time interval in seconds between keep-alive packets sent to Java clients.
     #[serde(
         alias = "keep-alive-time",
@@ -70,6 +77,7 @@ impl Default for JavaConfig {
             max_players: 1000,
             view_distance,
             simulation_distance,
+            additional_view_distance: HashMap::new(),
             keep_alive_time: 15,
             compression: CompressionConfig::default(),
             motd: "A blazingly fast Pumpkin server!".to_string(),
@@ -110,6 +118,33 @@ mod tests {
     fn default_keep_alive_time() {
         let config = JavaConfig::default();
         assert_eq!(config.keep_alive_time, 15);
+    }
+
+    #[test]
+    fn additional_view_distance_deserialization() {
+        let config: JavaConfig = toml::from_str(
+            r#"
+            [additional_view_distance]
+            "lux-ranks:distance.plus" = 2
+            "lux-ranks:distance.max" = 6
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .additional_view_distance
+                .get("lux-ranks:distance.plus"),
+            Some(&2)
+        );
+        assert_eq!(
+            config
+                .additional_view_distance
+                .get("lux-ranks:distance.max"),
+            Some(&6)
+        );
+
+        let empty: JavaConfig = toml::from_str("").unwrap();
+        assert!(empty.additional_view_distance.is_empty());
     }
 
     #[test]

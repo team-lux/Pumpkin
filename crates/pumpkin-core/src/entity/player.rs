@@ -13,7 +13,9 @@ use std::collections::{HashMap, VecDeque};
 use std::f64::consts::TAU;
 use std::num::NonZero;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -773,6 +775,12 @@ pub struct Player {
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
+    /// Cached additional chunk-send view distance from permissions, valid only
+    /// while `additional_view_epoch` matches the permission manager version.
+    pub cached_additional_view_distance: AtomicU8,
+    pub cached_additional_view_epoch: AtomicU64,
+    /// Last chunk-cache radius sent to a Java client (0 = none sent yet/max unset).
+    pub last_sent_chunk_radius: AtomicU8,
     /// The last time the player performed an action (for idle timeout).
     pub last_action_time: AtomicCell<Instant>,
     /// The ping in millis.
@@ -1145,6 +1153,9 @@ impl Player {
                 // Since 1 is not possible in vanilla it is used as uninit
                 NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
             )),
+            cached_additional_view_distance: AtomicU8::new(0),
+            cached_additional_view_epoch: AtomicU64::new(u64::MAX),
+            last_sent_chunk_radius: AtomicU8::new(0),
             last_action_time: AtomicCell::new(std::time::Instant::now()),
             ping: AtomicU32::new(0),
             last_attacked_ticks: AtomicU32::new(0),

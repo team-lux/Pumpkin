@@ -1,6 +1,7 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Describes the default behaviour for permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +247,9 @@ pub struct PermissionManager {
     pub registry: PermissionRegistry,
     /// Player permission attachments keyed by player UUID.
     pub attachments: DashMap<uuid::Uuid, DashMap<String, bool>>,
+    /// Bumped on every attachment change; caches keyed on it can treat a
+    /// matching value as "permissions unchanged since caching".
+    pub version: AtomicU64,
 }
 
 impl PermissionManager {
@@ -255,6 +259,7 @@ impl PermissionManager {
         Self {
             registry: PermissionRegistry::new(),
             attachments: DashMap::new(),
+            version: AtomicU64::new(0),
         }
     }
 
@@ -264,6 +269,7 @@ impl PermissionManager {
         Self {
             registry,
             attachments: DashMap::new(),
+            version: AtomicU64::new(0),
         }
     }
 
@@ -309,6 +315,7 @@ impl PermissionManager {
             .entry(player_id)
             .or_default()
             .insert(node.into(), value);
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Unsets a player's explicit permission.
@@ -316,6 +323,7 @@ impl PermissionManager {
         if let Some(player_perms) = self.attachments.get(player_id) {
             player_perms.remove(node);
         }
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Checks if a permission is explicitly set for a player.
@@ -329,6 +337,7 @@ impl PermissionManager {
     /// Removes all permission attachments for a player.
     pub fn remove_attachment(&self, player_id: &uuid::Uuid) {
         self.attachments.remove(player_id);
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Retrieves all explicitly assigned permissions for a player.

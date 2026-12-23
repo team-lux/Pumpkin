@@ -434,6 +434,33 @@ impl PluginManager {
             // on_unload can register again, that must not outlive the library
             registrations.extend(self.take_registrations(name).await);
         }
+        if name == "lux-gui" {
+            for player in context.server.get_all_players() {
+                let changed = {
+                    let mut equipment = player.inventory.entity_equipment.lock_ignore_poison();
+                    let slots = [
+                        pumpkin_data::data_component_impl::EquipmentSlot::HEAD,
+                        pumpkin_data::data_component_impl::EquipmentSlot::CHEST,
+                        pumpkin_data::data_component_impl::EquipmentSlot::LEGS,
+                        pumpkin_data::data_component_impl::EquipmentSlot::FEET,
+                    ];
+                    let previous = slots.each_ref().map(|slot| equipment.get(slot));
+                    equipment.disable_armor_trim_policy();
+                    slots
+                        .into_iter()
+                        .zip(previous)
+                        .filter_map(|(slot, previous)| {
+                            let current = equipment.get(&slot);
+                            (!current.are_equal(&previous)).then_some((slot, current))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if !changed.is_empty() {
+                    player.living_entity.send_equipment_changes(&changed);
+                    player.sync_inventory_to_client();
+                }
+            }
+        }
         // Last sweep: the plugin's own tasks can't register past it
         context.seal();
         context.unregister_commands();

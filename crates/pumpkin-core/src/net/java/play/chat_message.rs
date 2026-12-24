@@ -51,10 +51,27 @@ impl JavaClient {
             // (missing, disabled or inactive endpoint, or a disabled `nc`), notice the sender and
             // drop the line: it is nation-only text and must never go public.
             if Self::nation_chat_routing_available(server) {
-                server.command_dispatcher.load().handle_command(
-                    &player.get_command_source(server),
-                    &format!("{} {}", Self::NATION_CHAT_ENDPOINT, chat_message.message),
-                );
+                let mut routed =
+                    format!("{} {}", Self::NATION_CHAT_ENDPOINT, chat_message.message);
+                // Routed lines bypass the public chat events, so fire the
+                // command preprocess event here as their blocking gate; a
+                // cancelled line is dropped without dispatch.
+                if server
+                    .plugin_manager
+                    .has_handlers::<PlayerCommandPreprocessEvent>()
+                {
+                    let event =
+                        PlayerCommandPreprocessEvent::new(player.clone(), routed);
+                    let event = server.plugin_manager.fire_blocking(server, event);
+                    if event.cancelled {
+                        return;
+                    }
+                    routed = event.command;
+                }
+                server
+                    .command_dispatcher
+                    .load()
+                    .handle_command(&player.get_command_source(server), &routed);
             } else {
                 let locale: Locale = player.config.load().locale.parse().unwrap_or(Locale::EnUs);
                 let body = nation_chat_message(

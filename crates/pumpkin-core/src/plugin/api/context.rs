@@ -292,7 +292,7 @@ impl Context {
                         .requirements
                         .0
                         .push(crate::command::node::Requirement(Arc::new(|source| {
-                            source.has_permission("lux-ranks:command.rankmanage")
+                            source.has_permission("lux-ranks:command.rank.manage")
                         })));
                 }
             }

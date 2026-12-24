@@ -23,7 +23,7 @@ use super::common::{WitNbtTree, from_wit_nbt_tree, to_wit_nbt_tree};
 use pumpkin_data::Enchantment;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::data_component::DataComponent;
-use pumpkin_data::data_component_impl::combat::{Modifier, Operation};
+use pumpkin_data::data_component_impl::combat::{Modifier, Operation, StoredEnchantmentsImpl};
 use pumpkin_data::data_component_impl::{
     AttributeModifiersImpl, CustomNameImpl, EnchantmentsImpl, LoreImpl, MAX_ENCHANTMENT_LEVEL,
 };
@@ -49,6 +49,62 @@ pub(crate) fn to_wit_enchantment(id: &Enchantment) -> WitEnchantment {
 pub(crate) fn from_wit_enchantment(id: WitEnchantment) -> &'static Enchantment {
     // Safety: WIT enum is generated in the same order as the internal enum
     Enchantment::from_id(id as u8).expect("valid enchantment ID")
+}
+
+/// Component that receives guest enchantments for `item`. Enchanted books
+/// carry their enchantments in stored-enchantments (the component anvils
+/// transfer); applying the plain enchantments component to a book would
+/// leave it glinting but unusable in an anvil.
+fn enchantment_component(item: &pumpkin_data::item::Item) -> DataComponent {
+    if item.id == pumpkin_data::item::Item::ENCHANTED_BOOK.id {
+        DataComponent::StoredEnchantments
+    } else {
+        DataComponent::Enchantments
+    }
+}
+
+fn patch_enchantments(
+    stack: &pumpkin_data::item_stack::ItemStack,
+    component: DataComponent,
+) -> Vec<(&'static Enchantment, i32)> {
+    let Some((_, Some(data))) = stack.patch.iter().find(|(id, _)| *id == component) else {
+        return Vec::new();
+    };
+    match component {
+        DataComponent::Enchantments => data
+            .as_any()
+            .downcast_ref::<EnchantmentsImpl>()
+            .map(|enc_impl| enc_impl.enchantment.iter().copied().collect())
+            .unwrap_or_default(),
+        DataComponent::StoredEnchantments => data
+            .as_any()
+            .downcast_ref::<StoredEnchantmentsImpl>()
+            .map(|enc_impl| enc_impl.enchantment.iter().copied().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn write_patch_enchantments(
+    stack: &mut pumpkin_data::item_stack::ItemStack,
+    component: DataComponent,
+    enchantments: Vec<(&'static Enchantment, i32)>,
+) {
+    let data: Option<Box<dyn pumpkin_data::data_component_impl::DataComponentImpl>> =
+        match component {
+            DataComponent::Enchantments => Some(Box::new(EnchantmentsImpl {
+                enchantment: Cow::from(enchantments),
+            })),
+            DataComponent::StoredEnchantments => Some(Box::new(StoredEnchantmentsImpl {
+                enchantment: Cow::from(enchantments),
+            })),
+            _ => None,
+        };
+    if let Some((_, existing)) = stack.patch.iter_mut().find(|(id, _)| *id == component) {
+        *existing = data;
+    } else {
+        stack.patch.push((component, data));
+    }
 }
 
 #[must_use]
@@ -418,20 +474,14 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
     ) -> wasmtime::Result<Vec<WitEnchantmentValue>> {
         let stack = accessor.get_res(&res)?;
         let stack = stack.lock().await;
-        let mut enchantments = Vec::new();
-        if let Some((_, Some(data))) = stack
-            .patch
+        let component = enchantment_component(stack.item);
+        let enchantments = patch_enchantments(&stack, component)
             .iter()
-            .find(|(id, _)| *id == DataComponent::Enchantments)
-            && let Some(enc_impl) = data.as_any().downcast_ref::<EnchantmentsImpl>()
-        {
-            for (enc, level) in enc_impl.enchantment.iter() {
-                enchantments.push(WitEnchantmentValue {
-                    enchantment: to_wit_enchantment(enc),
-                    level: *level as u32,
-                });
-            }
-        }
+            .map(|(enc, level)| WitEnchantmentValue {
+                enchantment: to_wit_enchantment(enc),
+                level: *level as u32,
+            })
+            .collect();
         Ok(enchantments)
     }
 
@@ -445,40 +495,15 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
         let mut stack = stack.lock().await;
         let enc = from_wit_enchantment(enchantment);
 
-        let mut current_encs = if let Some((_, Some(data))) = stack
-            .patch
-            .iter()
-            .find(|(id, _)| *id == DataComponent::Enchantments)
-        {
-            data.as_any()
-                .downcast_ref::<EnchantmentsImpl>()
-                .map(|e| e.enchantment.clone().into_owned())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let component = enchantment_component(stack.item);
+        let mut current_encs = patch_enchantments(&stack, component);
 
         current_encs.retain(|(e, _)| e.id != enc.id);
         if level > 0 {
             current_encs.push((enc, level.min(MAX_ENCHANTMENT_LEVEL as u32) as i32));
         }
 
-        if let Some((_, data)) = stack
-            .patch
-            .iter_mut()
-            .find(|(id, _)| *id == DataComponent::Enchantments)
-        {
-            *data = Some(Box::new(EnchantmentsImpl {
-                enchantment: Cow::from(current_encs),
-            }));
-        } else {
-            stack.patch.push((
-                DataComponent::Enchantments,
-                Some(Box::new(EnchantmentsImpl {
-                    enchantment: Cow::from(current_encs),
-                })),
-            ));
-        }
+        write_patch_enchantments(&mut stack, component, current_encs);
         Ok(())
     }
 
@@ -491,15 +516,11 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
         let mut stack = stack.lock().await;
         let enc = from_wit_enchantment(enchantment);
 
-        if let Some((_, Some(data))) = stack
-            .patch
-            .iter_mut()
-            .find(|(id, _)| *id == DataComponent::Enchantments)
-            && let Some(enc_impl) = data.as_mut_any().downcast_mut::<EnchantmentsImpl>()
-        {
-            let mut encs = enc_impl.enchantment.clone().into_owned();
+        let component = enchantment_component(stack.item);
+        if stack.patch.iter().any(|(id, _)| *id == component) {
+            let mut encs = patch_enchantments(&stack, component);
             encs.retain(|(e, _)| e.id != enc.id);
-            enc_impl.enchantment = Cow::from(encs);
+            write_patch_enchantments(&mut stack, component, encs);
         }
         Ok(())
     }
@@ -1021,5 +1042,43 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
             compound,
         ));
         Ok(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enchanted_book_uses_stored_enchantments_component() {
+        let book = pumpkin_data::item::Item::from_registry_key("minecraft:enchanted_book")
+            .expect("enchanted book item exists");
+        assert_eq!(
+            enchantment_component(book),
+            DataComponent::StoredEnchantments
+        );
+
+        let sword = pumpkin_data::item::Item::from_registry_key("minecraft:diamond_sword")
+            .expect("diamond sword item exists");
+        assert_eq!(enchantment_component(sword), DataComponent::Enchantments);
+    }
+
+    #[test]
+    fn patch_enchantments_round_trip_through_write_helper() {
+        let book = pumpkin_data::item::Item::from_registry_key("minecraft:enchanted_book")
+            .expect("enchanted book item exists");
+        let protection = Enchantment::from_id(WitEnchantment::Protection as u8)
+            .expect("protection enchantment exists");
+        let mut stack = pumpkin_data::item_stack::ItemStack::new(1, book);
+        write_patch_enchantments(
+            &mut stack,
+            DataComponent::StoredEnchantments,
+            vec![(protection, 4)],
+        );
+        let stored = patch_enchantments(&stack, DataComponent::StoredEnchantments);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0.id, protection.id);
+        assert_eq!(stored[0].1, 4);
+        assert!(patch_enchantments(&stack, DataComponent::Enchantments).is_empty());
     }
 }

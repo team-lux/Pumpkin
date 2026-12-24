@@ -90,15 +90,30 @@ fn write_patch_enchantments(
     component: DataComponent,
     enchantments: Vec<(&'static Enchantment, i32)>,
 ) {
+    // A stack carries its enchantments in exactly one of the two components;
+    // writing one drops any stale opposite entry (e.g. a plain enchantments
+    // patch left on a book by an older host) instead of serializing both.
+    let opposite = match component {
+        DataComponent::Enchantments => DataComponent::StoredEnchantments,
+        DataComponent::StoredEnchantments => DataComponent::Enchantments,
+        other => other,
+    };
+    stack.patch.retain(|(id, _)| *id != opposite);
+
+    // An empty result is a removal tombstone, not an empty component.
     let data: Option<Box<dyn pumpkin_data::data_component_impl::DataComponentImpl>> =
-        match component {
-            DataComponent::Enchantments => Some(Box::new(EnchantmentsImpl {
-                enchantment: Cow::from(enchantments),
-            })),
-            DataComponent::StoredEnchantments => Some(Box::new(StoredEnchantmentsImpl {
-                enchantment: Cow::from(enchantments),
-            })),
-            _ => None,
+        if enchantments.is_empty() {
+            None
+        } else {
+            match component {
+                DataComponent::Enchantments => Some(Box::new(EnchantmentsImpl {
+                    enchantment: Cow::from(enchantments),
+                })),
+                DataComponent::StoredEnchantments => Some(Box::new(StoredEnchantmentsImpl {
+                    enchantment: Cow::from(enchantments),
+                })),
+                _ => None,
+            }
         };
     if let Some((_, existing)) = stack.patch.iter_mut().find(|(id, _)| *id == component) {
         *existing = data;
@@ -1080,5 +1095,47 @@ mod tests {
         assert_eq!(stored[0].0.id, protection.id);
         assert_eq!(stored[0].1, 4);
         assert!(patch_enchantments(&stack, DataComponent::Enchantments).is_empty());
+    }
+
+    #[test]
+    fn writing_stored_enchantments_drops_stale_plain_component_on_books() {
+        let book = pumpkin_data::item::Item::from_registry_key("minecraft:enchanted_book")
+            .expect("enchanted book item exists");
+        let protection = Enchantment::from_id(WitEnchantment::Protection as u8)
+            .expect("protection enchantment exists");
+        let sharpness = Enchantment::from_id(WitEnchantment::Sharpness as u8)
+            .expect("sharpness enchantment exists");
+        // A pre-patch book carrying the plain component.
+        let mut stack = pumpkin_data::item_stack::ItemStack::new(1, book);
+        write_patch_enchantments(
+            &mut stack,
+            DataComponent::Enchantments,
+            vec![(protection, 2)],
+        );
+        write_patch_enchantments(
+            &mut stack,
+            DataComponent::StoredEnchantments,
+            vec![(sharpness, 5)],
+        );
+        assert!(
+            stack
+                .patch
+                .iter()
+                .all(|(id, _)| *id != DataComponent::Enchantments),
+            "stale plain enchantments patch entry must be dropped"
+        );
+        let stored = patch_enchantments(&stack, DataComponent::StoredEnchantments);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0.id, sharpness.id);
+
+        // Clearing writes a removal tombstone, not an empty component.
+        write_patch_enchantments(&mut stack, DataComponent::StoredEnchantments, Vec::new());
+        assert!(patch_enchantments(&stack, DataComponent::StoredEnchantments).is_empty());
+        assert!(
+            stack
+                .patch
+                .iter()
+                .all(|(id, data)| *id != DataComponent::StoredEnchantments || data.is_none())
+        );
     }
 }

@@ -287,6 +287,17 @@ pub struct BasicConfiguration {
     #[serde(alias = "accepts-transfers", alias = "accepts_transfers")]
     #[toml(default = Self::default().accepts_transfers, alias = "accepts-transfers")]
     pub accepts_transfers: bool,
+    /// Whether Java players are transferred to this server's own address during shutdown,
+    /// so their clients reconnect to the restarted instance instead of being kicked.
+    #[serde(
+        alias = "transfer-players-on-shutdown",
+        alias = "transfer_players_on_shutdown"
+    )]
+    #[toml(
+        default = Self::default().transfer_players_on_shutdown,
+        alias = "transfer-players-on-shutdown"
+    )]
+    pub transfer_players_on_shutdown: bool,
     /// Whether players are allowed to fly in Survival mode or float in non-flying vehicles.
     #[serde(alias = "allow-flight", alias = "allow_flight")]
     #[toml(default = Self::default().allow_flight, alias = "allow-flight")]
@@ -330,6 +341,7 @@ impl Default for BasicConfiguration {
             white_list: false,
             enforce_whitelist: false,
             accepts_transfers: true,
+            transfer_players_on_shutdown: false,
             allow_flight: false,
             spawn_protection: 16,
             status_contact_details: String::new(),
@@ -857,6 +869,18 @@ default_level_name = "my-precious-world"
 
         let config: BasicConfiguration = from_str("accepts_transfers = false").unwrap();
         assert!(!config.accepts_transfers);
+    }
+
+    #[test]
+    fn transfer_players_on_shutdown_defaults_to_false_and_reads_aliases() {
+        let config: BasicConfiguration = BasicConfiguration::default();
+        assert!(!config.transfer_players_on_shutdown);
+
+        let config: BasicConfiguration = from_str("transfer-players-on-shutdown = true").unwrap();
+        assert!(config.transfer_players_on_shutdown);
+
+        let config: BasicConfiguration = from_str("transfer_players_on_shutdown = true").unwrap();
+        assert!(config.transfer_players_on_shutdown);
     }
 
     #[test]

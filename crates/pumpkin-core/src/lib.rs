@@ -326,6 +326,32 @@ fn resolve_some<T: Future, D, F: FnOnce(D) -> T>(
     )
 }
 
+/// The dialed target from a handshake server address: drops any modded-client suffix and
+/// uses the dialed port when present, else the configured Java port.
+fn shutdown_transfer_target(server_address: &str, fallback_port: u16) -> Option<(String, u16)> {
+    let address = server_address.split('\0').next()?.trim();
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .unwrap_or(fallback_port);
+        (&rest[..end], port)
+    } else {
+        match address.rsplit_once(':') {
+            Some((head, port))
+                if !head.is_empty()
+                    && !head.contains(':')
+                    && let Ok(port) = port.parse::<u16>() =>
+            {
+                (head, port)
+            }
+            _ => (address, fallback_port),
+        }
+    };
+    (!host.is_empty()).then(|| (host.to_owned(), port))
+}
+
 /// Why [`PumpkinServer::new`] failed, returned to the caller instead of exiting the process.
 #[derive(thiserror::Error, Debug)]
 pub enum ServerSetupError {
@@ -626,8 +652,9 @@ impl PumpkinServer {
         }
     }
 
-    /// Saves every player, kicks them, waits for their connection `tasks` to end, then unloads
-    /// plugins and saves the worlds.
+    /// Saves every player, transfers Java players to this server's own address when enabled,
+    /// kicks everyone, waits for their connection `tasks` to end, then unloads plugins
+    /// and saves the worlds.
     pub async fn shutdown(&self, tasks: &TaskTracker) {
         self.server.close_admission();
         self.server
@@ -652,6 +679,8 @@ impl PumpkinServer {
             error!("Error saving all players advancements during shutdown: {e}");
         }
 
+        self.transfer_players_for_restart().await;
+
         let kick_message = TextComponent::text("Server stopped");
         for player in self.server.get_all_players() {
             player.kick(DisconnectReason::Shutdown, &kick_message);
@@ -669,6 +698,63 @@ impl PumpkinServer {
         self.server.shutdown().await;
 
         info!("Completed save!");
+    }
+
+    /// Queues a transfer to the address each Java player dialed in on, so clients reconnect
+    /// to the restarted instance. Only called from shutdown, after the final player saves:
+    /// any earlier and clients would reconnect to this dying instance. The kick loop that
+    /// follows closes every connection regardless, behind the transfer packet in the same
+    /// writer queue. Returns how many transfer packets were framed within the deadline.
+    async fn transfer_players_for_restart(&self) -> usize {
+        if !self.server.basic_config.transfer_players_on_shutdown {
+            return 0;
+        }
+        if self.server.advanced_config.networking.proxy.enabled {
+            info!("Skipping shutdown transfer: proxy mode cannot receive transferred clients");
+            return 0;
+        }
+        let fallback_port = self.server.advanced_config.networking.java.address.port();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut pending = Vec::new();
+        for player in self.server.get_all_players() {
+            if std::time::Instant::now() >= deadline {
+                warn!("Shutdown transfer deadline reached; remaining players will be kicked");
+                break;
+            }
+            let Some(java) = player.client.java() else {
+                continue;
+            };
+            let Some((host, port)) = shutdown_transfer_target(&java.server_address, fallback_port)
+            else {
+                continue;
+            };
+            // A restart transfer is forced by the shutdown, so leaving this way must not
+            // count as a combat logout.
+            player.exempt_combat_logout();
+            if let Some(transfer) = player.transfer(&host, port) {
+                pending.push(transfer);
+            }
+        }
+        let mut transferred = 0;
+        for transfer in pending {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("Shutdown transfer flush deadline reached");
+                break;
+            }
+            match tokio::time::timeout(remaining, transfer.finish()).await {
+                Ok(Some(_)) => transferred += 1,
+                Ok(None) => {}
+                Err(_) => {
+                    warn!("Shutdown transfer flush timed out");
+                    break;
+                }
+            }
+        }
+        if transferred > 0 {
+            info!("Transferring {transferred} player(s) to this server for restart reconnect");
+        }
+        transferred
     }
 
     #[allow(clippy::too_many_lines)]

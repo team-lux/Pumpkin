@@ -501,23 +501,44 @@ fn override_wasip2_resource_drop<T: Send + 'static>(
 /// initiate an operation whose completion the guest polls with `finish-bind`/`finish-listen`,
 /// and the `socket_addr_check` policy still gates the bind/listen/accept addresses on the
 /// `network.tcp.bind` permission (and loopback policy) before any syscall runs.
+/// WASI 0.2 imports replaced with errors by [`shadow_wasip2_blocking_imports`].
+/// `tcp-socket.start-bind`/`start-listen` are deliberately absent: they are
+/// start/finish initiators like `start-connect`, gated by socket policy.
+const DISABLED_WASIP2_IMPORTS: &[(&str, &str)] = &[
+    ("wasi:io/poll@0.2.12", "poll"),
+    ("wasi:io/poll@0.2.12", "[method]pollable.block"),
+    (
+        "wasi:io/streams@0.2.12",
+        "[method]input-stream.blocking-read",
+    ),
+    (
+        "wasi:io/streams@0.2.12",
+        "[method]input-stream.blocking-skip",
+    ),
+    (
+        "wasi:io/streams@0.2.12",
+        "[method]output-stream.blocking-write-and-flush",
+    ),
+    (
+        "wasi:io/streams@0.2.12",
+        "[method]output-stream.blocking-write-zeroes-and-flush",
+    ),
+    (
+        "wasi:io/streams@0.2.12",
+        "[method]output-stream.blocking-flush",
+    ),
+    (
+        "wasi:io/streams@0.2.12",
+        "[method]output-stream.blocking-splice",
+    ),
+];
+
 fn shadow_wasip2_blocking_imports(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
-    const IO_POLL: &str = "wasi:io/poll@0.2.12";
     const IO_STREAMS: &str = "wasi:io/streams@0.2.12";
     const IP_NAME_LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.2.12";
 
-    for name in ["poll", "[method]pollable.block"] {
-        disable_wasip2_blocking_import(linker, IO_POLL, name)?;
-    }
-    for name in [
-        "[method]input-stream.blocking-read",
-        "[method]input-stream.blocking-skip",
-        "[method]output-stream.blocking-write-and-flush",
-        "[method]output-stream.blocking-write-zeroes-and-flush",
-        "[method]output-stream.blocking-flush",
-        "[method]output-stream.blocking-splice",
-    ] {
-        disable_wasip2_blocking_import(linker, IO_STREAMS, name)?;
+    for (interface, name) in DISABLED_WASIP2_IMPORTS {
+        disable_wasip2_blocking_import(linker, interface, name)?;
     }
     override_wasip2_resource_drop::<DynInputStream>(linker, IO_STREAMS, "input-stream")?;
     override_wasip2_resource_drop::<DynOutputStream>(linker, IO_STREAMS, "output-stream")?;
@@ -826,7 +847,7 @@ mod tests {
     use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType};
 
     use super::{
-        PluginInitError, SocketPolicy, permissions, plugin_api_version,
+        DISABLED_WASIP2_IMPORTS, PluginInitError, SocketPolicy, permissions, plugin_api_version,
         socket_policy_for_permissions,
     };
 
@@ -884,6 +905,33 @@ mod tests {
 
     fn implicit_addr(ip: IpAddr) -> SocketAddr {
         SocketAddr::new(ip, 0)
+    }
+
+    #[test]
+    fn wasip2_shadow_keeps_nonblocking_bind_and_listen_starts() {
+        // Guests poll finish-bind/finish-listen after these initiators (like
+        // start-connect), so they must stay off the blocking-disabled list;
+        // the socket-address policy above still gates who may use them.
+        for name in [
+            "[method]tcp-socket.start-bind",
+            "[method]tcp-socket.start-listen",
+            "[method]tcp-socket.start-connect",
+        ] {
+            assert!(
+                DISABLED_WASIP2_IMPORTS
+                    .iter()
+                    .all(|(_, disabled)| *disabled != name),
+                "{name} must remain available to guests"
+            );
+        }
+        for name in ["poll", "[method]output-stream.blocking-flush"] {
+            assert!(
+                DISABLED_WASIP2_IMPORTS
+                    .iter()
+                    .any(|(_, disabled)| *disabled == name),
+                "{name} must stay disabled"
+            );
+        }
     }
 
     #[test]

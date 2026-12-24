@@ -496,10 +496,14 @@ fn override_wasip2_resource_drop<T: Send + 'static>(
 /// callback. The non-blocking Discord path uses `ready`, `start-connect`, `finish-connect`,
 /// `check-write`, `write`, and `read`; those remain available. Resource destructors drop the
 /// handle without awaiting pending cancellation so teardown cannot wait on the peer either.
+///
+/// `start-bind` and `start-listen` also remain available: like `start-connect`, they only
+/// initiate an operation whose completion the guest polls with `finish-bind`/`finish-listen`,
+/// and the `socket_addr_check` policy still gates the bind/listen/accept addresses on the
+/// `network.tcp.bind` permission (and loopback policy) before any syscall runs.
 fn shadow_wasip2_blocking_imports(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
     const IO_POLL: &str = "wasi:io/poll@0.2.12";
     const IO_STREAMS: &str = "wasi:io/streams@0.2.12";
-    const TCP: &str = "wasi:sockets/tcp@0.2.12";
     const IP_NAME_LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.2.12";
 
     for name in ["poll", "[method]pollable.block"] {
@@ -515,13 +519,6 @@ fn shadow_wasip2_blocking_imports(linker: &mut Linker<PluginHostState>) -> wasmt
     ] {
         disable_wasip2_blocking_import(linker, IO_STREAMS, name)?;
     }
-    for name in [
-        "[method]tcp-socket.start-bind",
-        "[method]tcp-socket.start-listen",
-    ] {
-        disable_wasip2_blocking_import(linker, TCP, name)?;
-    }
-
     override_wasip2_resource_drop::<DynInputStream>(linker, IO_STREAMS, "input-stream")?;
     override_wasip2_resource_drop::<DynOutputStream>(linker, IO_STREAMS, "output-stream")?;
     override_wasip2_resource_drop::<
@@ -533,8 +530,9 @@ fn shadow_wasip2_blocking_imports(linker: &mut Linker<PluginHostState>) -> wasmt
 /// Links async WASI 0.3 plus the narrow, non-blocking WASI 0.2 socket surface existing plugins use.
 ///
 /// WASI 0.2 shares [`PluginHostState`]'s `WasiCtx`, hooks and permission checks. Its blocking poll,
-/// streams, listener setup and pending teardown are rejected or made non-blocking so they cannot
-/// hold the root admission permit indefinitely. WASI 0.2 HTTP is not linked.
+/// streams and pending teardown are rejected or made non-blocking so they cannot
+/// hold the root admission permit indefinitely; bind/listen stay on the start/finish path and
+/// are gated by the same socket address policy. WASI 0.2 HTTP is not linked.
 fn setup_linker(engine: &Engine) -> wasmtime::Result<Linker<PluginHostState>> {
     let mut linker = Linker::<PluginHostState>::new(engine);
     add_wasip2_discord_linker(&mut linker)?;

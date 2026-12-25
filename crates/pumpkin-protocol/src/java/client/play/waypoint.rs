@@ -1,12 +1,22 @@
 use std::io::Write;
 
+use crate::packet::MultiVersionJavaPacket;
 use crate::ser::NetworkWriteExt;
 use crate::{ClientPacket, VarInt, WritingError};
-use pumpkin_data::packet::clientbound::play::WAYPOINT;
-use pumpkin_macros::java_packet;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::version::JavaMinecraftVersion;
 use uuid::Uuid;
+
+/// Clientbound play waypoint packet id on 1.21.6 and 1.21.7.
+pub const WAYPOINT_PACKET_ID_1_21_6: i32 = 131;
+/// Clientbound play waypoint packet id on 1.21.9 and 1.21.11.
+pub const WAYPOINT_PACKET_ID_1_21_9: i32 = 136;
+/// Clientbound play waypoint packet id on 26.1 and 26.2.
+pub const WAYPOINT_PACKET_ID_26_1: i32 = 138;
+/// Clientbound play waypoint packet id on 26.3.
+pub const WAYPOINT_PACKET_ID_26_3: i32 = 141;
+/// Clientbound play waypoint packet id on 26.4 and newer.
+pub const WAYPOINT_PACKET_ID_26_4: i32 = 142;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -62,10 +72,28 @@ impl TrackedWaypoint<'_> {
 }
 
 /// Syncs tracked waypoints (`ClientboundTrackedWaypointPacket`) to client.
-#[java_packet(WAYPOINT)]
 pub struct CWaypoint<'a> {
     pub operation: WaypointOperation,
     pub waypoint: TrackedWaypoint<'a>,
+}
+
+impl MultiVersionJavaPacket for CWaypoint<'_> {
+    fn to_id(version: JavaMinecraftVersion) -> i32 {
+        match version {
+            JavaMinecraftVersion::V_1_21_6 | JavaMinecraftVersion::V_1_21_7 => {
+                WAYPOINT_PACKET_ID_1_21_6
+            }
+            JavaMinecraftVersion::V_1_21_9 | JavaMinecraftVersion::V_1_21_11 => {
+                WAYPOINT_PACKET_ID_1_21_9
+            }
+            JavaMinecraftVersion::V_26_1 | JavaMinecraftVersion::V_26_2 => WAYPOINT_PACKET_ID_26_1,
+            JavaMinecraftVersion::V_26_3 => WAYPOINT_PACKET_ID_26_3,
+            JavaMinecraftVersion::V_26_4 | JavaMinecraftVersion::V_26_4_1 => {
+                WAYPOINT_PACKET_ID_26_4
+            }
+            _ => -1,
+        }
+    }
 }
 
 impl<'a> CWaypoint<'a> {
@@ -158,5 +186,34 @@ impl ClientPacket for CWaypoint<'_> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waypoint_packet_ids_follow_client_version() {
+        use JavaMinecraftVersion as V;
+
+        // Ids from the multiversion packet-id table (clientbound play WAYPOINT).
+        for (version, expected) in [
+            (V::V_1_21_6, 131),
+            (V::V_1_21_7, 131),
+            (V::V_1_21_9, 136),
+            (V::V_1_21_11, 136),
+            (V::V_26_1, 138),
+            (V::V_26_2, 138),
+            (V::V_26_3, 141),
+            (V::V_26_4, 142),
+            (V::V_26_4_1, 142),
+        ] {
+            assert_eq!(CWaypoint::to_id(version), expected, "{version}");
+        }
+        // The packet does not exist before 1.21.6.
+        assert_eq!(CWaypoint::to_id(V::V_1_21_5), -1);
+        assert_eq!(CWaypoint::to_id(V::V_1_21), -1);
+        assert_eq!(CWaypoint::to_id(V::Unknown), -1);
     }
 }

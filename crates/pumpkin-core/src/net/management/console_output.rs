@@ -28,7 +28,7 @@ use crate::{
 const HOST_NOTIFICATION_VERSION: u8 = 1;
 const OP_CONSOLE_OUTPUT: &str = "console_output";
 const STREAM_STDOUT: &str = "stdout";
-const MAX_CONSOLE_INPUT_BYTES: usize = 4096;
+pub(crate) const MAX_CONSOLE_INPUT_BYTES: usize = 4096;
 const MAX_CONSOLE_TEXT_BYTES: usize = 900;
 const TRUNCATION_SUFFIX: &str = " [truncated]";
 /// Plugin-origin logs listed here are not fed back through console capture.

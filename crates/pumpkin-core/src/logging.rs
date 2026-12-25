@@ -127,6 +127,7 @@ pub struct ReadlineLogWrapper {
 pub struct ConsoleWriter {
     printer: Option<Box<dyn rustyline::ExternalPrinter + Send>>,
     buffer: Vec<u8>,
+    capture_buffer: Vec<u8>,
 }
 
 impl ConsoleWriter {
@@ -135,7 +136,30 @@ impl ConsoleWriter {
         Self {
             printer,
             buffer: Vec::new(),
+            capture_buffer: Vec::new(),
         }
+    }
+
+    fn flush_capture(&mut self) {
+        if !self.capture_buffer.is_empty() {
+            let line = std::mem::take(&mut self.capture_buffer);
+            crate::net::management::console_output::capture_tracing_line(&line);
+        }
+    }
+}
+
+/// Drains complete lines from a capture buffer, plus over-cap chunks of a line that has
+/// not ended yet so the buffer stays bounded.
+fn drain_capture_lines(buffer: &mut Vec<u8>, lines: &mut Vec<Vec<u8>>) {
+    while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+        lines.push(buffer.drain(..=pos).collect());
+    }
+    while buffer.len() > crate::net::management::console_output::MAX_CONSOLE_INPUT_BYTES {
+        lines.push(
+            buffer
+                .drain(..crate::net::management::console_output::MAX_CONSOLE_INPUT_BYTES)
+                .collect(),
+        );
     }
 }
 
@@ -156,11 +180,17 @@ impl Write for ConsoleWriter {
             let mut stdout = io::stdout().lock();
             stdout.write_all(buf)?;
         }
-        crate::net::management::console_output::capture_tracing_line(buf);
+        self.capture_buffer.extend_from_slice(buf);
+        let mut lines = Vec::new();
+        drain_capture_lines(&mut self.capture_buffer, &mut lines);
+        for line in &lines {
+            crate::net::management::console_output::capture_tracing_line(line);
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.flush_capture();
         if let Some(ref mut printer) = self.printer {
             if !self.buffer.is_empty() {
                 let buffer = std::mem::take(&mut self.buffer);
@@ -552,7 +582,7 @@ impl Completer for PumpkinCommandCompleter {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_log_message;
+    use super::{drain_capture_lines, sanitize_log_message};
 
     #[test]
     fn a_message_cannot_start_another_log_record() {
@@ -566,5 +596,38 @@ mod tests {
     #[test]
     fn ansi_colour_codes_are_removed() {
         assert_eq!(sanitize_log_message("\x1b[32mgreen\x1b[0m"), "green");
+    }
+
+    #[test]
+    fn capture_buffer_assembles_fragments_into_lines() {
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+
+        buffer.extend_from_slice(b"hel");
+        drain_capture_lines(&mut buffer, &mut lines);
+        assert!(lines.is_empty());
+
+        buffer.extend_from_slice(b"lo\nwor");
+        drain_capture_lines(&mut buffer, &mut lines);
+        assert_eq!(lines, [b"hello\n".to_vec()]);
+        assert_eq!(buffer, b"wor");
+
+        buffer.extend_from_slice(b"ld\n");
+        drain_capture_lines(&mut buffer, &mut lines);
+        assert_eq!(lines, [b"hello\n".to_vec(), b"world\n".to_vec()]);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn capture_buffer_flushes_over_cap_partials() {
+        let cap = crate::net::management::console_output::MAX_CONSOLE_INPUT_BYTES;
+        let mut buffer = vec![b'x'; cap + 5];
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+
+        drain_capture_lines(&mut buffer, &mut lines);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].len(), cap);
+        assert_eq!(buffer.len(), 5);
     }
 }

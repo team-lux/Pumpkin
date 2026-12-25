@@ -13,9 +13,10 @@
 //! the process stops before the writer flushes them; there is no retry or acknowledgement. A lease
 //! is not persisted and does not survive a reconnect.
 //!
-//! The lease path currently targets current-version Java play connections only. Tracking returns
-//! an error for any other connection, and an existing lease refuses updates and release sends once
-//! that connection leaves the play state. Colliding active, pending-cleanup, or stateless-waypoint
+//! The lease path targets Java play connections on protocol versions that have the
+//! tracked-waypoint packet (1.21.6 and newer). Tracking returns an error for older connections,
+//! and an existing lease refuses updates and release sends once that connection leaves the play
+//! state. Colliding active, pending-cleanup, or stateless-waypoint
 //! identifiers on the same connection are refused, and generic or raw player sends targeting a
 //! leased or pending identifier are refused or dropped. Generic stateless Track/Update packets
 //! pre-reserve ownership of their identifier (up to 1024 per connection) until a stateless Untrack,

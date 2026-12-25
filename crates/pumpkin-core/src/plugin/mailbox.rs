@@ -20,7 +20,7 @@ pub const HOST_SENDER: &str = "pumpkin";
 pub const MAX_HOST_MESSAGE_BYTES: usize = 2047;
 const MAX_MESSAGES: usize = 64;
 const MAX_HOST_MESSAGES: usize = 64;
-const MAX_HOST_CONSOLE_MESSAGES: usize = 64;
+const MAX_HOST_CONSOLE_MESSAGES: usize = 256;
 
 /// Why a mailbox operation was rejected.
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +47,7 @@ struct QueuedMessage {
 
 /// Three bounded FIFO queues per plugin load: plugin-to-plugin IPC keeps its 64-slot
 /// reservation, host notifications use a separate 64-slot queue, and captured console
-/// output uses a third 64-slot queue. None can displace pending messages in another.
+/// output uses a third 256-slot queue. None can displace pending messages in another.
 /// All are drained in enqueue order by `poll-message`.
 #[derive(Default)]
 pub(super) struct Mailbox {

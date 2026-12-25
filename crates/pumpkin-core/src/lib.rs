@@ -416,7 +416,7 @@ impl PumpkinServer {
         adjust_file_descriptor_limit();
 
         let tcp_listener = if server.advanced_config.networking.java.enabled {
-            Some(Self::bind_java(server.advanced_config.networking.java.address).await?)
+            Some(Self::java_listener(server.advanced_config.networking.java.address).await?)
         } else {
             None
         };
@@ -467,6 +467,40 @@ impl PumpkinServer {
             nethernet_listener,
             standalone,
         })
+    }
+
+    /// Adopts an inherited listener when the supervisor passed one via `LUX_LISTEN_FD`
+    /// (socket activation), so connections arriving during a restart queue in the shared
+    /// backlog instead of being refused. Falls back to binding `address`.
+    async fn java_listener(address: SocketAddr) -> Result<TcpListener, ServerSetupError> {
+        #[cfg(target_family = "unix")]
+        if let Some(listener) = Self::inherited_java_listener() {
+            return Ok(listener);
+        }
+        Self::bind_java(address).await
+    }
+
+    #[cfg(target_family = "unix")]
+    fn inherited_java_listener() -> Option<TcpListener> {
+        use std::os::unix::io::FromRawFd;
+
+        let fd: i32 = std::env::var("LUX_LISTEN_FD").ok()?.parse().ok()?;
+        // SAFETY: the supervisor dup2'd its listen socket to this fd before exec.
+        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+        if let Err(e) = std_listener.set_nonblocking(true) {
+            warn!("Inherited listener fd {fd} unusable ({e}); binding the configured address");
+            return None;
+        }
+        match TcpListener::from_std(std_listener) {
+            Ok(listener) => {
+                info!("Adopted inherited Java listener from supervisor");
+                Some(listener)
+            }
+            Err(e) => {
+                warn!("Inherited listener fd {fd} unusable ({e}); binding the configured address");
+                None
+            }
+        }
     }
 
     async fn bind_java(address: SocketAddr) -> Result<TcpListener, ServerSetupError> {

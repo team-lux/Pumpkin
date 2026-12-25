@@ -129,9 +129,10 @@ impl AntiXray {
                     .filter(|block| !block.default_state.has_block_entity())
                 {
                     mark_states(block, &solid_global, &mut obfuscate_global);
-                    if solid_global[block.default_state.id.as_u16() as usize] {
-                        preset_block_states_full.push(block.default_state.id);
-                    }
+                    // Every hidden block is a filler candidate, including air:
+                    // air states are never marked obfuscated above, but as a
+                    // preset they leave random holes in obfuscated stone.
+                    preset_block_states_full.push(block.default_state.id);
                 }
                 if preset_block_states_full.is_empty() {
                     preset_block_states_full.push(Block::DIAMOND_ORE.default_state.id);
@@ -297,7 +298,18 @@ impl AntiXray {
     #[must_use]
     pub fn client_state_for(&self, position: BlockPos) -> BlockStateId {
         self.get_preset_block_states(position.0.y >> 4)
-            .and_then(|presets| presets.first().copied())
+            .and_then(|presets| {
+                // Position-seeded choice, matching the chunk path's random
+                // distribution; a fixed preset would leak the same filler
+                // (and make a leading `air` entry win every update).
+                let mut hash = (position.0.x as u32).wrapping_mul(0x8da6_b343)
+                    ^ (position.0.y as u32).wrapping_mul(0xd816_3841)
+                    ^ (position.0.z as u32).wrapping_mul(0xcb1a_b31f);
+                hash ^= hash >> 16;
+                hash = hash.wrapping_mul(0x9e37_79b1);
+                hash ^= hash >> 16;
+                presets.get((hash as usize) % presets.len()).copied()
+            })
             .unwrap_or_else(|| {
                 if self.dimension == Dimension::THE_NETHER {
                     Block::NETHERRACK.default_state.id
@@ -681,5 +693,30 @@ mod tests {
             0,
             "the hidden chest's record must not reveal its position"
         );
+    }
+
+    #[test]
+    fn air_hidden_block_joins_the_preset_fillers() {
+        let config = AntiXrayConfig {
+            enabled: true,
+            engine_mode: 2,
+            hidden_blocks: vec!["air".into(), "diamond_ore".into()],
+            replacement_blocks: vec!["stone".into()],
+            ..AntiXrayConfig::default()
+        };
+        let anti_xray =
+            AntiXray::new(&config, pumpkin_data::dimension::Dimension::OVERWORLD).unwrap();
+        let presets = anti_xray.get_preset_block_states(0).unwrap();
+        assert!(presets.contains(&Block::AIR.default_state.id));
+        assert!(presets.contains(&Block::DIAMOND_ORE.default_state.id));
+        assert!(
+            !anti_xray.is_obfuscated(Block::AIR.default_state.id),
+            "air itself must never be marked obfuscated"
+        );
+        let choices: std::collections::HashSet<_> = (0..32)
+            .map(|x| anti_xray.client_state_for(BlockPos::new(x, 0, 0)))
+            .collect();
+        assert!(choices.contains(&Block::AIR.default_state.id));
+        assert!(choices.contains(&Block::DIAMOND_ORE.default_state.id));
     }
 }

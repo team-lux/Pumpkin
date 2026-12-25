@@ -5,6 +5,7 @@ use crate::entity::r#type::{check_spawn_rules, from_type};
 use crate::world::World;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use pumpkin_config::world::{DEFAULT_SPAWN_RANGE, MobSpawningConfig};
 use pumpkin_data::biome::Spawner;
 use pumpkin_data::block_properties::CampfireLikeProperties;
 use pumpkin_data::chunk::Biome;
@@ -34,7 +35,128 @@ use uuid::Uuid;
 
 const MAGIC_NUMBER: i32 = 17 * 17;
 
-pub(crate) const SPAWN_DISTANCE_CHUNK: u8 = 8;
+/// Largest configured spawn range; bounds the per-tick spawnable-chunk set.
+pub(crate) const MAX_SPAWN_RANGE_CHUNKS: i32 = 64;
+/// Vanilla attempt interval for persistent categories, in ticks.
+const PERSISTENT_SPAWN_INTERVAL: i64 = 400;
+
+const fn vanilla_or(configured: i32, vanilla: i32) -> i32 {
+    if configured < 0 { vanilla } else { configured }
+}
+
+fn configured_limit(category: &'static MobCategory, config: &MobSpawningConfig) -> i32 {
+    let limits = &config.spawn_limits;
+    if category == &MobCategory::MONSTER {
+        limits.monster
+    } else if category == &MobCategory::CREATURE {
+        limits.creature
+    } else if category == &MobCategory::AMBIENT {
+        limits.ambient
+    } else if category == &MobCategory::AXOLOTLS {
+        limits.axolotls
+    } else if category == &MobCategory::UNDERGROUND_WATER_CREATURE {
+        limits.underground_water_creature
+    } else if category == &MobCategory::WATER_CREATURE {
+        limits.water_creature
+    } else if category == &MobCategory::WATER_AMBIENT {
+        limits.water_ambient
+    } else {
+        -1
+    }
+}
+
+fn configured_interval(category: &'static MobCategory, config: &MobSpawningConfig) -> i32 {
+    let ticks = &config.ticks_per_spawn;
+    if category == &MobCategory::MONSTER {
+        ticks.monster
+    } else if category == &MobCategory::CREATURE {
+        ticks.creature
+    } else if category == &MobCategory::AMBIENT {
+        ticks.ambient
+    } else if category == &MobCategory::AXOLOTLS {
+        ticks.axolotls
+    } else if category == &MobCategory::UNDERGROUND_WATER_CREATURE {
+        ticks.underground_water_creature
+    } else if category == &MobCategory::WATER_CREATURE {
+        ticks.water_creature
+    } else if category == &MobCategory::WATER_AMBIENT {
+        ticks.water_ambient
+    } else {
+        -1
+    }
+}
+
+/// The effective natural spawn limit for a category: the configured value, or
+/// the category's vanilla maximum when unset.
+pub(crate) fn spawn_limit_for(category: &'static MobCategory, config: &MobSpawningConfig) -> i32 {
+    vanilla_or(configured_limit(category, config), category.max)
+}
+
+/// Whether a category has a spawn attempt at `world_age`. An interval of `0`
+/// disables the category.
+pub(crate) fn is_spawn_due(
+    category: &'static MobCategory,
+    config: &MobSpawningConfig,
+    world_age: i64,
+) -> bool {
+    let configured = configured_interval(category, config);
+    let interval = if configured < 0 {
+        if category.is_persistent {
+            PERSISTENT_SPAWN_INTERVAL
+        } else {
+            1
+        }
+    } else {
+        i64::from(configured)
+    };
+    interval > 0 && world_age % interval == 0
+}
+
+/// The effective `(soft, hard)` despawn distances in blocks for a category.
+pub(crate) fn despawn_range_for(
+    category: &'static MobCategory,
+    config: &MobSpawningConfig,
+) -> (i32, i32) {
+    let ranges = &config.despawn_ranges;
+    let range = if category == &MobCategory::MONSTER {
+        ranges.monster
+    } else if category == &MobCategory::CREATURE {
+        ranges.creature
+    } else if category == &MobCategory::AMBIENT {
+        ranges.ambient
+    } else if category == &MobCategory::AXOLOTLS {
+        ranges.axolotls
+    } else if category == &MobCategory::UNDERGROUND_WATER_CREATURE {
+        ranges.underground_water_creature
+    } else if category == &MobCategory::WATER_CREATURE {
+        ranges.water_creature
+    } else if category == &MobCategory::WATER_AMBIENT {
+        ranges.water_ambient
+    } else {
+        return (MobCategory::NO_DESPAWN_DISTANCE, category.despawn_distance);
+    };
+    (
+        vanilla_or(range.soft, MobCategory::NO_DESPAWN_DISTANCE),
+        vanilla_or(range.hard, category.despawn_distance),
+    )
+}
+
+/// The effective spawn range in chunks.
+pub(crate) fn spawn_range_chunks(config: &MobSpawningConfig) -> i32 {
+    if config.spawn_range < 0 {
+        DEFAULT_SPAWN_RANGE
+    } else {
+        config.spawn_range.min(MAX_SPAWN_RANGE_CHUNKS)
+    }
+}
+
+fn vanilla_spawn_limits() -> [i32; 8] {
+    std::array::from_fn(|id| MobCategory::SPAWNING_CATEGORIES[id].max)
+}
+
+fn resolved_spawn_limits(config: &MobSpawningConfig) -> [i32; 8] {
+    std::array::from_fn(|id| spawn_limit_for(MobCategory::SPAWNING_CATEGORIES[id], config))
+}
 
 pub struct MobCounts([AtomicI32; 8]);
 
@@ -72,8 +194,8 @@ impl MobCounts {
     }
 
     #[inline]
-    pub fn can_spawn(&self, category: &'static MobCategory) -> bool {
-        self.0[category.id].load(Relaxed) < category.max
+    pub fn can_spawn(&self, category: &'static MobCategory, cap: i32) -> bool {
+        self.0[category.id].load(Relaxed) < cap
     }
 }
 
@@ -246,11 +368,12 @@ impl LocalMobCapCalculator {
         category: &'static MobCategory,
         world: &World,
         chunk_pos: Vector2<i32>,
+        cap: i32,
     ) -> bool {
         let players = self.get_players_near(world, chunk_pos);
         for &player in players.iter() {
             if let Some(count) = self.player_mob_counts.get(&player) {
-                if count.can_spawn(category) {
+                if count.can_spawn(category, cap) {
                     return true;
                 }
             } else {
@@ -336,6 +459,7 @@ impl PotentialCalculator {
 
 pub struct SpawnState {
     spawnable_chunk_count: i32,
+    spawn_limits: [i32; 8],
     pub mob_category_counts: MobCounts,
     spawn_potential: PotentialCalculator,
     local_mob_cap_calculator: LocalMobCapCalculator,
@@ -345,6 +469,7 @@ impl Clone for SpawnState {
     fn clone(&self) -> Self {
         Self {
             spawnable_chunk_count: self.spawnable_chunk_count,
+            spawn_limits: self.spawn_limits,
             mob_category_counts: self.mob_category_counts.clone(),
             spawn_potential: self.spawn_potential.clone(),
             local_mob_cap_calculator: self.local_mob_cap_calculator.clone(),
@@ -356,6 +481,7 @@ impl fmt::Debug for SpawnState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SpawnState")
             .field("spawnable_chunk_count", &self.spawnable_chunk_count)
+            .field("spawn_limits", &self.spawn_limits)
             .field("mob_category_counts", &self.mob_category_counts)
             .field("spawn_potential", &self.spawn_potential)
             .field("local_mob_cap_calculator", &self.local_mob_cap_calculator)
@@ -368,6 +494,7 @@ impl SpawnState {
     pub fn empty() -> Self {
         Self {
             spawnable_chunk_count: 0,
+            spawn_limits: vanilla_spawn_limits(),
             mob_category_counts: MobCounts::default(),
             spawn_potential: PotentialCalculator::default(),
             local_mob_cap_calculator: LocalMobCapCalculator::default(),
@@ -471,6 +598,7 @@ impl SpawnState {
         }
         Self {
             spawnable_chunk_count: chunk_count,
+            spawn_limits: resolved_spawn_limits(&world.get_mob_spawning_config()),
             mob_category_counts: counter,
             spawn_potential: potential,
             local_mob_cap_calculator: local_mob_cap,
@@ -480,7 +608,8 @@ impl SpawnState {
     #[inline]
     pub fn can_spawn_for_category_global(&self, category: &'static MobCategory) -> bool {
         self.mob_category_counts.0[category.id].load(Relaxed)
-            < category.max * self.spawnable_chunk_count / MAGIC_NUMBER
+            < self.spawn_limits[category.id].saturating_mul(self.spawnable_chunk_count)
+                / MAGIC_NUMBER
     }
 
     pub fn can_spawn_for_category_local(
@@ -489,8 +618,12 @@ impl SpawnState {
         category: &'static MobCategory,
         chunk_pos: Vector2<i32>,
     ) -> bool {
-        self.local_mob_cap_calculator
-            .can_spawn(category, world, chunk_pos)
+        self.local_mob_cap_calculator.can_spawn(
+            category,
+            world,
+            chunk_pos,
+            self.spawn_limits[category.id],
+        )
     }
 
     pub fn can_spawn(
@@ -515,7 +648,8 @@ pub fn get_filtered_spawning_categories(
     state: &SpawnState,
     spawn_friendlies: bool,
     spawn_enemies: bool,
-    spawn_passives: bool,
+    config: &MobSpawningConfig,
+    world_age: i64,
 ) -> Vec<&'static MobCategory> {
     let mut ret = Vec::with_capacity(MobCategory::SPAWNING_CATEGORIES.len());
     for category in MobCategory::SPAWNING_CATEGORIES {
@@ -529,7 +663,7 @@ pub fn get_filtered_spawning_categories(
             continue;
         }
 
-        if category.is_persistent && !spawn_passives {
+        if !is_spawn_due(category, config, world_age) {
             continue;
         }
 
@@ -904,7 +1038,13 @@ pub fn spawn_category_for_position(
                         .set_rotation(rng.random::<f32>() * 360.0, 0.0);
 
                     let is_valid_for_mob = entity.get_mob().is_none_or(|mob| {
-                        let despawn_dist = f64::from(entity_type.category.despawn_distance);
+                        let despawn_dist = f64::from(
+                            despawn_range_for(
+                                entity_type.category,
+                                &world.get_mob_spawning_config(),
+                            )
+                            .1,
+                        );
                         !(player_distance_sq > despawn_dist * despawn_dist
                             && mob.remove_when_far_away(player_distance_sq))
                             && mob.check_spawn_rules(world.as_ref())
@@ -1116,12 +1256,12 @@ pub fn is_valid_spawn_position_for_type(
     if category == &MobCategory::MISC || entity_type.category == &MobCategory::MISC {
         return false;
     }
-    if !entity_type.can_spawn_far_from_player
-        && distance
-            > f64::from(entity_type.category.despawn_distance)
-                * f64::from(entity_type.category.despawn_distance)
-    {
-        return false;
+    if !entity_type.can_spawn_far_from_player {
+        let despawn_distance =
+            f64::from(despawn_range_for(entity_type.category, &world.get_mob_spawning_config()).1);
+        if distance > despawn_distance * despawn_distance {
+            return false;
+        }
     }
     if !entity_type.summonable || !can_spawn_mob_at(world, category, spawner, block_pos) {
         return false;
@@ -1358,6 +1498,40 @@ mod tests {
         }
         world.level.shutdown().await;
         Ok(())
+    }
+
+    #[test]
+    fn configured_spawn_settings_resolve_against_vanilla_defaults() {
+        let config = MobSpawningConfig::default();
+        assert_eq!(spawn_limit_for(&MobCategory::MONSTER, &config), 70);
+        assert_eq!(spawn_limit_for(&MobCategory::CREATURE, &config), 10);
+        assert!(is_spawn_due(&MobCategory::MONSTER, &config, 1));
+        assert!(!is_spawn_due(&MobCategory::CREATURE, &config, 1));
+        assert!(is_spawn_due(&MobCategory::CREATURE, &config, 400));
+        assert_eq!(
+            despawn_range_for(&MobCategory::WATER_AMBIENT, &config),
+            (32, 64)
+        );
+        assert_eq!(spawn_range_chunks(&config), 8);
+
+        let mut config = MobSpawningConfig::default();
+        config.spawn_limits.monster = 0;
+        config.ticks_per_spawn.creature = 1;
+        config.ticks_per_spawn.monster = 0;
+        config.despawn_ranges.monster.soft = 10;
+        config.despawn_ranges.monster.hard = 50;
+        config.spawn_range = 100;
+        assert_eq!(spawn_limit_for(&MobCategory::MONSTER, &config), 0);
+        assert!(is_spawn_due(&MobCategory::CREATURE, &config, 1));
+        assert!(!is_spawn_due(&MobCategory::MONSTER, &config, 400));
+        assert_eq!(despawn_range_for(&MobCategory::MONSTER, &config), (10, 50));
+        assert_eq!(spawn_range_chunks(&config), 64);
+
+        let mut state = SpawnState::empty();
+        state.set_spawnable_chunk_count(289);
+        assert!(state.can_spawn_for_category_global(&MobCategory::MONSTER));
+        state.spawn_limits[MobCategory::MONSTER.id] = 0;
+        assert!(!state.can_spawn_for_category_global(&MobCategory::MONSTER));
     }
 
     #[tokio::test]

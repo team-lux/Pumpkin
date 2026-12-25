@@ -1577,7 +1577,11 @@ impl MobEntity {
             return;
         }
 
-        let no_despawn_distance = f64::from(pumpkin_data::entity::MobCategory::NO_DESPAWN_DISTANCE);
+        let (soft_distance, hard_distance) = crate::world::natural_spawner::despawn_range_for(
+            entity.entity_type.category,
+            &world.get_mob_spawning_config(),
+        );
+        let no_despawn_distance = f64::from(soft_distance);
         if nearest_dist_sq < no_despawn_distance * no_despawn_distance {
             self.living_entity.no_action_time.store(0, Relaxed);
         }
@@ -1595,7 +1599,7 @@ impl MobEntity {
             return;
         }
 
-        let despawn_distance = f64::from(entity.entity_type.category.despawn_distance);
+        let despawn_distance = f64::from(hard_distance);
         if nearest_dist_sq > despawn_distance * despawn_distance {
             mob.get_entity().remove();
             return;

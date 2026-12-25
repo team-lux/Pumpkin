@@ -224,6 +224,7 @@ use crate::plugin::api::events::{Cancellable, Payload};
 use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
 use crate::world::player_touch::{pickup_body, touch_entities};
 use pumpkin_config::lighting::LightingEngineConfig;
+use pumpkin_config::world::MobSpawningConfig;
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_world::chunk::ChunkHeightmapType::{self, MotionBlocking, WorldSurface};
 use uuid::Uuid;
@@ -1030,6 +1031,7 @@ impl World {
                 .iter()
                 .filter(|player| spectators_generate_chunks || !player.is_spectator())
                 .map(|player| player.get_entity().chunk_pos.load()),
+            natural_spawner::spawn_range_chunks(&self.get_mob_spawning_config()),
         );
         for &pos in &loaded_for_poi {
             self.index_test_instance_pois(pos);
@@ -1144,11 +1146,33 @@ impl World {
         }
     }
 
-    fn count_natural_spawn_chunks(&self, player_chunks: impl Iterator<Item = Vector2<i32>>) -> i32 {
+    fn count_natural_spawn_chunks(
+        &self,
+        player_chunks: impl Iterator<Item = Vector2<i32>>,
+        radius: i32,
+    ) -> i32 {
         self.natural_spawn_chunk_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .count(player_chunks.collect())
+            .count(player_chunks.collect(), radius)
+    }
+
+    fn natural_spawn_chunks(
+        &self,
+        player_chunks: Vec<Vector2<i32>>,
+        radius: i32,
+    ) -> Arc<FxHashSet<Vector2<i32>>> {
+        self.natural_spawn_chunk_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .chunks(player_chunks, radius)
+    }
+
+    pub fn get_mob_spawning_config(&self) -> MobSpawningConfig {
+        self.server
+            .upgrade()
+            .map(|s| s.advanced_config.world.mob_spawning)
+            .unwrap_or_default()
     }
 
     pub fn get_lighting_config(&self) -> LightingEngineConfig {
@@ -3509,8 +3533,23 @@ impl World {
 
         // 6. Sequential Chunk Spawners (vanilla `tickSpawningChunks`)
         if !spawn_list.is_empty() {
+            let mob_config = self.get_mob_spawning_config();
+            let spawn_range = natural_spawner::spawn_range_chunks(&mob_config);
+            let spectators_generate_chunks =
+                self.level_info.load().game_rules.spectators_generate_chunks;
+            let player_chunks: Vec<Vector2<i32>> = self
+                .players
+                .load()
+                .iter()
+                .filter(|player| spectators_generate_chunks || !player.is_spectator())
+                .map(|player| player.get_entity().chunk_pos.load())
+                .collect();
+            let allowed_chunks = self.natural_spawn_chunks(player_chunks, spawn_range);
             let mut spawning_chunks = Vec::new();
             for pos in active_chunks.iter() {
+                if !allowed_chunks.contains(pos) {
+                    continue;
+                }
                 if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
                     spawning_chunks.push((*pos, chunk));
                 }
@@ -11070,42 +11109,51 @@ fn bedrock_block_breaking_rate(speed: f32) -> i32 {
     (speed.clamp(0.0, 1.0) * f32::from(u16::MAX)) as i32
 }
 
-/// Fixed radius-8 spawning footprint around every player that loads chunks,
-/// independent of simulation distance.
-fn natural_spawn_chunk_count(player_chunks: impl Iterator<Item = Vector2<i32>>) -> i32 {
-    let offsets =
-        pumpkin_data::chunk_view_lut::get_chebyshev_square(natural_spawner::SPAWN_DISTANCE_CHUNK);
+/// Spawning footprint of `radius` chunks around every player that loads
+/// chunks, independent of simulation distance.
+fn natural_spawn_chunk_set(
+    player_chunks: impl Iterator<Item = Vector2<i32>>,
+    radius: i32,
+) -> FxHashSet<Vector2<i32>> {
+    let offsets = pumpkin_data::chunk_view_lut::get_chebyshev_square(radius as u8);
     let mut chunks = FxHashSet::default();
     for center in player_chunks {
         for &(dx, dz) in offsets {
             chunks.insert(center.add_raw(i32::from(dx), i32::from(dz)));
         }
     }
-    chunks.len() as i32
+    chunks
 }
 
 #[derive(Default)]
 struct NaturalSpawnChunkCache {
     player_chunks: Vec<Vector2<i32>>,
-    count: i32,
+    radius: i32,
+    chunks: Arc<FxHashSet<Vector2<i32>>>,
 }
 
 impl NaturalSpawnChunkCache {
-    fn count(&mut self, mut player_chunks: Vec<Vector2<i32>>) -> i32 {
+    fn chunks(
+        &mut self,
+        mut player_chunks: Vec<Vector2<i32>>,
+        radius: i32,
+    ) -> Arc<FxHashSet<Vector2<i32>>> {
         player_chunks.sort_unstable_by_key(|pos| (pos.x, pos.y));
         player_chunks.dedup();
-        if self.player_chunks != player_chunks {
-            self.count = natural_spawn_chunk_count(player_chunks.iter().copied());
+        if self.player_chunks != player_chunks || self.radius != radius {
+            self.chunks = Arc::new(natural_spawn_chunk_set(
+                player_chunks.iter().copied(),
+                radius,
+            ));
             self.player_chunks = player_chunks;
+            self.radius = radius;
         }
-        self.count
+        self.chunks.clone()
     }
-}
 
-/// Vanilla `ServerChunkCache.tickChunks` gates persistent categories on game
-/// time, so daylight changes do not shift the 400-tick schedule.
-fn spawn_persistent(world: &World) -> bool {
-    world.get_world_age() % 400 == 0
+    fn count(&mut self, player_chunks: Vec<Vector2<i32>>, radius: i32) -> i32 {
+        self.chunks(player_chunks, radius).len() as i32
+    }
 }
 
 fn spawn_list_for_tick(
@@ -11114,12 +11162,13 @@ fn spawn_list_for_tick(
     spawn_mobs: bool,
     spawn_enemies: bool,
 ) -> Vec<&'static MobCategory> {
-    let spawn_passives = spawn_persistent(world) && spawn_mobs;
+    let config = world.get_mob_spawning_config();
     natural_spawner::get_filtered_spawning_categories(
         spawn_state,
         spawn_mobs,
         spawn_enemies,
-        spawn_passives,
+        &config,
+        world.get_world_age(),
     )
 }
 
@@ -11324,7 +11373,7 @@ mod tests {
 
     use super::{
         NaturalSpawnChunkCache, bedrock_block_breaking_rate, bedrock_chest_block_actor,
-        merge_entity_records, natural_spawn_chunk_count, spawn_list_for_tick,
+        merge_entity_records, natural_spawn_chunk_set, spawn_list_for_tick,
     };
 
     use crate::{
@@ -13419,13 +13468,13 @@ mod tests {
     }
 
     #[test]
-    fn natural_spawn_cap_uses_fixed_eight_chunk_radius() {
+    fn natural_spawn_cap_uses_eight_chunk_radius_by_default() {
         assert_eq!(
-            natural_spawn_chunk_count([Vector2::new(0, 0)].into_iter()),
+            natural_spawn_chunk_set([Vector2::new(0, 0)].into_iter(), 8).len(),
             289
         );
         assert_eq!(
-            natural_spawn_chunk_count([Vector2::new(0, 0), Vector2::new(1, 0)].into_iter()),
+            natural_spawn_chunk_set([Vector2::new(0, 0), Vector2::new(1, 0)].into_iter(), 8).len(),
             306
         );
     }
@@ -13433,12 +13482,12 @@ mod tests {
     #[test]
     fn natural_spawn_chunk_cache_invalidates_when_players_move() {
         let mut cache = NaturalSpawnChunkCache::default();
-        assert_eq!(cache.count(vec![Vector2::new(0, 0)]), 289);
+        assert_eq!(cache.count(vec![Vector2::new(0, 0)], 8), 289);
         assert_eq!(
-            cache.count(vec![Vector2::new(0, 0), Vector2::new(1, 0)]),
+            cache.count(vec![Vector2::new(0, 0), Vector2::new(1, 0)], 8),
             306
         );
-        assert_eq!(cache.count(vec![Vector2::new(1, 0)]), 289);
+        assert_eq!(cache.count(vec![Vector2::new(1, 0)], 8), 289);
     }
 
     #[tokio::test]

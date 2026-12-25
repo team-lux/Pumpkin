@@ -139,7 +139,7 @@ fn can_bundle_motion_extras<'a>(
 struct OutgoingEvent {
     player: Arc<Player>,
     server: Arc<Server>,
-    current_version: bool,
+    version: JavaMinecraftVersion,
 }
 
 fn packet_sent_event(player: Arc<Player>, data: &Bytes) -> Option<PacketSentEvent> {
@@ -152,18 +152,19 @@ fn packet_sent_event(player: Arc<Player>, data: &Bytes) -> Option<PacketSentEven
 fn finish_outgoing_event(
     data: Bytes,
     event: PacketSentEvent,
-    current_version: bool,
+    version: JavaMinecraftVersion,
     waypoint: &Arc<waypoint_lease::WaypointShared>,
 ) -> Transformed {
+    let current_version = version == CURRENT_MC_VERSION;
     let extras = event
         .extra_packets
         .into_iter()
         .filter_map(|(id, payload)| {
             let data = frame_packet(id, &payload)?;
-            if !current_version || !waypoint_lease::is_waypoint_packet(data.as_ref()) {
+            if !current_version || !waypoint_lease::is_waypoint_packet(data.as_ref(), version) {
                 return Some(TransformedExtra::plain(data));
             }
-            match waypoint.prepare_waypoint_extra(data.as_ref()) {
+            match waypoint.prepare_waypoint_extra(data.as_ref(), version) {
                 Ok(waypoint) => Some(TransformedExtra { data, waypoint }),
                 Err(()) => None,
             }
@@ -172,10 +173,10 @@ fn finish_outgoing_event(
     let packet = if event.cancelled {
         None
     } else if current_version {
-        (!waypoint.rejects_waypoint_packet(data.as_ref())).then_some(data)
+        (!waypoint.rejects_waypoint_packet(data.as_ref(), version)).then_some(data)
     } else {
         frame_packet(event.packet_id, &event.payload)
-            .filter(|packet| !waypoint.rejects_waypoint_packet(packet.as_ref()))
+            .filter(|packet| !waypoint.rejects_waypoint_packet(packet.as_ref(), version))
     };
     Transformed { packet, extras }
 }
@@ -472,7 +473,7 @@ impl JavaClient {
         let (send, recv) = tokio::sync::mpsc::unbounded_channel();
         let waypoint = Arc::new(waypoint_lease::WaypointShared::new(
             pending.connection_state.load() == ConnectionState::Play
-                && pending.version.load() == CURRENT_MC_VERSION,
+                && waypoint_lease::has_waypoint_packet(pending.version.load()),
         ));
 
         Self {
@@ -883,8 +884,8 @@ impl JavaClient {
     /// plugins (anti-cheats, protocol libraries) see every outbound packet. `observe` is
     /// `false` for packets a plugin injected itself, to avoid echoing them back.
     fn outgoing_event(&self, observe: bool) -> Option<OutgoingEvent> {
-        let current_version = self.version.load() == CURRENT_MC_VERSION;
-        if current_version
+        let version = self.version.load();
+        if version == CURRENT_MC_VERSION
             && (!observe || !matches!(self.connection_state.load(), ConnectionState::Play))
         {
             return None;
@@ -899,7 +900,7 @@ impl JavaClient {
         Some(OutgoingEvent {
             player,
             server,
-            current_version,
+            version,
         })
     }
 
@@ -920,7 +921,7 @@ impl JavaClient {
                     .plugin_manager
                     .fire(&outgoing.server, event)
                     .await;
-                finish_outgoing_event(data, event, outgoing.current_version, &waypoint)
+                finish_outgoing_event(data, event, outgoing.version, &waypoint)
             })
         }))
     }
@@ -1206,7 +1207,9 @@ impl JavaClient {
     /// `false` once the writer is gone. Then the connection is closed.
     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
         let is_waypoint = match &packet {
-            OutgoingPacket::Data { data, .. } => waypoint_lease::is_waypoint_packet(data.as_ref()),
+            OutgoingPacket::Data { data, .. } => {
+                waypoint_lease::is_waypoint_packet(data.as_ref(), self.version.load())
+            }
             OutgoingPacket::Flush => false,
         };
         if is_waypoint {

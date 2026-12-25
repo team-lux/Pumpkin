@@ -59,11 +59,11 @@ use pumpkin_core::net::ClientPlatform;
 use pumpkin_core::net::java::{
     WaypointLease as CoreWaypointLease, WaypointLeaseError as CoreWaypointLeaseError,
 };
-use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::ConnectionState;
 use pumpkin_protocol::java::client::play::{
     CWaypoint as ProtocolWaypoint, TrackedWaypoint, WaypointIcon, WaypointOperation, WaypointTarget,
 };
+use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_util::version::JavaMinecraftVersion;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
@@ -248,7 +248,8 @@ fn track_waypoint_impl(
     let Some(java) = player.client.java() else {
         return Ok(Err("player is not a Java player".to_string()));
     };
-    if java.version.load() != CURRENT_MC_VERSION {
+    let version = java.version.load();
+    if <ProtocolWaypoint<'_> as MultiVersionJavaPacket>::to_id(version) == -1 {
         return Ok(Err(
             "waypoint leases require the current Java protocol version".to_string(),
         ));
@@ -275,7 +276,9 @@ fn track_waypoint_impl(
     }
 
     let identifier = identifier.unwrap_or_else(uuid::Uuid::new_v4);
-    let Some(bytes) = serialize_lease_packet(identifier, WitOperation::Track, icon, target) else {
+    let Some(bytes) =
+        serialize_lease_packet(identifier, version, WitOperation::Track, icon, target)
+    else {
         return Ok(Err("could not encode waypoint track packet".to_string()));
     };
     let resource = match commit_lease_with_capacity_for_owner(
@@ -327,9 +330,16 @@ impl HostWaypointLeaseWithStore<PluginHostState> for HasSelf<PluginHostState> {
         target: WitTarget,
     ) -> wasmtime::Result<bool> {
         let lease = lease_from_resource(accessor, &resource)?;
-        let Some(bytes) =
-            serialize_lease_packet(lease.identifier(), WitOperation::Update, icon, target)
-        else {
+        let Some(version) = lease.connection_version() else {
+            return Ok(false);
+        };
+        let Some(bytes) = serialize_lease_packet(
+            lease.identifier(),
+            version,
+            WitOperation::Update,
+            icon,
+            target,
+        ) else {
             return Ok(false);
         };
         Ok(lease.update(bytes))
@@ -362,6 +372,7 @@ fn lease_from_resource(
 
 fn serialize_lease_packet(
     identifier: uuid::Uuid,
+    version: JavaMinecraftVersion,
     operation: WitOperation,
     icon: Option<WitWaypointIcon>,
     target: WitTarget,
@@ -376,7 +387,7 @@ fn serialize_lease_packet(
             target,
         },
     };
-    serialize_waypoint_packet(&packet, CURRENT_MC_VERSION)
+    serialize_waypoint_packet(&packet, version)
 }
 
 /// Serializes a `CWaypoint` with the existing protocol `CWaypoint` encoder.

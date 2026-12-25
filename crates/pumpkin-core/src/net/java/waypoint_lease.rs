@@ -41,8 +41,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use pumpkin_data::packet::{CURRENT_MC_VERSION, clientbound::play::WAYPOINT};
-use pumpkin_protocol::{ConnectionState, java::client::play::CWaypoint, ser::NetworkReadExt};
+use pumpkin_protocol::{
+    ConnectionState, MultiVersionJavaPacket, java::client::play::CWaypoint, ser::NetworkReadExt,
+};
+use pumpkin_util::version::JavaMinecraftVersion;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -100,21 +102,35 @@ pub(super) enum WaypointPacketTarget {
     },
 }
 
+/// Whether clients on `version` have the tracked-waypoint packet (1.21.6 and newer).
+pub(super) fn has_waypoint_packet(version: JavaMinecraftVersion) -> bool {
+    <CWaypoint<'_> as MultiVersionJavaPacket>::to_id(version) != -1
+}
+
+fn expected_waypoint_packet_id(version: JavaMinecraftVersion) -> Option<i32> {
+    let id = <CWaypoint<'_> as MultiVersionJavaPacket>::to_id(version);
+    (id != -1).then_some(id)
+}
+
 pub(super) fn waypoint_packet_id(data: &[u8]) -> Option<i32> {
     let mut reader = data;
     reader.get_var_int().ok().map(|id| id.0)
 }
 
-pub(super) fn is_waypoint_packet(data: &[u8]) -> bool {
-    waypoint_packet_id(data) == Some(WAYPOINT.0)
+pub(super) fn is_waypoint_packet(data: &[u8], version: JavaMinecraftVersion) -> bool {
+    expected_waypoint_packet_id(version)
+        .is_some_and(|expected| waypoint_packet_id(data) == Some(expected))
 }
 
-pub(super) fn waypoint_packet_target(data: &[u8]) -> WaypointPacketTarget {
+pub(super) fn waypoint_packet_target(
+    data: &[u8],
+    version: JavaMinecraftVersion,
+) -> WaypointPacketTarget {
     let mut reader = data;
     let Ok(packet_id) = reader.get_var_int() else {
         return WaypointPacketTarget::NotWaypoint;
     };
-    if packet_id.0 != WAYPOINT.0 {
+    if expected_waypoint_packet_id(version) != Some(packet_id.0) {
         return WaypointPacketTarget::NotWaypoint;
     }
     let Ok(operation) = reader.get_var_int() else {
@@ -276,8 +292,9 @@ impl WaypointRegistry {
     fn reserve_stateless_transition(
         &mut self,
         data: &[u8],
+        version: JavaMinecraftVersion,
     ) -> Result<Option<WaypointTransitionRecord>, ()> {
-        match waypoint_packet_target(data) {
+        match waypoint_packet_target(data, version) {
             WaypointPacketTarget::NotWaypoint => Ok(None),
             WaypointPacketTarget::Malformed => Err(()),
             WaypointPacketTarget::Waypoint {
@@ -336,8 +353,8 @@ pub(super) struct WaypointShared {
     leases: Mutex<WaypointRegistry>,
     has_pending_untracks: AtomicBool,
     play_gate: RwLock<()>,
-    /// Whether the connection is a current-version Play connection where leases can be active.
-    /// Updated on Play transitions and whenever a lease commit is accepted.
+    /// Whether the connection is a Play connection on a version with the waypoint packet, where
+    /// leases can be active. Updated on Play transitions and whenever a lease commit is accepted.
     protocol_active: AtomicBool,
     /// Whether the server configured a single plugin as the locator waypoint owner, which blocks
     /// generic and unleased waypoint packets on this connection.
@@ -409,8 +426,12 @@ impl WaypointShared {
 
     /// Returns true when a framed outgoing packet would touch a lease-reserved identity, or when
     /// generic waypoints are blocked by the configured locator owner.
-    pub(super) fn rejects_waypoint_packet(&self, data: &[u8]) -> bool {
-        let target = waypoint_packet_target(data);
+    pub(super) fn rejects_waypoint_packet(
+        &self,
+        data: &[u8],
+        version: JavaMinecraftVersion,
+    ) -> bool {
+        let target = waypoint_packet_target(data, version);
         if matches!(&target, WaypointPacketTarget::NotWaypoint) {
             return false;
         }
@@ -440,6 +461,7 @@ impl WaypointShared {
     pub(super) fn prepare_waypoint_extra(
         self: &Arc<Self>,
         data: &[u8],
+        version: JavaMinecraftVersion,
     ) -> Result<Option<WaypointOutput>, ()> {
         if self.generic_waypoints_blocked() {
             return Err(());
@@ -449,7 +471,7 @@ impl WaypointShared {
         let record = {
             let mut leases = self.leases();
             if active {
-                leases.reserve_stateless_transition(data)
+                leases.reserve_stateless_transition(data, version)
             } else {
                 Ok(None)
             }
@@ -679,6 +701,13 @@ impl WaypointLease {
         self.identifier
     }
 
+    /// The protocol version of the lease's connection, for encoding its packets.
+    /// `None` once the connection is gone.
+    #[must_use]
+    pub fn connection_version(&self) -> Option<JavaMinecraftVersion> {
+        self.client.upgrade().map(|client| client.java_version())
+    }
+
     /// Queues an update for this lease. `false` when the lease is already released or the packet
     /// was not accepted.
     pub fn update(&self, packet_data: Bytes) -> bool {
@@ -714,7 +743,7 @@ impl WaypointLease {
             self.owner,
             JavaClient::serialize_packet_for_version(
                 &CWaypoint::remove(self.identifier),
-                CURRENT_MC_VERSION,
+                java.version.load(),
             )
             .ok(),
         )
@@ -738,7 +767,7 @@ impl Drop for WaypointLease {
             self.owner,
             JavaClient::serialize_packet_for_version(
                 &CWaypoint::remove(self.identifier),
-                CURRENT_MC_VERSION,
+                java.version.load(),
             )
             .ok(),
         );
@@ -758,7 +787,7 @@ impl JavaClient {
         let _gate = self.waypoint.play_gate_write();
         self.connection_state.store(state);
         self.waypoint.set_protocol_active(
-            state == ConnectionState::Play && self.version.load() == CURRENT_MC_VERSION,
+            state == ConnectionState::Play && has_waypoint_packet(self.version.load()),
         );
     }
 
@@ -785,10 +814,11 @@ impl JavaClient {
         let gate = self.play_gate();
         let record = {
             let mut leases = self.waypoint_leases();
-            let active = self.version.load() == CURRENT_MC_VERSION
+            let version = self.version.load();
+            let active = has_waypoint_packet(version)
                 && self.connection_state.load() == ConnectionState::Play;
             if active {
-                leases.reserve_stateless_transition(data.as_ref())
+                leases.reserve_stateless_transition(data.as_ref(), version)
             } else {
                 Ok(None)
             }
@@ -826,11 +856,12 @@ impl JavaClient {
         self.waypoint.set_generic_waypoints_blocked(active);
     }
 
-    /// Leases target only current-version Java play connections, where the direct queue cannot
-    /// translate or observe the packet behind the host's back. Callers hold [`Self::play_gate`].
+    /// Leases target Java play connections whose version has the waypoint packet, where the
+    /// direct queue cannot translate or observe the packet behind the host's back. Callers hold
+    /// [`Self::play_gate`].
     fn accepts_waypoint_lease(&self) -> bool {
         !self.close_token.is_cancelled()
-            && self.version.load() == CURRENT_MC_VERSION
+            && has_waypoint_packet(self.version.load())
             && self.connection_state.load() == ConnectionState::Play
     }
 
@@ -1396,5 +1427,44 @@ mod tests {
         );
         drop(leases);
         assert!(client.java().unwrap().waypoint_leases().is_empty());
+    }
+
+    #[test]
+    fn waypoint_recognition_matches_the_connection_version() {
+        use pumpkin_util::version::JavaMinecraftVersion as V;
+
+        // VarInt packet id + Track operation + UUID identifier branch + 16 uuid bytes.
+        let framed = |id: u8| {
+            let mut data = vec![0x80 | (id & 0x7f), id >> 7, 0, 1];
+            data.extend_from_slice(&[7u8; 16]);
+            data
+        };
+        let identifier = Uuid::from_bytes([7u8; 16]);
+
+        for (version, byte, expected) in [
+            (V::V_1_21_6, 131u8, true),
+            (V::V_1_21_9, 136u8, true),
+            (V::V_26_1, 138u8, true),
+            (V::V_26_3, 141u8, true),
+            (V::V_26_4_1, 142u8, true),
+            (V::V_1_21_5, 131u8, false),
+        ] {
+            assert_eq!(
+                is_waypoint_packet(&framed(byte), version),
+                expected,
+                "{version}"
+            );
+            assert_eq!(has_waypoint_packet(version), expected, "{version}");
+        }
+        // Another version's waypoint id is a different packet on this connection.
+        assert!(!is_waypoint_packet(&framed(131), V::V_26_4_1));
+        assert!(matches!(
+            waypoint_packet_target(&framed(136), V::V_1_21_9),
+            WaypointPacketTarget::Waypoint { identifier: id, operation: WaypointOperation::Track } if id == identifier
+        ));
+        assert!(matches!(
+            waypoint_packet_target(&framed(136), V::V_1_21_6),
+            WaypointPacketTarget::NotWaypoint
+        ));
     }
 }

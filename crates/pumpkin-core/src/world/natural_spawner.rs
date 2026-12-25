@@ -35,8 +35,10 @@ use uuid::Uuid;
 
 const MAGIC_NUMBER: i32 = 17 * 17;
 
-/// Largest configured spawn range; bounds the per-tick spawnable-chunk set.
-pub(crate) const MAX_SPAWN_RANGE_CHUNKS: i32 = 64;
+/// Largest configured spawn range; bounded by the chunk-view lookup table so
+/// the effective radius never silently differs from the configured one.
+pub(crate) const MAX_SPAWN_RANGE_CHUNKS: i32 =
+    pumpkin_data::chunk_view_lut::MAX_CHEBYSHEV_RADIUS as i32;
 /// Vanilla attempt interval for persistent categories, in ticks.
 const PERSISTENT_SPAWN_INTERVAL: i64 = 400;
 
@@ -607,9 +609,9 @@ impl SpawnState {
 
     #[inline]
     pub fn can_spawn_for_category_global(&self, category: &'static MobCategory) -> bool {
-        self.mob_category_counts.0[category.id].load(Relaxed)
-            < self.spawn_limits[category.id].saturating_mul(self.spawnable_chunk_count)
-                / MAGIC_NUMBER
+        i64::from(self.mob_category_counts.0[category.id].load(Relaxed))
+            < i64::from(self.spawn_limits[category.id]) * i64::from(self.spawnable_chunk_count)
+                / i64::from(MAGIC_NUMBER)
     }
 
     pub fn can_spawn_for_category_local(
@@ -1525,7 +1527,7 @@ mod tests {
         assert!(is_spawn_due(&MobCategory::CREATURE, &config, 1));
         assert!(!is_spawn_due(&MobCategory::MONSTER, &config, 400));
         assert_eq!(despawn_range_for(&MobCategory::MONSTER, &config), (10, 50));
-        assert_eq!(spawn_range_chunks(&config), 64);
+        assert_eq!(spawn_range_chunks(&config), 48);
 
         let mut state = SpawnState::empty();
         state.set_spawnable_chunk_count(289);

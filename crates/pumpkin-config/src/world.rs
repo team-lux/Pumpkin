@@ -56,7 +56,8 @@ pub struct MobSpawningConfig {
     #[toml(default = Self::default().despawn_ranges)]
     pub despawn_ranges: DespawnRangesConfig,
     /// Chunk radius around a player in which natural spawn attempts run and
-    /// which sizes the global cap. At most 64; negative values keep the default.
+    /// which sizes the global cap. Negative values keep the default; the
+    /// effective value is bounded by the chunk-view lookup range.
     #[toml(default = Self::default().spawn_range)]
     pub spawn_range: i32,
 }

@@ -1161,7 +1161,7 @@ impl World {
         &self,
         player_chunks: Vec<Vector2<i32>>,
         radius: i32,
-    ) -> Arc<FxHashSet<Vector2<i32>>> {
+    ) -> Arc<FxHashMap<Vector2<i32>, i32>> {
         self.natural_spawn_chunk_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3547,7 +3547,7 @@ impl World {
             let allowed_chunks = self.natural_spawn_chunks(player_chunks, spawn_range);
             let mut spawning_chunks = Vec::new();
             for pos in active_chunks.iter() {
-                if !allowed_chunks.contains(pos) {
+                if !allowed_chunks.contains_key(pos) {
                     continue;
                 }
                 if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
@@ -11109,27 +11109,47 @@ fn bedrock_block_breaking_rate(speed: f32) -> i32 {
     (speed.clamp(0.0, 1.0) * f32::from(u16::MAX)) as i32
 }
 
-/// Spawning footprint of `radius` chunks around every player that loads
-/// chunks, independent of simulation distance.
-fn natural_spawn_chunk_set(
-    player_chunks: impl Iterator<Item = Vector2<i32>>,
+fn add_spawn_chunk_coverage(
+    chunks: &mut FxHashMap<Vector2<i32>, i32>,
+    center: Vector2<i32>,
     radius: i32,
-) -> FxHashSet<Vector2<i32>> {
-    let offsets = pumpkin_data::chunk_view_lut::get_chebyshev_square(radius as u8);
-    let mut chunks = FxHashSet::default();
-    for center in player_chunks {
-        for &(dx, dz) in offsets {
-            chunks.insert(center.add_raw(i32::from(dx), i32::from(dz)));
-        }
+) {
+    for &(dx, dz) in pumpkin_data::chunk_view_lut::get_chebyshev_square(radius as u8) {
+        *chunks
+            .entry(center.add_raw(i32::from(dx), i32::from(dz)))
+            .or_insert(0) += 1;
     }
-    chunks
 }
 
+fn remove_spawn_chunk_coverage(
+    chunks: &mut FxHashMap<Vector2<i32>, i32>,
+    center: Vector2<i32>,
+    radius: i32,
+) {
+    let mut zeroed = Vec::new();
+    for &(dx, dz) in pumpkin_data::chunk_view_lut::get_chebyshev_square(radius as u8) {
+        let pos = center.add_raw(i32::from(dx), i32::from(dz));
+        if let Some(coverage) = chunks.get_mut(&pos) {
+            *coverage -= 1;
+            if *coverage == 0 {
+                zeroed.push(pos);
+            }
+        }
+    }
+    for pos in zeroed {
+        chunks.remove(&pos);
+    }
+}
+
+/// Spawning footprint of `radius` chunks around every player that loads
+/// chunks, independent of simulation distance. Coverage is refcounted per
+/// chunk so a change to the player set only updates the moved players'
+/// squares instead of rebuilding the whole footprint.
 #[derive(Default)]
 struct NaturalSpawnChunkCache {
     player_chunks: Vec<Vector2<i32>>,
     radius: i32,
-    chunks: Arc<FxHashSet<Vector2<i32>>>,
+    chunks: Arc<FxHashMap<Vector2<i32>, i32>>,
 }
 
 impl NaturalSpawnChunkCache {
@@ -11137,17 +11157,43 @@ impl NaturalSpawnChunkCache {
         &mut self,
         mut player_chunks: Vec<Vector2<i32>>,
         radius: i32,
-    ) -> Arc<FxHashSet<Vector2<i32>>> {
+    ) -> Arc<FxHashMap<Vector2<i32>, i32>> {
         player_chunks.sort_unstable_by_key(|pos| (pos.x, pos.y));
         player_chunks.dedup();
-        if self.player_chunks != player_chunks || self.radius != radius {
-            self.chunks = Arc::new(natural_spawn_chunk_set(
-                player_chunks.iter().copied(),
-                radius,
-            ));
-            self.player_chunks = player_chunks;
-            self.radius = radius;
+        if self.radius != radius {
+            let chunks = Arc::make_mut(&mut self.chunks);
+            chunks.clear();
+            for center in &player_chunks {
+                add_spawn_chunk_coverage(chunks, *center, radius);
+            }
+        } else if self.player_chunks != player_chunks {
+            let chunks = Arc::make_mut(&mut self.chunks);
+            let (mut old_index, mut new_index) = (0usize, 0usize);
+            while old_index < self.player_chunks.len() || new_index < player_chunks.len() {
+                let old_key = self.player_chunks.get(old_index).map(|pos| (pos.x, pos.y));
+                let new_key = player_chunks.get(new_index).map(|pos| (pos.x, pos.y));
+                match (old_key, new_key) {
+                    (Some(old), Some(new)) if old == new => {
+                        old_index += 1;
+                        new_index += 1;
+                    }
+                    (Some(old), Some(new)) if old < new => {
+                        remove_spawn_chunk_coverage(chunks, self.player_chunks[old_index], radius);
+                        old_index += 1;
+                    }
+                    (Some(_), None) => {
+                        remove_spawn_chunk_coverage(chunks, self.player_chunks[old_index], radius);
+                        old_index += 1;
+                    }
+                    _ => {
+                        add_spawn_chunk_coverage(chunks, player_chunks[new_index], radius);
+                        new_index += 1;
+                    }
+                }
+            }
         }
+        self.player_chunks = player_chunks;
+        self.radius = radius;
         self.chunks.clone()
     }
 
@@ -11373,7 +11419,7 @@ mod tests {
 
     use super::{
         NaturalSpawnChunkCache, bedrock_block_breaking_rate, bedrock_chest_block_actor,
-        merge_entity_records, natural_spawn_chunk_set, spawn_list_for_tick,
+        merge_entity_records, spawn_list_for_tick,
     };
 
     use crate::{
@@ -13469,12 +13515,12 @@ mod tests {
 
     #[test]
     fn natural_spawn_cap_uses_eight_chunk_radius_by_default() {
+        let mut cache = NaturalSpawnChunkCache::default();
+        assert_eq!(cache.chunks(vec![Vector2::new(0, 0)], 8).len(), 289);
         assert_eq!(
-            natural_spawn_chunk_set([Vector2::new(0, 0)].into_iter(), 8).len(),
-            289
-        );
-        assert_eq!(
-            natural_spawn_chunk_set([Vector2::new(0, 0), Vector2::new(1, 0)].into_iter(), 8).len(),
+            cache
+                .chunks(vec![Vector2::new(0, 0), Vector2::new(1, 0)], 8)
+                .len(),
             306
         );
     }

@@ -32,7 +32,181 @@ pub struct LevelConfig {
     #[serde(default)]
     #[toml(default = Self::default().chunk_io_threads)]
     pub chunk_io_threads: usize,
+    /// Natural mob spawning limits, cadence, despawn ranges, and spawn range.
+    #[serde(default)]
+    #[toml(default = Self::default().mob_spawning)]
+    pub mob_spawning: MobSpawningConfig,
     // TODO: More options
+}
+
+/// Natural mob spawning configuration. A limit or interval of `-1` keeps the
+/// vanilla value; `0` disables spawning for that category. Values below `-1`
+/// also keep the vanilla value.
+#[derive(Deserialize, Serialize, Clone, Copy, toml_spanner::Toml)]
+#[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
+pub struct MobSpawningConfig {
+    /// Per-category limits on naturally spawned mobs.
+    #[toml(default = Self::default().spawn_limits)]
+    pub spawn_limits: SpawnLimitsConfig,
+    /// Ticks between natural spawn attempts, per category.
+    #[toml(default = Self::default().ticks_per_spawn)]
+    pub ticks_per_spawn: TicksPerSpawnConfig,
+    /// Per-category despawn ranges in blocks.
+    #[toml(default = Self::default().despawn_ranges)]
+    pub despawn_ranges: DespawnRangesConfig,
+    /// Chunk radius around a player in which natural spawn attempts run and
+    /// which sizes the global cap. Negative values keep the default; the
+    /// effective value is bounded by the chunk-view lookup range.
+    #[toml(default = Self::default().spawn_range)]
+    pub spawn_range: i32,
+}
+
+/// Default spawn range in chunks.
+pub const DEFAULT_SPAWN_RANGE: i32 = 8;
+
+impl Default for MobSpawningConfig {
+    fn default() -> Self {
+        Self {
+            spawn_limits: SpawnLimitsConfig::default(),
+            ticks_per_spawn: TicksPerSpawnConfig::default(),
+            despawn_ranges: DespawnRangesConfig::default(),
+            spawn_range: DEFAULT_SPAWN_RANGE,
+        }
+    }
+}
+
+/// Per-category natural spawn limits. `-1` keeps the vanilla limit; `0` disables.
+#[derive(Deserialize, Serialize, Clone, Copy, toml_spanner::Toml)]
+#[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
+pub struct SpawnLimitsConfig {
+    #[toml(default = Self::default().monster)]
+    /// Monster.
+    pub monster: i32,
+    #[toml(default = Self::default().creature)]
+    /// Creature.
+    pub creature: i32,
+    #[toml(default = Self::default().ambient)]
+    /// Ambient.
+    pub ambient: i32,
+    #[toml(default = Self::default().axolotls)]
+    /// Axolotls.
+    pub axolotls: i32,
+    #[toml(default = Self::default().underground_water_creature)]
+    /// Underground water creature.
+    pub underground_water_creature: i32,
+    #[toml(default = Self::default().water_creature)]
+    /// Water creature.
+    pub water_creature: i32,
+    #[toml(default = Self::default().water_ambient)]
+    /// Water ambient.
+    pub water_ambient: i32,
+}
+
+impl Default for SpawnLimitsConfig {
+    fn default() -> Self {
+        Self {
+            monster: -1,
+            creature: -1,
+            ambient: -1,
+            axolotls: -1,
+            underground_water_creature: -1,
+            water_creature: -1,
+            water_ambient: -1,
+        }
+    }
+}
+
+/// Ticks between natural spawn attempts per category. `-1` keeps the vanilla
+/// cadence (400 for persistent categories, 1 otherwise); `0` disables.
+#[derive(Deserialize, Serialize, Clone, Copy, toml_spanner::Toml)]
+#[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
+pub struct TicksPerSpawnConfig {
+    #[toml(default = Self::default().monster)]
+    /// Monster.
+    pub monster: i32,
+    #[toml(default = Self::default().creature)]
+    /// Creature.
+    pub creature: i32,
+    #[toml(default = Self::default().ambient)]
+    /// Ambient.
+    pub ambient: i32,
+    #[toml(default = Self::default().axolotls)]
+    /// Axolotls.
+    pub axolotls: i32,
+    #[toml(default = Self::default().underground_water_creature)]
+    /// Underground water creature.
+    pub underground_water_creature: i32,
+    #[toml(default = Self::default().water_creature)]
+    /// Water creature.
+    pub water_creature: i32,
+    #[toml(default = Self::default().water_ambient)]
+    /// Water ambient.
+    pub water_ambient: i32,
+}
+
+impl Default for TicksPerSpawnConfig {
+    fn default() -> Self {
+        Self {
+            monster: -1,
+            creature: -1,
+            ambient: -1,
+            axolotls: -1,
+            underground_water_creature: -1,
+            water_creature: -1,
+            water_ambient: -1,
+        }
+    }
+}
+
+/// Soft and hard despawn distances in blocks for one category. `-1` keeps the
+/// vanilla distance (soft 32; hard 128, or 64 for water ambient).
+#[derive(Deserialize, Serialize, Clone, Copy, toml_spanner::Toml)]
+#[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
+pub struct DespawnRangeConfig {
+    /// Beyond this distance a mob can randomly despawn after being idle.
+    #[toml(default = Self::default().soft)]
+    pub soft: i32,
+    /// Beyond this distance a mob despawns immediately.
+    #[toml(default = Self::default().hard)]
+    pub hard: i32,
+}
+
+impl Default for DespawnRangeConfig {
+    fn default() -> Self {
+        Self { soft: -1, hard: -1 }
+    }
+}
+
+/// Per-category despawn ranges.
+#[derive(Default, Deserialize, Serialize, Clone, Copy, toml_spanner::Toml)]
+#[serde(default)]
+#[toml(ignore_unknown_fields, recoverable)]
+pub struct DespawnRangesConfig {
+    #[toml(default = Self::default().monster)]
+    /// Monster.
+    pub monster: DespawnRangeConfig,
+    #[toml(default = Self::default().creature)]
+    /// Creature.
+    pub creature: DespawnRangeConfig,
+    #[toml(default = Self::default().ambient)]
+    /// Ambient.
+    pub ambient: DespawnRangeConfig,
+    #[toml(default = Self::default().axolotls)]
+    /// Axolotls.
+    pub axolotls: DespawnRangeConfig,
+    #[toml(default = Self::default().underground_water_creature)]
+    /// Underground water creature.
+    pub underground_water_creature: DespawnRangeConfig,
+    #[toml(default = Self::default().water_creature)]
+    /// Water creature.
+    pub water_creature: DespawnRangeConfig,
+    #[toml(default = Self::default().water_ambient)]
+    /// Water ambient.
+    pub water_ambient: DespawnRangeConfig,
 }
 
 /// Safety margins for ticking entities in parallel islands. Lower values tick more entities in
@@ -100,6 +274,7 @@ impl Default for LevelConfig {
             entity_islands: EntityIslandsConfig::default(),
             anti_xray: AntiXrayConfig::default(),
             chunk_io_threads: 0,
+            mob_spawning: MobSpawningConfig::default(),
         }
     }
 }

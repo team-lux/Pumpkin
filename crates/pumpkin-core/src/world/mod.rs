@@ -5001,6 +5001,16 @@ impl World {
         let mut event = PlayerJoinEvent::new(player.clone(), msg_comp);
         event = server.plugin_manager.fire(server, event).await;
 
+        if event.cancelled {
+            // A cancelled join is an admission rejection, not just a
+            // suppressed broadcast: disconnect directly so no plugin
+            // kick-event veto can keep the player connected.
+            player
+                .client
+                .try_kick(crate::net::DisconnectReason::Kicked, &event.join_message);
+            return;
+        }
+
         if !event.cancelled {
             server.broadcast_editioned(
                 &CSystemChatMessage::new(&event.join_message, false),

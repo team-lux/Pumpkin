@@ -9,6 +9,8 @@ use super::PlayerEvent;
 /// An event that occurs when a player is spawned and joined the game.
 ///
 /// This event contains information about the player joining and a message to display upon joining.
+/// Cancelling the event disconnects the player with `join_message` as the
+/// reason instead of broadcasting the join.
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct PlayerJoinEvent {

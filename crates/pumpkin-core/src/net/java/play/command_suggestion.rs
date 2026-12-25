@@ -12,8 +12,7 @@ impl JavaClient {
             return;
         };
 
-        let Some((last_word_start, _)) = cmd.char_indices().rfind(|(_, c)| c.is_whitespace())
-        else {
+        let Some((_, word)) = cmd.rsplit_once(char::is_whitespace) else {
             return;
         };
 
@@ -22,10 +21,12 @@ impl JavaClient {
             .load()
             .suggest(cmd, &player.get_command_source(server));
 
+        // Java indexes the full chat input, including the slash, in UTF-16 units.
+        let start = packet.command.len() - word.len();
         let response = CCommandSuggestions::new(
             packet.id,
-            ((last_word_start + 2) as i32).into(),
-            ((cmd.len() - last_word_start - 1) as i32).into(),
+            (packet.command[..start].encode_utf16().count() as i32).into(),
+            (word.encode_utf16().count() as i32).into(),
             suggestions.into(),
         );
 

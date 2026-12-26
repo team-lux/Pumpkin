@@ -2464,10 +2464,12 @@ impl PluginManager {
                 return Arc::clone(handlers);
             }
             let mut new_handlers = (**handlers).clone();
-            new_handlers
-                .entry(event_type)
-                .or_default()
-                .push(handler.clone());
+            let entries = new_handlers.entry(event_type).or_default();
+            entries.push(handler.clone());
+            if event_type == server::packet::PacketReceivedEvent::get_name_static() {
+                // Translate incoming IDs before guards interpret them, regardless of load order.
+                entries.sort_by(|a, b| a.get_priority().cmp(b.get_priority()));
+            }
             Arc::new(new_handlers)
         });
     }

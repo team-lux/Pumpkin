@@ -397,6 +397,45 @@ impl ServerPlayerData {
         }
     }
 
+    pub fn deliver_once(
+        &self,
+        player: &Player,
+        owner: &str,
+        id: i64,
+        item: &ItemStack,
+        count: u32,
+    ) -> Result<Option<u32>, PlayerDataError> {
+        if !self.persists(player) {
+            return Ok(None);
+        }
+        let Some(mut snapshot) = self.snapshot(player, false) else {
+            return Ok(None);
+        };
+        let mut outcome = Ok(());
+        let delivered = player.inventory().deliver_once(owner, id, item, count, |main, slots| {
+            // A later reservation either precedes this check or waits for the
+            // locked inventory and includes both the receipt and the items.
+            if player.client.closed()
+                || player.world().server.upgrade().is_none_or(|server| server.is_stopping())
+                || self.queue().writers.get(&snapshot.uuid).is_none_or(|(_, seq)| *seq != snapshot.sequence)
+                || !pumpkin_inventory::player::player_inventory::PlayerInventory::update_main_snapshot(
+                    &mut snapshot.data, main, Some(slots), None,
+                )
+            {
+                return false;
+            }
+            outcome = snapshot.save(&self.storage);
+            if matches!(outcome, Err(PlayerDataError::DirectorySync(_))) {
+                if let crate::net::ClientPlatform::Java(client) = player.client.as_ref() {
+                    client.close();
+                }
+                return true;
+            }
+            outcome.is_ok()
+        });
+        outcome.map(|()| delivered)
+    }
+
     /// Called on a blocking worker. Acquire the screen only after extracting player data.
     pub fn transfer_plugin_slot(
         &self,

@@ -1457,6 +1457,35 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> 
         }))
     }
 
+    async fn deliver_once(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        delivery_id: u64,
+        item: Resource<WitHostItemStack>,
+        count: u32,
+    ) -> wasmtime::Result<Result<u32, ()>> {
+        let item = accessor.take_res(item)?.lock().await.clone();
+        let player = accessor.get_res(&res)?;
+        let Some(owner) = accessor.with(|mut host| slot_owner(host.get(), &player)) else {
+            return Ok(Err(()));
+        };
+        let Ok(id) = i64::try_from(delivery_id) else {
+            return Ok(Err(()));
+        };
+        let server = accessor.server()?;
+        let actor = player.clone();
+        let result = super::run_blocking(accessor, move || {
+            server
+                .player_data_storage
+                .deliver_once(&actor, &owner, id, &item, count)
+        })
+        .await?;
+        player.sync_inventory_to_client();
+        Ok(result
+            .map_err(|error| tracing::error!("Inventory delivery checkpoint failed: {error}"))
+            .and_then(|amount| amount.ok_or(())))
+    }
+
     async fn give_item(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

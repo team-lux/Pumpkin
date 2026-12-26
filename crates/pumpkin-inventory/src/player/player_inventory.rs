@@ -727,6 +727,88 @@ impl PlayerInventory {
         true
     }
 
+    /// The receipt shares the main-slot snapshot lock and survives item use.
+    pub fn deliver_once(
+        &self,
+        owner: &str,
+        id: i64,
+        item: &ItemStack,
+        count: u32,
+        commit: impl FnOnce(&[ItemStack], &NbtTag) -> bool,
+    ) -> Option<u32> {
+        let limit = item.get_max_stack_size();
+        if id <= 0
+            || count == 0
+            || item.is_empty()
+            || item.item_count != 1
+            || !(1..=pumpkin_data::item_stack::MAX_NBT_COUNT).contains(&limit)
+        {
+            return None;
+        }
+        let mut main = self
+            .main_inventory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self
+            .plugin_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = slots
+            .clone()
+            .unwrap_or_else(|| NbtTag::Compound(NbtCompound::new()));
+        let NbtTag::Compound(map) = &mut next else {
+            return None;
+        };
+        let key = format!("{owner}:delivery");
+        // append_main omits stacks which cannot be encoded.
+        if main
+            .iter()
+            .any(|stack| !stack.is_empty() && stack.to_nbt().is_none())
+        {
+            return None;
+        }
+        if let Some(tag) = map.get(&key) {
+            let receipt = tag.extract_compound()?;
+            let previous = receipt.get_long("Id")?;
+            if previous >= id {
+                let delivered = u32::try_from(receipt.get_int("Count")?).ok()?;
+                // A previous rename may have succeeded without confirming directory sync.
+                return (previous == id && delivered <= count && commit(&main, &next))
+                    .then_some(delivered);
+            }
+        }
+        let mut proposed = main.to_vec();
+        let mut remaining = count;
+        item.to_nbt()?;
+        while remaining > 0 {
+            let batch = remaining.min(u32::from(limit)) as u8;
+            let mut stack = item.copy_with_count(batch);
+            quick_withdraw(&mut proposed, &mut stack);
+            remaining -= u32::from(batch - stack.item_count);
+            if !stack.is_empty() {
+                break;
+            }
+        }
+        let delivered = count - remaining;
+        if delivered == 0 {
+            return Some(0);
+        }
+        let mut receipt = NbtCompound::new();
+        receipt.put_long("Id", id);
+        receipt.put_int("Count", i32::try_from(delivered).ok()?);
+        map.put_compound(&key, receipt);
+        if !commit(&proposed, &next) {
+            return None;
+        }
+        *slots = Some(next);
+        for (index, replacement) in proposed.into_iter().enumerate() {
+            if !main[index].are_equal(&replacement) {
+                main[index] = replacement;
+            }
+        }
+        Some(delivered)
+    }
+
     pub fn update_main_snapshot(
         nbt: &mut NbtCompound,
         main: &[ItemStack],

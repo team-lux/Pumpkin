@@ -164,6 +164,11 @@ interface inventory {
         /// at the player's position and `none` is returned; otherwise the leftover stack is returned.
         give-item: async func(item: item-stack, drop-leftover: bool) -> option<item-stack>;
 
+        /// Checkpoint main-inventory delivery and a receipt together. Use a positive,
+        /// increasing signed-64-bit-compatible ID per plugin/player. Retry the latest
+        /// ID after err; a committed replay returns the original quantity. No drops.
+        deliver-once: async func(delivery-id: u64, item: item-stack, count: u32) -> result<u32>;
+
         /// Returns the item currently held on the player's screen cursor, if any.
         get-cursor-item: func() -> option<item-stack>;
 

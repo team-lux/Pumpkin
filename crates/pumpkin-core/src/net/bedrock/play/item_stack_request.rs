@@ -1768,7 +1768,7 @@ mod tests {
         use pumpkin_util::math::position::BlockPos;
 
         let inventory = Arc::new(PlayerInventory::new(
-            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::new(EntityEquipment::new()),
             Arc::new(build_equipment_slots()),
         ));
         let beacon = Arc::new(BeaconBlockEntity::new(BlockPos::ZERO));

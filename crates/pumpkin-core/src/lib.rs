@@ -327,7 +327,7 @@ fn resolve_some<T: Future, D, F: FnOnce(D) -> T>(
 }
 
 /// The dialed target from a handshake server address: drops any modded-client suffix and
-/// uses the dialed port when present, else the configured Java port.
+/// uses an embedded port when present, otherwise the supplied handshake port.
 fn shutdown_transfer_target(server_address: &str, fallback_port: u16) -> Option<(String, u16)> {
     let address = server_address.split('\0').next()?.trim();
     let (host, port) = if let Some(rest) = address.strip_prefix('[') {
@@ -744,8 +744,15 @@ impl PumpkinServer {
         if !self.server.basic_config.transfer_players_on_shutdown {
             return 0;
         }
-        if self.server.advanced_config.networking.proxy.enabled {
-            info!("Skipping shutdown transfer: proxy mode cannot receive transferred clients");
+        let proxy = &self.server.advanced_config.networking.proxy;
+        // HAProxy alone preserves the Minecraft handshake, including transfer intent.
+        if proxy.enabled
+            && (!proxy.haproxy.enabled
+                || proxy.vine.enabled
+                || proxy.velocity.enabled
+                || proxy.bungeecord.enabled)
+        {
+            info!("Skipping shutdown transfer: unsupported proxy configuration");
             return 0;
         }
         let fallback_port = self.server.advanced_config.networking.java.address.port();
@@ -760,7 +767,12 @@ impl PumpkinServer {
             let Some(java) = player.client.java() else {
                 continue;
             };
-            let Some((host, port)) = shutdown_transfer_target(&java.server_address, fallback_port)
+            let dialed_port = if java.server_port == 0 {
+                fallback_port
+            } else {
+                java.server_port
+            };
+            let Some((host, port)) = shutdown_transfer_target(&java.server_address, dialed_port)
             else {
                 continue;
             };

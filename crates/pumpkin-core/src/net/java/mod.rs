@@ -194,6 +194,7 @@ pub struct JavaClient {
     pub config: ArcSwap<PlayerConfig>,
     /// The Address used to connect to the Server, Sent in the Handshake. Direct field.
     pub server_address: String,
+    pub(crate) server_port: u16,
     /// The current connection state of the client (e.g., Handshaking, Status, Play).
     ///
     /// A Play transition on a published client must use [`Self::store_play_state`], which gates
@@ -481,6 +482,7 @@ impl JavaClient {
             gameprofile,
             config: ArcSwap::from_pointee(config),
             server_address: pending.server_address,
+            server_port: pending.server_port,
             address: pending.address,
             connection_state: pending.connection_state,
             close_token: pending.close_token,

@@ -35,6 +35,9 @@ tempfile.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator.workspace = true
+
 [features]
 console-subscriber = ["dep:console-subscriber"]
 

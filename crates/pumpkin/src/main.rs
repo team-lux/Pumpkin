@@ -37,6 +37,10 @@ use tracing::warn;
 mod dedicated_server;
 mod game_test_server;
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
 #[expect(

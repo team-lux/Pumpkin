@@ -224,6 +224,7 @@ hkdf = { version = "0.13", default-features = false }
 hmac = { version = "=0.13.0", default-features = false }
 indexmap = { version = "2.14", default-features = false, features = ["std"] }
 libc = { version = "0.2", default-features = false }
+tikv-jemallocator = "0.8"
 libm = { version = "0.2", default-features = false }
 libloading = { version = "0.9", default-features = false, features = ["std"] }
 lz4-java-wrc = { version = "0.2.0", default-features = false, features = [

@@ -46,6 +46,9 @@ pub struct LevelConfig {
 #[serde(default)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct MobSpawningConfig {
+    /// Use each nearby player's category allowance instead of the scaled global cap.
+    #[toml(default = Self::default().per_player_mob_spawns)]
+    pub per_player_mob_spawns: bool,
     /// Per-category limits on naturally spawned mobs.
     #[toml(default = Self::default().spawn_limits)]
     pub spawn_limits: SpawnLimitsConfig,
@@ -56,7 +59,7 @@ pub struct MobSpawningConfig {
     #[toml(default = Self::default().despawn_ranges)]
     pub despawn_ranges: DespawnRangesConfig,
     /// Chunk radius around a player in which natural spawn attempts run and
-    /// which sizes the global cap. Negative values keep the default; the
+    /// which sizes the global cap when enabled. Negative values keep the default; the
     /// effective value is bounded by the chunk-view lookup range.
     #[toml(default = Self::default().spawn_range)]
     pub spawn_range: i32,
@@ -68,6 +71,7 @@ pub const DEFAULT_SPAWN_RANGE: i32 = 8;
 impl Default for MobSpawningConfig {
     fn default() -> Self {
         Self {
+            per_player_mob_spawns: false,
             spawn_limits: SpawnLimitsConfig::default(),
             ticks_per_spawn: TicksPerSpawnConfig::default(),
             despawn_ranges: DespawnRangesConfig::default(),

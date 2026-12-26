@@ -209,6 +209,7 @@ struct ActiveSpawnPlayer {
 }
 
 pub struct LocalMobCapCalculator {
+    per_player_radius: Option<i32>,
     player_mob_counts: DashMap<i32, MobCounts>,
     players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
     active_players: Option<Arc<[ActiveSpawnPlayer]>>,
@@ -225,6 +226,7 @@ impl Clone for LocalMobCapCalculator {
             players_near_chunk.insert(*r.key(), r.value().clone());
         }
         Self {
+            per_player_radius: self.per_player_radius,
             player_mob_counts,
             players_near_chunk,
             active_players: self.active_players.clone(),
@@ -235,6 +237,7 @@ impl Clone for LocalMobCapCalculator {
 impl Default for LocalMobCapCalculator {
     fn default() -> Self {
         Self {
+            per_player_radius: None,
             player_mob_counts: DashMap::new(),
             players_near_chunk: DashMap::new(),
             active_players: None,
@@ -252,6 +255,21 @@ impl fmt::Debug for LocalMobCapCalculator {
 
 impl LocalMobCapCalculator {
     fn for_world(world: &World) -> Self {
+        let per_player_radius = world
+            .get_mob_spawning_config()
+            .per_player_mob_spawns
+            .then(|| {
+                world.server.upgrade().map_or(16, |server| {
+                    i32::from(
+                        server
+                            .advanced_config
+                            .networking
+                            .java
+                            .simulation_distance
+                            .get(),
+                    )
+                })
+            });
         let players = world.players.load();
         let mut active = Vec::with_capacity(players.len());
         for player in players.iter() {
@@ -266,6 +284,7 @@ impl LocalMobCapCalculator {
             });
         }
         Self {
+            per_player_radius,
             player_mob_counts: DashMap::new(),
             players_near_chunk: DashMap::new(),
             active_players: Some(active.into()),
@@ -319,10 +338,14 @@ impl LocalMobCapCalculator {
         let mut players = Vec::new();
         if let Some(active_players) = &self.active_players {
             for p in active_players.iter() {
-                if (chunk_pos.x - p.chunk_pos.x).abs() <= 9
-                    && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
-                    && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
-                {
+                let distance = (chunk_pos.x - p.chunk_pos.x)
+                    .abs()
+                    .max((chunk_pos.y - p.chunk_pos.y).abs());
+                let nearby = match self.per_player_radius {
+                    Some(radius) => distance <= radius,
+                    None => distance <= 9 && Self::calc_distance(chunk_pos, &p.pos) < 16384.0,
+                };
+                if nearby {
                     players.push(p.entity_id);
                 }
             }
@@ -373,6 +396,15 @@ impl LocalMobCapCalculator {
         cap: i32,
     ) -> bool {
         let players = self.get_players_near(world, chunk_pos);
+        if self.per_player_radius.is_some() {
+            return cap > 0
+                && !players.is_empty()
+                && players.iter().all(|player| {
+                    self.player_mob_counts
+                        .get(player)
+                        .is_none_or(|count| count.can_spawn(category, cap))
+                });
+        }
         for &player in players.iter() {
             if let Some(count) = self.player_mob_counts.get(&player) {
                 if count.can_spawn(category, cap) {
@@ -669,7 +701,9 @@ pub fn get_filtered_spawning_categories(
             continue;
         }
 
-        if state.can_spawn_for_category_global(category) {
+        if state.spawn_limits[category.id] > 0
+            && (config.per_player_mob_spawns || state.can_spawn_for_category_global(category))
+        {
             ret.push(category);
         }
     }
@@ -1033,6 +1067,21 @@ pub fn spawn_category_for_position(
                     is_thundering,
                 ) && spawn_state.can_spawn(entity_type, &check_pos, world)
                 {
+                    // Packs can cross chunk boundaries. Each successful insertion updates
+                    // the destination players' counts before the next attempt.
+                    if spawn_state
+                        .local_mob_cap_calculator
+                        .per_player_radius
+                        .is_some()
+                        && !spawn_state.can_spawn_for_category_local(
+                            world,
+                            category,
+                            Vector2::new(x >> 4, z >> 4),
+                        )
+                    {
+                        ll += 1;
+                        continue;
+                    }
                     let spawn_pos_f64 = Vector3::new(xx, f64::from(y_start), zz);
                     let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
                     entity

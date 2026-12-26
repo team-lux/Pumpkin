@@ -215,6 +215,7 @@ pub struct JavaClient {
     rt_handle: tokio::runtime::Handle,
     /// An notifier that is triggered when this client is closed.
     close_token: CancellationToken,
+    disconnect_reason: std::sync::OnceLock<String>,
     chat_queue: std::sync::Mutex<Option<mpsc::Sender<QueuedChatPacket>>>,
     /// Per-connection FIFO of serialized packets (vanilla Netty eventLoop).
     /// Unbounded like vanilla; `MAX_PENDING_BYTES` is the limit.
@@ -503,6 +504,7 @@ impl JavaClient {
             address: pending.address,
             connection_state: pending.connection_state,
             close_token: pending.close_token,
+            disconnect_reason: std::sync::OnceLock::new(),
             chat_queue: std::sync::Mutex::new(None),
             spawn_pending: AtomicBool::new(false),
             join_event: AtomicCell::new(JoinEventState::Pending),
@@ -593,7 +595,10 @@ impl JavaClient {
     ) -> Result<Option<RawPacket>, TextComponent> {
         let packet = match network_reader.get_raw_packet().await {
             Ok(packet) => packet,
-            Err(PacketDecodeError::ConnectionClosed) => return Ok(None),
+            Err(PacketDecodeError::ConnectionClosed) => {
+                self.record_disconnect("connection closed by peer");
+                return Ok(None);
+            }
             Err(err) => {
                 debug!("Failed to decode packet from client {}: {}", self.id, err);
                 let text = format!("Error while reading incoming packet {err}");
@@ -672,7 +677,10 @@ impl JavaClient {
         let kick_reason = loop {
             tokio::select! {
                 biased;
-                () = server.stop_token.cancelled(), if joining => break None,
+                () = server.stop_token.cancelled(), if joining => {
+                    self.record_disconnect("server stopped during join");
+                    break None;
+                }
                 () = &mut spawn_timeout, if joining => {
                     break Some(timeout_reason());
                 }
@@ -718,7 +726,7 @@ impl JavaClient {
                     if joining {
                         buffered_bytes += size_of::<RawPacket>() + packet.payload.len();
                         if buffered_bytes > pumpkin_protocol::MAX_PACKET_DATA_SIZE {
-                            warn!("Client {} exceeded the join packet buffer", self.id);
+                            self.record_disconnect("join packet buffer exceeded");
                             break None;
                         }
                         buffered.push(packet);
@@ -1343,7 +1351,25 @@ impl JavaClient {
         }
     }
 
+    pub(crate) fn record_disconnect(&self, reason: &str) {
+        self.disconnect_reason.get_or_init(|| reason.to_owned());
+    }
+
+    pub(crate) fn log_disconnect(&self) {
+        let reason = self
+            .disconnect_reason
+            .get()
+            .map_or("connection closed", String::as_str);
+        tracing::info!(
+            "{} disconnected (connection {}): {reason:?}",
+            self.gameprofile.name,
+            self.id
+        );
+    }
+
     pub fn try_kick(&self, reason: &TextComponent) {
+        self.disconnect_reason
+            .get_or_init(|| reason.clone().get_text_java());
         if let Some(data) = self.serialize_disconnect(reason) {
             let transform = self.outgoing_transform(false);
             let packet_len = data.len();
@@ -1363,8 +1389,6 @@ impl JavaClient {
                 );
             }
         }
-        let reason_text = reason.clone().get_text();
-        warn!("Closing connection for {}: {reason_text}", self.id);
         self.close();
     }
 
@@ -1373,6 +1397,8 @@ impl JavaClient {
     }
 
     pub async fn kick_explicit(&self, reason: &TextComponent, send_packet: bool) {
+        self.disconnect_reason
+            .get_or_init(|| reason.clone().get_text_java());
         if send_packet && let Some(data) = self.serialize_disconnect(reason) {
             // Stalled peer: never flushes -> Close anyway.
             let _ = tokio::time::timeout(
@@ -1385,8 +1411,6 @@ impl JavaClient {
             )
             .await;
         }
-        let reason_text = reason.clone().get_text();
-        warn!("Closing connection for {}: {reason_text}", self.id);
         self.close();
     }
 

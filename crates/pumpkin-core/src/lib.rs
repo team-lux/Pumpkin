@@ -313,6 +313,7 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                     // Close when done
                     client.close();
                     client.await_tasks().await;
+                    client.log_disconnect();
                 }
                 player.finish_network_disconnect(&server).await;
             }
@@ -798,6 +799,7 @@ impl PumpkinServer {
             match tokio::time::timeout(remaining, transfer.finish()).await {
                 Ok(Some(_)) => {
                     // Drain the framed transfer without following it with a disconnect packet.
+                    java.record_disconnect("server restart transfer");
                     java.close();
                     transferred += 1;
                 }

@@ -370,6 +370,16 @@ impl PendingConnection {
     }
 
     pub async fn kick(&mut self, reason: TextComponent) {
+        if self.login_success_sent
+            && let Some(profile) = &self.gameprofile
+        {
+            tracing::info!(
+                "Login rejected for {:?} (connection {}): {:?}",
+                profile.name,
+                self.id,
+                reason.clone().get_text_java()
+            );
+        }
         match self.connection_state.load() {
             ConnectionState::Login => {
                 self.send_packet_now(&CLoginDisconnect::new(

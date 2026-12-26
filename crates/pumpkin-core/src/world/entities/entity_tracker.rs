@@ -327,6 +327,7 @@ pub struct TrackedEntity {
     teleport_delay: AtomicU32,
     was_on_ground: AtomicBool,
     was_riding: AtomicBool,
+    bedrock_enabled: bool,
     bedrock_pos: AtomicCell<Vector3<f64>>,
     /// Packed pitch, yaw, head yaw.
     bedrock_rot: AtomicCell<[u8; 3]>,
@@ -344,6 +345,14 @@ impl TrackedEntity {
         let entity_id = base.entity_id;
         let pos = entity.tracking_position();
         let on_ground = base.on_ground.load(Relaxed);
+        // Test clients bypass the listener. Keep their pre-pairing baselines live too.
+        let bedrock_enabled = cfg!(test)
+            || base
+                .world
+                .load()
+                .server
+                .upgrade()
+                .is_none_or(|server| server.advanced_config.networking.bedrock.enabled);
         let bedrock_pos = entity.bedrock_pos();
         let rot = [
             pack_degrees(base.pitch.load()),
@@ -372,6 +381,7 @@ impl TrackedEntity {
             teleport_delay: AtomicU32::new(0),
             was_on_ground: AtomicBool::new(on_ground),
             was_riding: AtomicBool::new(false),
+            bedrock_enabled,
             bedrock_pos: AtomicCell::new(bedrock_pos),
             bedrock_rot: AtomicCell::new(rot),
         }
@@ -380,6 +390,10 @@ impl TrackedEntity {
     #[must_use]
     pub fn has_bedrock_watchers(&self) -> bool {
         self.bedrock_watchers.load(Relaxed) > 0
+    }
+
+    pub(crate) fn needs_bedrock_movement(&self) -> bool {
+        self.bedrock_enabled || self.has_bedrock_watchers()
     }
 
     #[must_use]
@@ -402,7 +416,9 @@ impl TrackedEntity {
     /// Vanilla `ServerEntity.sendChanges`. Non-player entities only.
     pub fn send_changes(&self, world: &World) {
         let entity = self.entity.get_entity();
-        self.send_bedrock_move(entity, world);
+        if self.needs_bedrock_movement() {
+            self.send_bedrock_move(entity, world);
+        }
         let tick = self.tick_count.fetch_add(1, Relaxed);
         if tick.is_multiple_of(ITEM_FRAME_MAP_UPDATE_INTERVAL)
             && let Some(frame) = self.entity.cast_any().downcast_ref::<ItemFrameEntity>()
@@ -564,16 +580,20 @@ impl TrackedEntity {
         if entity.velocity_changed_since_sent() {
             entity.last_sent_velocity.store(velocity);
             let motion = CEntityVelocity::new(VarInt(self.entity_id), velocity);
-            let bedrock_motion = CSetActorMotion {
+            let bedrock_motion = || CSetActorMotion {
                 target_runtime_id: VarULong(self.entity_id as u64),
                 motion: velocity.to_f32_lossy(),
                 tick: VarULong(0),
             };
             if let Some(power) = projectile_power {
                 self.send_projectile_motion(&motion, power);
-                self.send_to_tracking_players_bedrock(&bedrock_motion, world);
+                if self.needs_bedrock_movement() {
+                    self.send_to_tracking_players_bedrock(&bedrock_motion(), world);
+                }
+            } else if self.needs_bedrock_movement() {
+                self.send_to_tracking_players_editioned(&motion, &bedrock_motion(), world);
             } else {
-                self.send_to_tracking_players_editioned(&motion, &bedrock_motion, world);
+                self.send_to_tracking_players(&motion, world);
             }
         }
     }

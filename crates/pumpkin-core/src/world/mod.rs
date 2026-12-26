@@ -376,8 +376,8 @@ pub struct World {
     handling_tick: std::sync::atomic::AtomicBool,
     /// Block ticks drained for the current tick that have not yet run (vanilla `LevelTicks.toRunThisTickSet`).
     pending_block_ticks_this_tick: DashSet<(BlockPos, pumpkin_data::BlockId)>,
-    /// A map of unsent block changes, keyed by block position.
-    unsent_block_changes: std::sync::Mutex<HashMap<BlockPos, BlockStateId>>,
+    /// `None` requests a visibility refresh; it must never supersede a real edit.
+    unsent_block_changes: std::sync::Mutex<HashMap<BlockPos, Option<BlockStateId>>>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
     pub portal_poi: std::sync::Mutex<portal::PortalPoiStorage>,
     pending_portal_teleports: crossbeam::queue::SegQueue<PendingPortalTeleport>,
@@ -3111,7 +3111,18 @@ impl World {
         old_state: BlockStateId,
         new_state: BlockStateId,
     ) {
-        self.register_block_change(*position, new_state);
+        {
+            let mut changes = self
+                .unsent_block_changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            changes.insert(*position, Some(new_state));
+            if let Some(anti_xray) = &self.anti_xray {
+                anti_xray.on_block_change(*position, old_state, new_state, |pos| {
+                    changes.entry(pos).or_insert(None);
+                });
+            }
+        }
         // Extracted collision lists are canonical VoxelShape.toAabbs() geometry.
         if old_state.to_state().collision_shapes == new_state.to_state().collision_shapes {
             return;
@@ -3143,7 +3154,7 @@ impl World {
         self.unsent_block_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(position, block_state_id);
+            .insert(position, Some(block_state_id));
     }
 
     /// Queues block state changes for broadcast to nearby players.
@@ -3155,7 +3166,7 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (pos, state_id) in changes {
-            guard.insert(*pos, *state_id);
+            guard.insert(*pos, Some(*state_id));
         }
     }
 
@@ -3173,6 +3184,22 @@ impl World {
             std::mem::take(&mut *guard)
         };
         for (position, block_state_id) in changes {
+            let block_state_id = match block_state_id {
+                Some(state) => state,
+                None => {
+                    let Some(state) = self.get_block_state_id_if_loaded(&position) else {
+                        continue;
+                    };
+                    if !self
+                        .anti_xray
+                        .as_ref()
+                        .is_some_and(|mask| mask.is_obfuscated(state))
+                    {
+                        continue;
+                    }
+                    state
+                }
+            };
             let chunk_section = chunk_section_from_pos(&position);
             block_state_updates_by_chunk_section
                 .entry(chunk_section)
@@ -7770,14 +7797,6 @@ impl World {
         if self.get_block_state_id(position) == block_state_id {
             if flags.contains(BlockFlags::NOTIFY_LISTENERS) {
                 self.send_block_updated(position, replaced_block_state_id, block_state_id);
-                if let Some(anti_xray) = &self.anti_xray {
-                    anti_xray.on_block_change(
-                        self,
-                        *position,
-                        replaced_block_state_id,
-                        block_state_id,
-                    );
-                }
             }
 
             self.update_block_neighbors(position, replaced_block_state_id, block_state_id, flags);

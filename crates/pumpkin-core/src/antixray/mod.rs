@@ -18,7 +18,6 @@ use tracing::warn;
 
 use crate::entity::player::Player;
 use crate::server::Server;
-use crate::world::World;
 use bit_storage::BitStorage;
 use layer::{LayerRandom, LayerSweeper, NeighborPlanes};
 
@@ -230,17 +229,13 @@ impl AntiXray {
         self.is_obfuscated(state) && self.is_solid(state)
     }
 
-    /// Reveals real states for adjacent blocks that a server-side change newly exposed.
-    ///
-    /// Only face neighbours of a block that turned from solid into non-solid become visible
-    /// through the new space; the configured update radius controls whether these updates
-    /// are sent at all.
-    pub fn on_block_change(
+    /// Only face neighbours can become visible through the new space.
+    pub(crate) fn on_block_change(
         &self,
-        world: &World,
         position: BlockPos,
         old_state: BlockStateId,
         new_state: BlockStateId,
+        mut refresh: impl FnMut(BlockPos),
     ) {
         if self.update_radius == 0
             || position.0.y > self.max_block_height_update_position
@@ -261,10 +256,7 @@ impl AntiXray {
             if pos.0.y >= self.max_block_height {
                 continue;
             }
-            let state = world.level.get_block_state(&pos);
-            if self.is_hidden_eligible(state) {
-                world.register_block_change(pos, state);
-            }
+            refresh(pos);
         }
     }
 

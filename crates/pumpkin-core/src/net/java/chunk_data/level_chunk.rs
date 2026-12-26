@@ -2,13 +2,13 @@
 
 use super::light;
 use super::util::write_compound_nbt;
-use crate::antixray::{AntiXray, ChunkPacketInfo, SectionPacketInfo};
+use crate::antixray::{AntiXray, ChunkPacketInfo, HiddenBlocks, SectionPacketInfo};
 use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
 use pumpkin_protocol::ClientPacket;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::{NetworkWriteExt, WritingError};
-use pumpkin_util::math::position::{BlockPos, get_local_cord};
+use pumpkin_util::math::position::get_local_cord;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::chunk::palette::{NetworkPalette, NetworkSerialization, SectionBiomePalette};
@@ -92,7 +92,7 @@ impl CChunkData<'_> {
 
         let mut sections_buf = Vec::new();
         let mut packet_info = ChunkPacketInfo::new(chunk.section.count);
-        let mut hidden_positions = Vec::new();
+        let mut hidden = HiddenBlocks::default();
         {
             let block_sections =
                 chunk.section.block_sections.read().map_err(|_| {
@@ -143,7 +143,7 @@ impl CChunkData<'_> {
             }
         }
         if let Some((anti_xray, level)) = anti_xray {
-            hidden_positions = anti_xray.obfuscate(&mut sections_buf, chunk, &packet_info, level);
+            hidden = anti_xray.obfuscate(&mut sections_buf, chunk, &packet_info, level);
         }
         write.write_var_int(&sections_buf.len().try_into().map_err(|_| {
             WritingError::Message(format!(
@@ -159,11 +159,9 @@ impl CChunkData<'_> {
                 .lock()
                 .map_err(|_| WritingError::Message("block_entities lock poisoned".into()))?;
             // A hidden block's record would reveal the position the state was replaced to hide.
-            let hidden: std::collections::HashSet<BlockPos> =
-                hidden_positions.into_iter().collect();
             let records: Vec<_> = block_entities
                 .iter()
-                .filter(|(pos, _)| !hidden.contains(pos))
+                .filter(|(pos, _)| !hidden.contains(chunk, pos))
                 .collect();
             write.write_var_int(&VarInt(records.len() as i32))?;
             for (pos, nbt) in records {

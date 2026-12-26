@@ -27,6 +27,26 @@ pub const BYPASS_PERMISSION: &str = "pumpkin:antixray.bypass";
 const SECTION_SIZE: usize = 16;
 const MAX_UPDATE_RADIUS: u8 = 2;
 
+/// One bit per replaced block, in the sweep's Y/Z/X order.
+#[derive(Default)]
+pub struct HiddenBlocks {
+    layers: Vec<[u64; 4]>,
+}
+
+impl HiddenBlocks {
+    pub fn contains(&self, chunk: &ChunkData, pos: &BlockPos) -> bool {
+        let BlockPos(p) = *pos;
+        if p.x >> 4 != chunk.x || p.z >> 4 != chunk.z {
+            return false;
+        }
+        let y = p.y.wrapping_sub(chunk.section.min_y) as usize;
+        let index = ((p.z & 15) * 16 + (p.x & 15)) as usize;
+        self.layers
+            .get(y)
+            .is_some_and(|layer| layer[index / 64] & (1 << (index % 64)) != 0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EngineMode {
     Hide,
@@ -325,17 +345,19 @@ impl AntiXray {
         chunk: &ChunkData,
         info: &ChunkPacketInfo,
         level: &Level,
-    ) -> Vec<BlockPos> {
+    ) -> HiddenBlocks {
         let min_section_y = chunk.section.min_y >> 4;
         let max_section_index = min(
             (self.max_block_height >> 4) - min_section_y,
             chunk.section.count as i32,
         ) - 1;
         if max_section_index < 0 {
-            return Vec::new();
+            return HiddenBlocks::default();
         }
 
-        let mut hidden = Vec::new();
+        let mut hidden = HiddenBlocks {
+            layers: vec![[0; 4]; (max_section_index as usize + 1) * SECTION_SIZE],
+        };
         let mut storage = BitStorage::new(buffer);
         let mut sweeper = LayerSweeper::new();
 
@@ -382,9 +404,7 @@ impl AntiXray {
             let planes = NeighborPlanes::load(level, chunk.x, chunk.z, section_index);
 
             let packed_data_offset = section_info.packed_data_offset;
-            let origin_x = chunk.x * 16;
-            let origin_z = chunk.z * 16;
-            let layer_y = chunk.section.min_y + section_index as i32 * 16;
+            let layer_start = section_index * SECTION_SIZE;
             storage.start_layer();
             storage.set_writer_index(packed_data_offset);
             let previous_processed = section_index > 0
@@ -434,13 +454,7 @@ impl AntiXray {
                     &self.obfuscate_global,
                     &mut random,
                 );
-                record_positions(
-                    &mut hidden,
-                    storage.take_written(),
-                    origin_x,
-                    layer_y + y,
-                    origin_z,
-                );
+                hidden.layers[layer_start + y as usize] = storage.written();
             }
 
             let next_section = info
@@ -474,13 +488,7 @@ impl AntiXray {
                         &mut random,
                     );
                     sweeper.force_solid_zero = false;
-                    record_positions(
-                        &mut hidden,
-                        storage.take_written(),
-                        origin_x,
-                        layer_y + 15,
-                        origin_z,
-                    );
+                    hidden.layers[layer_start + 15] = storage.written();
                 }
             } else if let Some(next_section) = next_section {
                 storage.set_reader_bits(u32::from(next_section.bits_per_entry));
@@ -514,13 +522,7 @@ impl AntiXray {
                     &self.obfuscate_global,
                     &mut random,
                 );
-                record_positions(
-                    &mut hidden,
-                    storage.take_written(),
-                    origin_x,
-                    layer_y + 15,
-                    origin_z,
-                );
+                hidden.layers[layer_start + 15] = storage.written();
             }
 
             storage.flush();
@@ -530,22 +532,6 @@ impl AntiXray {
     }
 }
 
-/// Maps replaced layer entries (`z * 16 + x`) to world positions.
-fn record_positions(
-    hidden: &mut Vec<BlockPos>,
-    written: Vec<usize>,
-    origin_x: i32,
-    y: i32,
-    origin_z: i32,
-) {
-    hidden.extend(written.into_iter().map(|index| {
-        BlockPos::new(
-            origin_x + (index % SECTION_SIZE) as i32,
-            y,
-            origin_z + (index / SECTION_SIZE) as i32,
-        )
-    }));
-}
 fn resolve_blocks(names: &[String]) -> Vec<&'static Block> {
     names
         .iter()

@@ -20,7 +20,7 @@ pub(super) struct BitStorage<'a> {
     /// Position of the next entry in the current layer, `z * 16 + x`.
     cursor: usize,
     /// Entries the sweep replaced in the current layer.
-    written: Vec<usize>,
+    written: [u64; 4],
 }
 
 impl<'a> BitStorage<'a> {
@@ -39,7 +39,7 @@ impl<'a> BitStorage<'a> {
             writer_current: 0,
             writer_dirty: false,
             cursor: 0,
-            written: Vec::new(),
+            written: [0; 4],
         }
     }
 
@@ -84,16 +84,16 @@ impl<'a> BitStorage<'a> {
     /// Starts a new layer, resetting the position bookkeeping.
     pub(super) fn start_layer(&mut self) {
         self.cursor = 0;
-        self.written.clear();
+        self.written = [0; 4];
     }
 
     /// Entry positions replaced since [`Self::start_layer`].
-    pub(super) fn take_written(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.written)
+    pub(super) fn written(&self) -> [u64; 4] {
+        self.written
     }
 
     pub(super) fn write(&mut self, value: u32) {
-        self.written.push(self.cursor);
+        self.written[self.cursor / 64] |= 1 << (self.cursor % 64);
         self.cursor += 1;
         if self.writer_bit_index + self.writer_bits > 64 {
             self.flush();

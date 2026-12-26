@@ -717,7 +717,9 @@ impl PumpkinServer {
 
         let kick_message = TextComponent::text("Server stopped");
         for player in self.server.get_all_players() {
-            player.kick(DisconnectReason::Shutdown, &kick_message);
+            if !player.client.closed() {
+                player.kick(DisconnectReason::Shutdown, &kick_message);
+            }
         }
 
         info!("Ending player tasks");
@@ -736,9 +738,8 @@ impl PumpkinServer {
 
     /// Queues a transfer to the address each Java player dialed in on, so clients reconnect
     /// to the restarted instance. Only called from shutdown, after the final player saves:
-    /// any earlier and clients would reconnect to this dying instance. The kick loop that
-    /// follows closes every connection regardless, behind the transfer packet in the same
-    /// writer queue. Returns how many transfer packets were framed within the deadline.
+    /// any earlier and clients would reconnect to this dying instance. Returns how many
+    /// transfer packets were framed within the deadline.
     async fn transfer_players_for_restart(&self) -> usize {
         if !self.server.basic_config.transfer_players_on_shutdown {
             return 0;
@@ -750,7 +751,8 @@ impl PumpkinServer {
         let fallback_port = self.server.advanced_config.networking.java.address.port();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut pending = Vec::new();
-        for player in self.server.get_all_players() {
+        let players = self.server.get_all_players();
+        for player in &players {
             if std::time::Instant::now() >= deadline {
                 warn!("Shutdown transfer deadline reached; remaining players will be kicked");
                 break;
@@ -766,18 +768,22 @@ impl PumpkinServer {
             // count as a combat logout.
             player.exempt_combat_logout();
             if let Some(transfer) = player.transfer(&host, port) {
-                pending.push(transfer);
+                pending.push((java, transfer));
             }
         }
         let mut transferred = 0;
-        for transfer in pending {
+        for (java, transfer) in pending {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 warn!("Shutdown transfer flush deadline reached");
                 break;
             }
             match tokio::time::timeout(remaining, transfer.finish()).await {
-                Ok(Some(_)) => transferred += 1,
+                Ok(Some(_)) => {
+                    // Drain the framed transfer without following it with a disconnect packet.
+                    java.close();
+                    transferred += 1;
+                }
                 Ok(None) => {}
                 Err(_) => {
                     warn!("Shutdown transfer flush timed out");

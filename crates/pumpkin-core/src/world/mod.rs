@@ -331,6 +331,12 @@ struct PendingPortalTeleport {
     transition: portal::TeleportTransition,
 }
 
+#[derive(Default)]
+struct PendingBlockChanges {
+    edits: HashMap<BlockPos, BlockStateId>,
+    reveals: FxHashSet<BlockPos>,
+}
+
 #[repr(C)]
 pub struct World {
     /// Represents the World's Unique Identifier
@@ -376,8 +382,7 @@ pub struct World {
     handling_tick: std::sync::atomic::AtomicBool,
     /// Block ticks drained for the current tick that have not yet run (vanilla `LevelTicks.toRunThisTickSet`).
     pending_block_ticks_this_tick: DashSet<(BlockPos, pumpkin_data::BlockId)>,
-    /// `None` requests a visibility refresh; it must never supersede a real edit.
-    unsent_block_changes: std::sync::Mutex<HashMap<BlockPos, Option<BlockStateId>>>,
+    unsent_block_changes: std::sync::Mutex<PendingBlockChanges>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
     pub portal_poi: std::sync::Mutex<portal::PortalPoiStorage>,
     pending_portal_teleports: crossbeam::queue::SegQueue<PendingPortalTeleport>,
@@ -621,7 +626,7 @@ impl World {
             synced_block_event_queue: std::sync::Mutex::new(RingSet::default()),
             handling_tick: std::sync::atomic::AtomicBool::new(false),
             pending_block_ticks_this_tick: DashSet::new(),
-            unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
+            unsent_block_changes: std::sync::Mutex::default(),
             portal_poi: std::sync::Mutex::new(portal_poi),
             pending_portal_teleports: crossbeam::queue::SegQueue::new(),
             pending_mounts: crossbeam::queue::SegQueue::new(),
@@ -3119,10 +3124,10 @@ impl World {
                 .unsent_block_changes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            changes.insert(*position, Some(new_state));
+            changes.edits.insert(*position, new_state);
             if let Some(anti_xray) = &self.anti_xray {
                 anti_xray.on_block_change(*position, old_state, new_state, |pos| {
-                    changes.entry(pos).or_insert(None);
+                    changes.reveals.insert(pos);
                 });
             }
         }
@@ -3157,7 +3162,8 @@ impl World {
         self.unsent_block_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(position, Some(block_state_id));
+            .edits
+            .insert(position, block_state_id);
     }
 
     /// Queues block state changes for broadcast to nearby players.
@@ -3169,7 +3175,7 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (pos, state_id) in changes {
-            guard.insert(*pos, Some(*state_id));
+            guard.edits.insert(*pos, *state_id);
         }
     }
 
@@ -3180,7 +3186,7 @@ impl World {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             mask.refresh_nearby(position, |pos| {
-                changes.entry(pos).or_insert(None);
+                changes.reveals.insert(pos);
             });
         }
     }
@@ -3191,7 +3197,7 @@ impl World {
             Vector3<i32>,
             Vec<(BlockPos, BlockStateId)>,
         > = HashMap::new();
-        let changes = {
+        let PendingBlockChanges { mut edits, reveals } = {
             let _order = self
                 .chunk_send_order
                 .write()
@@ -3202,26 +3208,19 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        // Mining previews intentionally include still-covered blocks within the update radius.
-        let mut reveals = FxHashSet::default();
-        for (position, block_state_id) in changes {
-            let block_state_id = match block_state_id {
-                Some(state) => state,
-                None => {
-                    let Some(state) = self.get_block_state_id_if_loaded(&position) else {
-                        continue;
-                    };
-                    if !self
-                        .anti_xray
-                        .as_ref()
-                        .is_some_and(|mask| mask.is_obfuscated(state))
-                    {
-                        continue;
-                    }
-                    reveals.insert(position);
-                    state
-                }
-            };
+        // An edit supplies the state, but a simultaneous mining preview still reveals it.
+        for &position in &reveals {
+            if let std::collections::hash_map::Entry::Vacant(entry) = edits.entry(position)
+                && let Some(state) = self.get_block_state_id_if_loaded(&position)
+                && self
+                    .anti_xray
+                    .as_ref()
+                    .is_some_and(|mask| mask.is_obfuscated(state))
+            {
+                entry.insert(state);
+            }
+        }
+        for (position, block_state_id) in edits {
             let chunk_section = chunk_section_from_pos(&position);
             block_state_updates_by_chunk_section
                 .entry(chunk_section)

@@ -6775,16 +6775,12 @@ impl Player {
         }
     }
 
-    /// Vanilla `ServerPlayerGameMode.destroyBlock` checks, then breaks the block.
-    fn destroy_block(
-        self: &Arc<Self>,
+    pub(crate) fn can_destroy_block(
+        &self,
         server: &Server,
-        world: &Arc<World>,
-        pos: &BlockPos,
-        flags: BlockFlags,
+        block: &Block,
         held: &ItemStack,
-    ) -> Option<BlockStateId> {
-        let block = world.get_block(pos);
+    ) -> bool {
         // Item.canDestroyBlock
         if !server.item_registry.can_mine(held.item, self)
             || (self.gamemode.load() == GameMode::Creative
@@ -6792,7 +6788,7 @@ impl Player {
                     .get_data_component::<pumpkin_data::data_component_impl::ToolImpl>()
                     .is_some_and(|t| !t.can_destroy_blocks_in_creative))
         {
-            return None;
+            return false;
         }
         // GameMasterBlock
         // TODO: Extractor game_master flag, replace this list
@@ -6806,12 +6802,20 @@ impl Player {
                 | BlockId::TEST_BLOCK
                 | BlockId::TEST_INSTANCE_BLOCK
         );
-        if (game_master && !self.can_use_game_master_blocks())
-            || self.block_action_restricted(block)
+        (!game_master || self.can_use_game_master_blocks()) && !self.block_action_restricted(block)
+    }
+
+    fn destroy_block(
+        self: &Arc<Self>,
+        server: &Server,
+        world: &Arc<World>,
+        pos: &BlockPos,
+        flags: BlockFlags,
+        held: &ItemStack,
+    ) -> Option<BlockStateId> {
+        if !self.can_destroy_block(server, world.get_block(pos), held)
+            || !Arc::ptr_eq(&self.world(), world)
         {
-            return None;
-        }
-        if !Arc::ptr_eq(&self.world(), world) {
             return None;
         }
         world.mine_block(pos, self, flags, held)

@@ -129,7 +129,14 @@ impl JavaClient {
                             return;
                         }
                         let speed = block::calc_block_breaking(player, state, block);
-                        if speed > 0.0 {
+                        if speed > 0.0
+                            && world.anti_xray.is_some()
+                            && player.can_destroy_block(
+                                server,
+                                block,
+                                &player.inventory().held_item(),
+                            )
+                        {
                             world.reveal_mining_neighbors(position);
                         }
                         // Instant break

@@ -102,7 +102,7 @@ impl AntiXray {
             let id = BlockStateId::new_or_air(index as u16);
             let state = id.to_state();
             let block = id.to_block();
-            solid_global[index] = (state.is_solid()
+            solid_global[index] = (state.is_solid_render()
                 && block != &Block::SPAWNER
                 && block != &Block::BARRIER
                 && block != &Block::SHULKER_BOX

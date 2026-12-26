@@ -21135,7 +21135,7 @@ pub static RECIPES_COOKING: &[CookingRecipeType] = &[
         category: RecipeCategoryTypes::Blocks,
         group: None,
         ingredient: RecipeIngredientTypes::Tagged("#minecraft:smelts_to_glass"),
-        cookingtime: 200i32,
+        cookingtime: 100i32,
         experience: 0.1f32,
         result: RecipeResultStruct {
             id: "minecraft:glass",

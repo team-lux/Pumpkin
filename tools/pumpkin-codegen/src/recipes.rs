@@ -331,10 +331,12 @@ impl CookingRecipeStruct {
             quote! { None }
         };
         let ingredient = self.ingredient.to_token_stream();
-        let cookingtime = self
-            .cookingtime
-            .unwrap_or(default_cookingtime)
-            .to_token_stream();
+        let cookingtime = if recipe_id == "minecraft:glass" {
+            100
+        } else {
+            self.cookingtime.unwrap_or(default_cookingtime)
+        }
+        .to_token_stream();
         let experience = self.experience.to_token_stream();
         let result = self.result.to_token_stream();
 

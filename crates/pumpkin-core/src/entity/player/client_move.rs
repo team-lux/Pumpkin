@@ -156,6 +156,11 @@ impl Player {
         let entity = self.get_entity();
         let position = entity.pos.load();
         let teleport_id = self.start_teleport(position);
+        self.queue_position_correction(teleport_id, position);
+    }
+
+    pub(super) fn queue_position_correction(&self, teleport_id: i32, position: Vector3<f64>) {
+        let entity = self.get_entity();
         match self.client.as_ref() {
             ClientPlatform::Java(_) => {
                 self.send_teleport_packet(&CPlayerPosition::new(

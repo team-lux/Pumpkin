@@ -3719,7 +3719,10 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
 
         // TODO: relative teleport flags and taking passengers along.
         run_blocking(accessor, move || {
-            if nation_travel && pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) > 0 {
+            if nation_travel {
+                if pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) == 0 {
+                    player.teleport_nation(position, yaw, pitch, &world);
+                }
                 return;
             }
             player.teleport_with_cause(
@@ -3757,7 +3760,10 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         drop(level_info);
 
         run_blocking(accessor, move || {
-            if nation_travel && pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) > 0 {
+            if nation_travel {
+                if pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) == 0 {
+                    runtime.block_on(player.teleport_nation_world(world, position, yaw, pitch));
+                }
                 return;
             }
             runtime.block_on(player.teleport_world_with_cause(

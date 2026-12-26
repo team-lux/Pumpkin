@@ -785,6 +785,8 @@ pub struct Player {
     pub is_changing_dimension: AtomicBool,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
+    /// Nation travel needs a position confirmation ordered after the destination chunk.
+    travel_terrain_pending: AtomicBool,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
     /// Cached additional chunk-send view distance from permissions, valid only
@@ -1119,6 +1121,7 @@ impl Player {
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
+            travel_terrain_pending: AtomicBool::new(false),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
@@ -4100,6 +4103,7 @@ impl Player {
         }
 
         self.try_bedrock_spawn();
+        self.finish_travel_landing();
         self.tick_counter.fetch_add(1, Ordering::Relaxed);
         self.living_entity
             .entity
@@ -6109,12 +6113,39 @@ impl Player {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
+    pub async fn teleport_nation_world(
+        self: &Arc<Self>,
+        world: Arc<World>,
+        position: Vector3<f64>,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        self.transfer_player(
+            TeleportTransition::absolute(world, position, Some(yaw), Some(pitch)),
+            TeleportCause::Plugin,
+            None,
+            true,
+        )
+        .await
+    }
+
     pub(crate) async fn teleport_world_with_vehicle(
         self: &Arc<Self>,
         transition: TeleportTransition,
         cause: TeleportCause,
         mount_vehicle_id: Option<i32>,
+    ) -> bool {
+        self.transfer_player(transition, cause, mount_vehicle_id, false)
+            .await
+    }
+
+    #[expect(clippy::too_many_lines)]
+    async fn transfer_player(
+        self: &Arc<Self>,
+        transition: TeleportTransition,
+        cause: TeleportCause,
+        mount_vehicle_id: Option<i32>,
+        nation_travel: bool,
     ) -> bool {
         let TeleportTransition {
             new_world,
@@ -6207,6 +6238,7 @@ impl Player {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.next_teleport_id();
+                    self.travel_terrain_pending.store(false, Ordering::Relaxed);
                     awaiting.take()
                 };
                 // Clients without teleport confirmation would never clear it.
@@ -6324,7 +6356,7 @@ impl Player {
 
                 // TODO: a world change fires both `PlayerChangeWorldEvent` and
                 // `PlayerTeleportEvent`, so plugins see two events for one teleport.
-                player.send_teleport(position, event_yaw, event_pitch, cause);
+                player.send_teleport_with_terrain(position, event_yaw, event_pitch, cause, nation_travel);
                 if cause == TeleportCause::EndPortal && current_world.dimension != Dimension::THE_END {
                     if let Some(client) = player.client.java() {
                         client.try_send_packet(&pumpkin_protocol::java::client::play::CWorldEvent::new(
@@ -6372,6 +6404,10 @@ impl Player {
     /// pending teleport always belongs to the newest id, as in vanilla `teleport`.
     /// Java clients before 1.9 have no teleport confirmation and get only the id.
     pub fn start_teleport(&self, position: Vector3<f64>) -> i32 {
+        self.start_teleport_with_terrain(position, false)
+    }
+
+    fn start_teleport_with_terrain(&self, position: Vector3<f64>, wait: bool) -> i32 {
         let mut awaiting = self
             .awaiting_teleport
             .lock()
@@ -6382,8 +6418,47 @@ impl Player {
             ClientPlatform::Java(c) if c.version.load() < JavaMinecraftVersion::V_1_9
         ) {
             *awaiting = Some((teleport_id.into(), position));
+            self.travel_terrain_pending.store(wait, Ordering::Relaxed);
         }
         teleport_id
+    }
+
+    fn finish_travel_landing(&self) {
+        if !self.travel_terrain_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        let id = self.teleport_id_count.load(Ordering::Relaxed);
+        let chunk = self.get_entity().chunk_pos.load();
+        let elapsed = self
+            .tick_counter
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.teleport_issued_tick.load(Ordering::Relaxed));
+        if elapsed < 40
+            && !self
+                .chunk_sender
+                .try_lock()
+                .is_ok_and(|s| s.is_chunk_ready(&chunk))
+        {
+            return;
+        }
+        let (next, position) = {
+            let mut pending = self
+                .awaiting_teleport
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.is_some()
+                || self.teleport_id_count.load(Ordering::Relaxed) != id
+                || !self.travel_terrain_pending.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            let position = self.get_entity().pos.load();
+            let next = self.next_teleport_id();
+            self.travel_terrain_pending.store(false, Ordering::Relaxed);
+            *pending = Some((next.into(), position));
+            (next, position)
+        };
+        self.queue_position_correction(next, position);
     }
 
     /// Queues the position packet of a teleport from [`Self::start_teleport`]. A teleport
@@ -6472,6 +6547,7 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+            || self.travel_terrain_pending.load(Ordering::Relaxed)
     }
 
     /// `yaw` and `pitch` are in degrees.
@@ -6539,21 +6615,78 @@ impl Player {
         else {
             return false;
         };
-        self.send_teleport(position, yaw, pitch, cause);
+        self.send_teleport_with_terrain(position, yaw, pitch, cause, false);
         true
     }
 
+    pub fn teleport_nation(
+        &self,
+        position: Vector3<f64>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        world: &Arc<World>,
+    ) -> Option<Vector3<f64>> {
+        if !Arc::ptr_eq(world, &self.world()) {
+            return None;
+        }
+        self.teleport_locally(position, yaw, pitch, world, TeleportCause::Plugin, true)
+    }
+
+    fn teleport_locally(
+        &self,
+        position: Vector3<f64>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        world: &World,
+        cause: TeleportCause,
+        nation_travel: bool,
+    ) -> Option<Vector3<f64>> {
+        let (position, yaw, pitch) = self.fire_teleport_event(position, yaw, pitch, cause)?;
+        if self.is_sleeping() {
+            self.stop_sleep_in_bed(true, true);
+        }
+        self.send_teleport_with_terrain(position, yaw, pitch, cause, nation_travel);
+        if cause == TeleportCause::EndGateway {
+            world.place_portal_ticket(BlockPos::floored_v(position));
+        }
+        let entity = self.get_entity();
+        let position = entity.pos.load();
+        let (yaw, pitch) = (entity.yaw.load(), entity.pitch.load());
+        let chunk_pos = entity.chunk_pos.load();
+        entity.world.load().broadcast_to_chunk_except(
+            chunk_pos,
+            &[self.living_entity.entity.entity_uuid],
+            &CEntityPositionSync::new(
+                self.living_entity.entity.entity_id.into(),
+                position,
+                Vector3::new(0.0, 0.0, 0.0),
+                yaw,
+                pitch,
+                entity.head_yaw.load(),
+                entity.on_ground.load(Ordering::SeqCst),
+            ),
+        );
+        Some(entity.pos.load())
+    }
+
     /// Moves the player and sends the position packet, without firing an event.
-    fn send_teleport(
+    fn send_teleport_with_terrain(
         &self,
         position: Vector3<f64>,
         yaw: Option<f32>,
         pitch: Option<f32>,
         cause: TeleportCause,
+        nation_travel: bool,
     ) {
         self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
         self.living_entity.entity.cancel_gateway();
-        let teleport_id = self.start_teleport(position);
+        let wait = nation_travel
+            && matches!(self.client.as_ref(), ClientPlatform::Java(_))
+            && !self
+                .chunk_sender
+                .try_lock()
+                .is_ok_and(|s| s.is_chunk_ready(&BlockPos::floored_v(position).chunk_position()));
+        let teleport_id = self.start_teleport_with_terrain(position, wait);
         self.living_entity.entity.set_pos(position);
         let entity = &self.living_entity.entity;
         let (new_yaw, new_pitch) = (
@@ -10203,34 +10336,7 @@ impl EntityBase for Player {
         cause: TeleportCause,
     ) -> Option<Vector3<f64>> {
         if Arc::ptr_eq(&world, &self.world()) {
-            // Same world
-            let (position, yaw, pitch) = self.fire_teleport_event(position, yaw, pitch, cause)?;
-            // Vanilla `ServerPlayer.teleportTo`.
-            if self.is_sleeping() {
-                self.stop_sleep_in_bed(true, true);
-            }
-            self.send_teleport(position, yaw, pitch, cause);
-            if cause == TeleportCause::EndGateway {
-                world.place_portal_ticket(BlockPos::floored_v(position));
-            }
-            let entity = self.get_entity();
-            let position = entity.pos.load();
-            let (yaw, pitch) = (entity.yaw.load(), entity.pitch.load());
-            let chunk_pos = entity.chunk_pos.load();
-            entity.world.load().broadcast_to_chunk_except(
-                chunk_pos,
-                &[self.living_entity.entity.entity_uuid],
-                &CEntityPositionSync::new(
-                    self.living_entity.entity.entity_id.into(),
-                    position,
-                    Vector3::new(0.0, 0.0, 0.0),
-                    yaw,
-                    pitch,
-                    entity.head_yaw.load(),
-                    entity.on_ground.load(Ordering::SeqCst),
-                ),
-            );
-            Some(entity.pos.load())
+            self.teleport_locally(position, yaw, pitch, &world, cause, false)
         } else if let Some(player_arc) = self.world().get_player_by_uuid(self.gameprofile.id) {
             // No task on a closed connection, so the player stays where it is.
             self.spawn_task(async move {

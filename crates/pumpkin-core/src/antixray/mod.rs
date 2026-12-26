@@ -102,7 +102,7 @@ impl AntiXray {
             let id = BlockStateId::new_or_air(index as u16);
             let state = id.to_state();
             let block = id.to_block();
-            solid_global[index] = (state.is_solid_render()
+            solid_global[index] = (state.is_solid_block()
                 && block != &Block::SPAWNER
                 && block != &Block::BARRIER
                 && block != &Block::SHULKER_BOX
@@ -229,34 +229,37 @@ impl AntiXray {
         self.is_obfuscated(state) && self.is_solid(state)
     }
 
-    /// Only face neighbours can become visible through the new space.
     pub(crate) fn on_block_change(
         &self,
         position: BlockPos,
         old_state: BlockStateId,
         new_state: BlockStateId,
-        mut refresh: impl FnMut(BlockPos),
+        refresh: impl FnMut(BlockPos),
     ) {
-        if self.update_radius == 0
-            || position.0.y > self.max_block_height_update_position
-            || !self.is_solid(old_state)
-            || self.is_solid(new_state)
-        {
+        if self.is_solid(old_state) && !self.is_solid(new_state) {
+            self.refresh_nearby(position, refresh);
+        }
+    }
+
+    pub(crate) fn refresh_nearby(&self, position: BlockPos, mut refresh: impl FnMut(BlockPos)) {
+        if self.update_radius == 0 || position.0.y > self.max_block_height_update_position {
             return;
         }
-        for (dx, dy, dz) in [
-            (-1, 0, 0),
-            (1, 0, 0),
-            (0, -1, 0),
-            (0, 1, 0),
-            (0, 0, -1),
-            (0, 0, 1),
-        ] {
-            let pos = BlockPos::new(position.0.x + dx, position.0.y + dy, position.0.z + dz);
-            if pos.0.y >= self.max_block_height {
+        let radius = i32::from(self.update_radius);
+        for dy in -radius..=radius {
+            let y = position.0.y + dy;
+            if y >= self.max_block_height {
                 continue;
             }
-            refresh(pos);
+            let width = radius - dy.abs();
+            for dx in -width..=width {
+                let depth = width - dx.abs();
+                for dz in -depth..=depth {
+                    if dx != 0 || dy != 0 || dz != 0 {
+                        refresh(BlockPos::new(position.0.x + dx, y, position.0.z + dz));
+                    }
+                }
+            }
         }
     }
 

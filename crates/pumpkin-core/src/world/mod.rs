@@ -3173,6 +3173,18 @@ impl World {
         }
     }
 
+    pub(crate) fn reveal_mining_neighbors(&self, position: BlockPos) {
+        if let Some(mask) = &self.anti_xray {
+            let mut changes = self
+                .unsent_block_changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mask.refresh_nearby(position, |pos| {
+                changes.entry(pos).or_insert(None);
+            });
+        }
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn flush_block_updates(&self) {
         let mut block_state_updates_by_chunk_section: HashMap<
@@ -3190,6 +3202,8 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
+        // Mining previews intentionally include still-covered blocks within the update radius.
+        let mut reveals = FxHashSet::default();
         for (position, block_state_id) in changes {
             let block_state_id = match block_state_id {
                 Some(state) => state,
@@ -3204,6 +3218,7 @@ impl World {
                     {
                         continue;
                     }
+                    reveals.insert(position);
                     state
                 }
             };
@@ -3225,7 +3240,9 @@ impl World {
                 let mut changed = false;
                 let mut filtered = Vec::with_capacity(updates.len());
                 for &(position, state) in &updates {
-                    let visible = if anti_xray.is_hidden_at(&self.level, position, state) {
+                    let visible = if !reveals.contains(&position)
+                        && anti_xray.is_hidden_at(&self.level, position, state)
+                    {
                         changed = true;
                         anti_xray.client_state_for(position)
                     } else {

@@ -129,6 +129,9 @@ impl JavaClient {
                             return;
                         }
                         let speed = block::calc_block_breaking(player, state, block);
+                        if speed > 0.0 {
+                            world.reveal_mining_neighbors(position);
+                        }
                         // Instant break
                         if speed >= 1.0 {
                             player.break_block(&world, &position);

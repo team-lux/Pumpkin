@@ -12,6 +12,7 @@ use crate::{
     server::Server,
     world::{
         Explosion, World,
+        entity_tracker::EntityTracker,
         portal::{NetherPortal, PortalProcessor, PortalType, SourcePortalInfo},
     },
 };
@@ -2452,7 +2453,7 @@ impl Entity {
         self.current_biome.store(Arc::new(biome));
         self.last_biome_update_pos.store(block_pos);
         self.bounding_box.set_index(&world.entity_index);
-        self.world.store(world);
+        EntityTracker::transfer_world(self, world);
     }
 
     fn init_bedrock_flags(&self) {
@@ -2875,14 +2876,9 @@ impl Entity {
                 self.current_biome.store(Arc::new(biome));
                 self.last_biome_update_pos.store(new_bp);
 
-                let chunk_pos = self.chunk_pos.load();
-                if get_section_cord(floor_x) != chunk_pos.x
-                    || get_section_cord(floor_z) != chunk_pos.y
-                {
-                    self.chunk_pos.store(Vector2::new(
-                        get_section_cord(new_block_pos.x),
-                        get_section_cord(new_block_pos.z),
-                    ));
+                let chunk = Vector2::new(get_section_cord(floor_x), get_section_cord(floor_z));
+                if self.chunk_pos.load() != chunk {
+                    EntityTracker::move_chunk(self, chunk);
                 }
             }
             if let Some(behavior) = &self.behavior {

@@ -2017,8 +2017,27 @@ impl TrackedEntity {
     }
 }
 
+#[derive(Default)]
+struct TrackedChunks(FxHashMap<Vector2<i32>, FxHashSet<i32>>);
+
+impl TrackedChunks {
+    fn insert(&mut self, chunk: Vector2<i32>, id: i32) {
+        self.0.entry(chunk).or_default().insert(id);
+    }
+
+    fn remove(&mut self, chunk: Vector2<i32>, id: i32) {
+        if let Some(ids) = self.0.get_mut(&chunk) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.0.remove(&chunk);
+            }
+        }
+    }
+}
+
 pub struct EntityTracker {
-    pub entity_map: DashMap<i32, Arc<TrackedEntity>>,
+    entity_map: DashMap<i32, Arc<TrackedEntity>>,
+    chunks: Mutex<TrackedChunks>,
 }
 
 impl Default for EntityTracker {
@@ -2032,6 +2051,7 @@ impl EntityTracker {
     pub fn new() -> Self {
         Self {
             entity_map: DashMap::new(),
+            chunks: Mutex::default(),
         }
     }
 
@@ -2069,10 +2089,9 @@ impl EntityTracker {
         player: &Player,
         mut f: F,
     ) {
-        for entry in &self.entity_map {
-            if entry.value().is_seen_by(&player.gameprofile.id) {
-                f(&entry.value().entity);
-            }
+        for tracked in self.tracking_snapshot(|tracked| tracked.is_seen_by(&player.gameprofile.id))
+        {
+            f(&tracked.entity);
         }
     }
 
@@ -2101,8 +2120,70 @@ impl EntityTracker {
             update_interval,
             track_deltas,
         ));
-        self.entity_map.insert(entity_id, tracked.clone());
+        let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        let replaced = self.entity_map.insert(entity_id, tracked.clone());
+        if let Some(old) = &replaced {
+            chunks.remove(old.entity.get_entity().chunk_pos.load(), entity_id);
+        }
+        chunks.insert(entity.get_entity().chunk_pos.load(), entity_id);
+        drop(chunks);
         Some(tracked)
+    }
+
+    fn unregister(&self, tracked: &Arc<TrackedEntity>) -> bool {
+        let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        if self
+            .entity_map
+            .remove_if(&tracked.entity_id, |_, current| {
+                Arc::ptr_eq(current, tracked)
+            })
+            .is_none()
+        {
+            return false;
+        }
+        chunks.remove(
+            tracked.entity.get_entity().chunk_pos.load(),
+            tracked.entity_id,
+        );
+        true
+    }
+
+    pub(crate) fn transfer_world(entity: &Entity, destination: Arc<World>) {
+        // Serialize publication between source removal and destination registration
+        // with any chunk write still targeting the source.
+        let source = entity.world.load();
+        let _chunks = source
+            .entity_tracker
+            .chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        entity.world.store(destination);
+    }
+
+    pub(crate) fn move_chunk(entity: &Entity, chunk: Vector2<i32>) {
+        loop {
+            let world = entity.world.load();
+            let tracker = &world.entity_tracker;
+            let mut chunks = tracker
+                .chunks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // A transfer can detach the entity while we wait for the old world's index.
+            if !Arc::ptr_eq(&world, &entity.world.load()) {
+                continue;
+            }
+            let old = entity.chunk_pos.swap(chunk);
+            let id = entity.entity_id;
+            if tracker
+                .entity_map
+                .get(&id)
+                .is_some_and(|tracked| std::ptr::eq(tracked.entity.get_entity(), entity))
+            {
+                chunks.remove(old, id);
+                chunks.insert(chunk, id);
+            }
+            return;
+        }
     }
 
     /// Must only be called after the player's own `CLogin` packet has been sent.
@@ -2115,7 +2196,9 @@ impl EntityTracker {
 
     /// Vanilla `PlayerList.respawn` -> viewers drop the dead entity, then spawn it fresh.
     pub fn respawn_entity(&self, entity: &Arc<dyn EntityBase>, world: &World) {
-        if let Some((_, tracked)) = self.entity_map.remove(&entity.get_entity().entity_id) {
+        if let Some(tracked) = self.get_tracked_entity(entity.get_entity().entity_id)
+            && self.unregister(&tracked)
+        {
             tracked.broadcast_removed(world);
         }
         self.add_entity(entity, world);
@@ -2142,16 +2225,33 @@ impl EntityTracker {
         }
         let chunks: FxHashSet<_> = chunks.iter().copied().collect();
         let entity_id = player.get_entity().entity_id;
-        for tracked in self.tracking_snapshot(|tracked| {
-            tracked.entity_id != entity_id
+        let candidates: Vec<_> = {
+            let index = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+            chunks
+                .iter()
+                .filter_map(|chunk| index.0.get(chunk))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        for id in candidates {
+            if id != entity_id
+                && let Some(tracked) = self.get_tracked_entity(id)
                 && chunks.contains(&tracked.entity.get_entity().chunk_pos.load())
-        }) {
-            tracked.update_player(player, world);
+            {
+                tracked.update_player(player, world);
+            }
         }
     }
 
     pub fn remove_entity(&self, entity: &dyn EntityBase, world: &World) {
-        let entity_id = entity.get_entity().entity_id;
+        let removed = self.get_tracked_entity(entity.get_entity().entity_id);
+        if removed
+            .as_ref()
+            .is_some_and(|tracked| !std::ptr::eq(tracked.entity.get_entity(), entity.get_entity()))
+        {
+            return;
+        }
         if let Some(player) = entity.get_player() {
             for tracked in
                 self.tracking_snapshot(|tracked| tracked.is_seen_by(&player.gameprofile.id))
@@ -2160,7 +2260,9 @@ impl EntityTracker {
             }
         }
 
-        if let Some((_, tracked)) = self.entity_map.remove(&entity_id) {
+        if let Some(tracked) = removed
+            && self.unregister(&tracked)
+        {
             tracked.broadcast_removed(world);
         }
     }

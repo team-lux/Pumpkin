@@ -4102,7 +4102,13 @@ impl Player {
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
-                            sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
+                            sender.commit_batch(
+                                &batch,
+                                &encoded,
+                                &self.client,
+                                current_epoch,
+                                &world,
+                            )
                         },
                     );
                     self.pair_entities_in_chunks(&world, &commit.sent);

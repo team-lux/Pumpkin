@@ -427,6 +427,8 @@ pub struct World {
     /// Living non-player targets whose damage a plugin runtime decides.
     target_damage_admissions: target_damage_admission::TargetDamageAdmissions,
     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
+    /// A block update must either precede snapshot validation or drain after enqueue.
+    pub(crate) chunk_send_order: RwLock<()>,
     /// Plain chunk payloads shared by anti-xray viewers, obfuscated into a copy per send.
     pub(crate) anti_xray_base_cache:
         DashMap<Vector2<i32>, std::sync::Arc<crate::net::chunk_sender::BaseEncodedChunk>>,
@@ -653,6 +655,7 @@ impl World {
             protected_regions: protected_regions::ProtectedRegions::default(),
             target_damage_admissions: target_damage_admission::TargetDamageAdmissions::default(),
             encoded_chunk_cache: DashMap::new(),
+            chunk_send_order: RwLock::new(()),
             anti_xray_base_cache: DashMap::new(),
             entity_tracker: entity_tracker::EntityTracker::new(),
         }
@@ -3177,6 +3180,10 @@ impl World {
             Vec<(BlockPos, BlockStateId)>,
         > = HashMap::new();
         let changes = {
+            let _order = self
+                .chunk_send_order
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut guard = self
                 .unsent_block_changes
                 .lock()

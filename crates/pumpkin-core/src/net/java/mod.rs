@@ -288,8 +288,10 @@ fn encode_chunk_payload(
     chunk: &SyncChunk,
     world: &crate::world::World,
     anti_xray: Option<&crate::antixray::AntiXray>,
-) -> Result<Bytes, String> {
+) -> Result<crate::net::chunk_sender::EncodedChunk, String> {
+    use crate::net::chunk_sender::EncodedChunk;
     let Some(anti_xray) = anti_xray else {
+        let version = chunk.version.load(Ordering::Relaxed);
         let mut buf = Vec::with_capacity(32 * 1024);
         buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
             .map_err(|err| err.to_string())?;
@@ -297,7 +299,7 @@ fn encode_chunk_payload(
         CChunkData::new(chunk, &biomes, world.dimension.has_skylight)
             .write_packet_data(&mut buf, &CURRENT_MC_VERSION)
             .map_err(|err| err.to_string())?;
-        return Ok(Bytes::from(buf));
+        return Ok(EncodedChunk::new(chunk, Bytes::from(buf), version));
     };
 
     // Shared finished payload, already obfuscated.
@@ -309,7 +311,7 @@ fn encode_chunk_payload(
         &world.level,
     )
     .ok_or_else(|| "Failed to cache chunk data".to_string())?;
-    Ok(base.payload.clone())
+    Ok(EncodedChunk::masked(chunk, base))
 }
 
 async fn next_chat_packet(
@@ -744,6 +746,7 @@ impl JavaClient {
             .is_some_and(|anti_xray| anti_xray.should_modify(&server, player));
 
         let (tx, rx) = oneshot::channel();
+        let send_world = world.clone();
         server.compute_pool.spawn(move || {
             let anti_xray = if modify {
                 world.anti_xray.as_ref()
@@ -805,7 +808,18 @@ impl JavaClient {
                 outcome.failed.push((pos, DeliveryFailure::Unencodable));
                 continue;
             };
-            match self.send_tracked_chunk_packet(chunk_data).await {
+            let completion = {
+                let _order = send_world
+                    .chunk_send_order
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !chunk_data.is_current(&send_world.level) {
+                    outcome.failed.push((pos, DeliveryFailure::Deferred));
+                    continue;
+                }
+                self.enqueue_for_write(chunk_data.payload, OutgoingPacket::high_priority)
+            };
+            match self.finish_chunk_packet(completion).await {
                 Ok(()) => outcome.sent.push(pos),
                 Err(failure) => outcome.failed.push((pos, failure)),
             }
@@ -826,15 +840,16 @@ impl JavaClient {
         let start = self
             .serialize_packet(&CChunkBatchStart)
             .map_err(|_| DeliveryFailure::Deferred)?;
-        self.send_tracked_chunk_packet(start).await
+        self.finish_chunk_packet(self.enqueue_for_write(start, OutgoingPacket::high_priority))
+            .await
     }
 
-    async fn send_tracked_chunk_packet(&self, data: Bytes) -> Result<(), DeliveryFailure> {
+    async fn finish_chunk_packet(
+        &self,
+        completion: Option<oneshot::Receiver<bool>>,
+    ) -> Result<(), DeliveryFailure> {
         // The center chunk needs writer confirmation even without packet handlers.
-        if self
-            .send_and_wait(data, OutgoingPacket::high_priority, false)
-            .await
-        {
+        if self.finish_write(completion, false).await {
             Ok(())
         } else if self.is_closed() {
             Err(DeliveryFailure::Deferred)
@@ -1378,17 +1393,33 @@ impl JavaClient {
         make: fn(Bytes, oneshot::Sender<bool>) -> OutgoingPacket,
         reentrant: bool,
     ) -> bool {
-        let Some((packet, packet_len, transform)) = self.reserve_pending_bytes(packet, true) else {
-            return false;
-        };
+        self.finish_write(self.enqueue_for_write(packet, make), reentrant)
+            .await
+    }
+
+    fn enqueue_for_write(
+        &self,
+        packet: Bytes,
+        make: fn(Bytes, oneshot::Sender<bool>) -> OutgoingPacket,
+    ) -> Option<oneshot::Receiver<bool>> {
+        let (packet, packet_len, transform) = self.reserve_pending_bytes(packet, true)?;
 
         let (completion_tx, completion_rx) = oneshot::channel();
-        if !self.queue_outgoing(
+        self.queue_outgoing(
             make(packet, completion_tx).with_transform(transform),
             packet_len,
-        ) {
+        )
+        .then_some(completion_rx)
+    }
+
+    async fn finish_write(
+        &self,
+        completion: Option<oneshot::Receiver<bool>>,
+        reentrant: bool,
+    ) -> bool {
+        let Some(completion_rx) = completion else {
             return false;
-        }
+        };
 
         let written = wait_for_write(reentrant, completion_rx).await;
         if written.is_err() && !self.close_token.is_cancelled() {

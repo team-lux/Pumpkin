@@ -162,6 +162,8 @@ pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
     pub chunk_ref: Weak<ChunkData>,
+    version: u64,
+    masked: Option<Arc<BaseEncodedChunk>>,
 }
 
 impl EncodedChunk {
@@ -171,7 +173,42 @@ impl EncodedChunk {
             return false;
         };
 
-        self.position == candidate.position && Arc::ptr_eq(&held, &candidate.chunk)
+        self.position == candidate.position
+            && Arc::ptr_eq(&held, &candidate.chunk)
+            && self.version == held.version.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn new(chunk: &SyncChunk, payload: Bytes, version: u64) -> Self {
+        Self {
+            position: Vector2::new(chunk.x, chunk.z),
+            payload,
+            chunk_ref: Arc::downgrade(chunk),
+            version,
+            masked: None,
+        }
+    }
+
+    pub(crate) fn masked(chunk: &SyncChunk, base: Arc<BaseEncodedChunk>) -> Self {
+        let mut encoded = Self::new(chunk, base.payload.clone(), base.version);
+        encoded.masked = Some(base);
+        encoded
+    }
+
+    pub(crate) fn is_current(&self, level: &Level) -> bool {
+        let Some(chunk) = level
+            .loaded_chunks
+            .get(&self.position)
+            .map(|entry| entry.clone())
+        else {
+            return false;
+        };
+        if let Some(base) = &self.masked {
+            return base.is_fresh_for(&chunk, &neighbor_versions(level, self.position));
+        }
+        self.is_fresh_for(&PreparedChunk {
+            position: self.position,
+            chunk,
+        })
     }
 }
 
@@ -638,6 +675,7 @@ impl ChunkSender {
                 }
 
                 let chunk = &candidate.chunk;
+                let version = chunk.version.load(std::sync::atomic::Ordering::Relaxed);
                 let mut chunk_buf = Vec::with_capacity(32 * 1024);
                 if chunk_buf
                     .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
@@ -658,11 +696,7 @@ impl ChunkSender {
                     return None;
                 }
 
-                Some(EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
-                })
+                Some(EncodedChunk::new(chunk, Bytes::from(chunk_buf), version))
             })
             .collect();
 
@@ -692,6 +726,7 @@ impl ChunkSender {
                 }
 
                 let chunk = &candidate.chunk;
+                let version = chunk.version.load(std::sync::atomic::Ordering::Relaxed);
                 let mut chunk_buf = Vec::with_capacity(32 * 1024);
                 if chunk_buf
                     .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
@@ -712,11 +747,7 @@ impl ChunkSender {
                     return None;
                 }
 
-                let encoded = EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
-                };
+                let encoded = EncodedChunk::new(chunk, Bytes::from(chunk_buf), version);
                 cache.insert(pos, encoded.clone());
                 Some(encoded)
             })
@@ -742,11 +773,7 @@ impl ChunkSender {
                 // The cached payload is already obfuscated and filtered.
                 let base = Self::cache_base_payload(base_cache, pos, chunk, anti_xray, level)?;
 
-                Some(EncodedChunk {
-                    position: pos,
-                    payload: base.payload.clone(),
-                    chunk_ref: Arc::downgrade(chunk),
-                })
+                Some(EncodedChunk::masked(chunk, base))
             })
             .collect()
     }
@@ -795,6 +822,7 @@ impl ChunkSender {
         encoded_chunks: &[EncodedChunk],
         client: &ClientPlatform,
         current_epoch: u32,
+        world: &crate::world::World,
     ) -> JavaCommit {
         let mut commit = JavaCommit::default();
         if current_epoch != batch.epoch_snapshot {
@@ -819,7 +847,11 @@ impl ChunkSender {
         };
 
         for chunk in encoded_chunks {
-            if !self.pending_chunks.remove(&chunk.position) {
+            let _order = world
+                .chunk_send_order
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !chunk.is_current(&world.level) || !self.pending_chunks.remove(&chunk.position) {
                 continue;
             }
 

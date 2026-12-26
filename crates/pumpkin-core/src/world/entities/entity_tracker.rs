@@ -1717,6 +1717,10 @@ impl TrackedEntity {
     /// Vanilla `TrackedEntity.removePlayer`: despawn on the client, only if it was paired.
     pub fn remove_player(&self, player: &Player) {
         let transition = self.lock_pairing_transitions();
+        // Absent viewers are the common case for far pairs; avoid the write lock.
+        if !self.is_seen_by(&player.gameprofile.id) {
+            return;
+        }
         if self.remove_viewer(player, false) && self.begin_removal(player, &OnceCell::new()) {
             drop(transition);
             self.finish_bedrock_removal(player, &self.entity.get_entity().world.load());

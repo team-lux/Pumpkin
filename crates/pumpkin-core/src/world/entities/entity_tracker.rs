@@ -1025,6 +1025,33 @@ impl TrackedEntity {
         snapshots.iter().for_each(update);
     }
 
+    fn horse_attributes_packet(&self, client: &JavaClient) -> Option<Bytes> {
+        let living = self.entity.get_living_entity()?;
+        let properties = {
+            let instances = living
+                .attributes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            [
+                Attributes::MOVEMENT_SPEED,
+                Attributes::JUMP_STRENGTH,
+                Attributes::MAX_HEALTH,
+            ]
+            .into_iter()
+            .filter_map(|attribute| {
+                let instance = instances.get(&attribute.id)?;
+                Some(crate::entity::attributes::java_property(
+                    attribute.id,
+                    instance.base_value,
+                    &instance.modifiers,
+                ))
+            })
+            .collect()
+        };
+        let packet = CUpdateAttributes::new(self.entity_id.into(), properties);
+        client.serialize_packet(&packet).ok()
+    }
+
     /// Core slimes carry their hitbox size in the scale attribute. Vanilla pairs a
     /// living entity with its attributes, so send scale to each Java client here.
     fn core_scale_packet(&self, client: &JavaClient) -> Option<Bytes> {
@@ -1082,7 +1109,12 @@ impl TrackedEntity {
         match player.client.as_ref() {
             ClientPlatform::Java(client) => {
                 self.entity.send_java_spawn_packets(client, &mut enqueue);
-                if let Some(data) = self.core_scale_packet(client) {
+                let attributes = if self.entity.get_entity().entity_type == &EntityType::HORSE {
+                    self.horse_attributes_packet(client)
+                } else {
+                    self.core_scale_packet(client)
+                };
+                if let Some(data) = attributes {
                     enqueue(data);
                 }
             }

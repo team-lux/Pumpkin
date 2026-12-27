@@ -282,10 +282,42 @@ fn read_enchantment_levels(data: &NbtTag) -> Option<Vec<(&'static Enchantment, i
     Some(enchantments)
 }
 
-#[derive(Clone, Hash, PartialEq, Eq, Default)]
+// NBT compounds can reorder entries. Keep duplicate entries significant so a
+// lossy round trip still fails storage validation.
+macro_rules! enchantment_equality {
+    ($component:ty) => {
+        impl $component {
+            fn sorted_levels(&self) -> Vec<(u8, i32)> {
+                let mut levels: Vec<_> = self.enchantment.iter().map(|(e, n)| (e.id, *n)).collect();
+                levels.sort_unstable();
+                levels
+            }
+        }
+
+        impl PartialEq for $component {
+            fn eq(&self, other: &Self) -> bool {
+                self.enchantment == other.enchantment
+                    || (self.enchantment.len() == other.enchantment.len()
+                        && self.enchantment.len() > 1
+                        && self.sorted_levels() == other.sorted_levels())
+            }
+        }
+
+        impl Eq for $component {}
+
+        impl Hash for $component {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.sorted_levels().hash(state);
+            }
+        }
+    };
+}
+
+#[derive(Clone, Default)]
 pub struct EnchantmentsImpl {
     pub enchantment: Cow<'static, [(&'static Enchantment, i32)]>,
 }
+enchantment_equality!(EnchantmentsImpl);
 impl EnchantmentsImpl {
     pub fn read_data(data: &NbtTag) -> Option<Self> {
         Some(Self {
@@ -1631,10 +1663,11 @@ impl DataComponentImpl for MobVisibilityImpl {
     default_impl!(MobVisibility);
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct StoredEnchantmentsImpl {
     pub enchantment: Cow<'static, [(&'static Enchantment, i32)]>,
 }
+enchantment_equality!(StoredEnchantmentsImpl);
 impl StoredEnchantmentsImpl {
     pub fn read_data(data: &NbtTag) -> Option<Self> {
         Some(Self {

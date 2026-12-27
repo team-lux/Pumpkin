@@ -4607,7 +4607,12 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
                 != pumpkin::plugin::player::SocketTeardownPolicy::DropConnection;
             if let pumpkin_core::net::ClientPlatform::Java(java) = player.client.as_ref() {
                 player.exempt_combat_logout();
-                java.kick_explicit(&reason, send_packet).await;
+                if send_packet {
+                    // The writer may need this plugin to finish before it can drain.
+                    java.try_kick(&reason);
+                } else {
+                    java.kick_explicit(&reason, false).await;
+                }
             }
 
             Ok(())

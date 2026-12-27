@@ -246,7 +246,10 @@ impl DataComponentImpl for AttributeModifiersImpl {
                 ModifierDisplay::Override(text) => {
                     let mut disp = NbtCompound::new();
                     disp.put_string("type", "override".to_string());
-                    disp.put_string("value", text.clone().get_text());
+                    disp.put(
+                        "value",
+                        text.to_nbt_tag_for_version(&crate::packet::CURRENT_MC_VERSION),
+                    );
                     comp.put_compound("display", disp);
                 }
             }

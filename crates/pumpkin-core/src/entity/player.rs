@@ -11564,6 +11564,13 @@ impl InventoryPlayer for Player {
     ) {
         match self.client.as_ref() {
             ClientPlatform::Java(java) => {
+                // Before 26.3, brewing menus allocate only brew time and fuel.
+                if window_type == Some(WindowType::BrewingStand)
+                    && packet.property >= 2
+                    && java.version.load() < JavaMinecraftVersion::V_26_3
+                {
+                    return;
+                }
                 if let Ok(data) = java.serialize_packet(packet) {
                     java.try_enqueue_packet(data);
                 }

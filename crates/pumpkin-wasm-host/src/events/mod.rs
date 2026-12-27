@@ -189,6 +189,16 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
         get_player_teleport,
         set_player_teleport
     );
+    fn packet_ingress_us(&mut self, event: Resource<WasmEvent>) -> wasmtime::Result<Option<u64>> {
+        Ok(self
+            .get(&event)?
+            .as_ref()
+            .and_then(|handle| {
+                handle.read::<pumpkin_core::plugin::events::server::PacketReceivedEvent>()
+            })
+            .and_then(|value| value.ingress_us))
+    }
+
     fn teleport_details(
         &mut self,
         event: Resource<WasmEvent>,

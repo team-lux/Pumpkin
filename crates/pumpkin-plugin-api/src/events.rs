@@ -85,6 +85,14 @@ pub struct EventRef<'a, E> {
     _kind: PhantomData<fn() -> E>,
 }
 
+impl EventRef<'_, PacketReceivedEvent> {
+    /// Returns Java frame decode time in microseconds relative to this play reader's start.
+    #[must_use]
+    pub fn packet_ingress_us(&self) -> Option<u64> {
+        self.event.packet_ingress_us()
+    }
+}
+
 impl EventRef<'_, PlayerTeleportEvent> {
     /// Reads the requested rotation and cause of this teleport.
     ///

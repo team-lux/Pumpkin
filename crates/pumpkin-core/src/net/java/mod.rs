@@ -592,7 +592,7 @@ impl JavaClient {
         &self,
         network_reader: &mut TCPNetworkDecoder<BufReader<JavaReadHalf>>,
         server: &Server,
-    ) -> Result<Option<RawPacket>, TextComponent> {
+    ) -> Result<Option<(RawPacket, Instant)>, TextComponent> {
         let packet = match network_reader.get_raw_packet().await {
             Ok(packet) => packet,
             Err(PacketDecodeError::ConnectionClosed) => {
@@ -605,7 +605,8 @@ impl JavaClient {
                 return Err(TextComponent::text(text));
             }
         };
-        self.last_packet_time.store(Instant::now());
+        let decoded = Instant::now();
+        self.last_packet_time.store(decoded);
 
         if !self.packet_limiter.check_packet() {
             warn!(
@@ -624,7 +625,7 @@ impl JavaClient {
                     .clone(),
             ));
         }
-        Ok(Some(packet))
+        Ok(Some((packet, decoded)))
     }
 
     pub async fn progress_player_packets(&self, player: &Arc<Player>, server: &Arc<Server>) {
@@ -647,6 +648,7 @@ impl JavaClient {
             return;
         };
 
+        let play_start = Instant::now();
         // Keep a partial frame alive across spawn completion.
         let packets = stream::unfold(&mut network_reader, |reader| async move {
             self.read_player_packet(reader, server)
@@ -711,7 +713,7 @@ impl JavaClient {
                     sent = self.try_send_packet(&CPlayPing::new(probe_id)).then(Instant::now);
                 }
                 result = packets.next() => {
-                    let packet = match result {
+                    let (packet, decoded) = match result {
                         Some(Ok(packet)) => packet,
                         Some(Err(reason)) => break Some(reason),
                         None => break None,
@@ -723,15 +725,17 @@ impl JavaClient {
                         self.display_ping_ms.store(Some(start.elapsed().as_millis() as u32));
                         sent = None;
                     }
+                    let ingress_us = u64::try_from(decoded.duration_since(play_start).as_micros()).ok();
+                    let queued = (packet, ingress_us);
                     if joining {
-                        buffered_bytes += size_of::<RawPacket>() + packet.payload.len();
+                        buffered_bytes += std::mem::size_of_val(&queued) + queued.0.payload.len();
                         if buffered_bytes > pumpkin_protocol::MAX_PACKET_DATA_SIZE {
                             self.record_disconnect("join packet buffer exceeded");
                             break None;
                         }
-                        buffered.push(packet);
+                        buffered.push(queued);
                     } else {
-                        player.inbound_packets.push(packet);
+                        player.inbound_packets.push(queued);
                     }
                 }
             }
@@ -1613,6 +1617,7 @@ impl JavaClient {
         player: &Arc<Player>,
         server: &Arc<Server>,
         packet: &RawPacket,
+        ingress_us: Option<u64>,
     ) -> Result<(), Box<dyn PumpkinError>> {
         // The multiversion plugin has converted older clients' packets to 26.3 by now.
         let version = CURRENT_MC_VERSION;
@@ -1627,6 +1632,7 @@ impl JavaClient {
                 packet.id,
                 packet.payload.clone(),
             );
+            event.ingress_us = ingress_us;
             event = server.plugin_manager.fire_blocking(server, event);
             if event.cancelled {
                 if event.packet_id == SClickSlot::to_id(version) {

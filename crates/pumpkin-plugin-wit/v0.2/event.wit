@@ -2509,6 +2509,9 @@ interface event {
         set-service-unregister: func(data: service-unregister-event) -> result;
 
         get-packet-received: func() -> result<packet-received-event>;
+        /// Microseconds from this Java play reader's start to frame decode, before queuing.
+        /// Absent for other events and platforms. Not comparable across connections.
+        packet-ingress-us: func() -> option<u64>;
         set-packet-received: func(data: packet-received-event) -> result;
 
         get-packet-sent: func() -> result<packet-sent-event>;

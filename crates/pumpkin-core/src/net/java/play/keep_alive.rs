@@ -157,7 +157,7 @@ mod tests {
         peer_write.write_all(&[12, 13, 2, 2, 20]).await?;
 
         for (id, payload) in [(1, &[10, 11, 12, 13][..]), (2, &[20])] {
-            let packet = timeout(deadline, async {
+            let (packet, _) = timeout(deadline, async {
                 loop {
                     if let Some(packet) = player.inbound_packets.pop() {
                         break packet;

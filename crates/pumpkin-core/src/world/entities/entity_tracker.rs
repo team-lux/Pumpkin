@@ -132,6 +132,49 @@ struct PlayerViewSnapshot<'a> {
     view_distance: i32,
 }
 
+struct SnapshotIndex {
+    cells: FxHashMap<(i32, i32), Vec<usize>>,
+    by_uuid: FxHashMap<Uuid, usize>,
+}
+
+impl SnapshotIndex {
+    const CELL_CHUNKS: i32 = 32;
+
+    fn build(snapshots: &[PlayerViewSnapshot<'_>]) -> Option<Self> {
+        if snapshots.len() < 16 {
+            return None;
+        }
+        let mut cells = FxHashMap::<_, Vec<usize>>::default();
+        let mut by_uuid = FxHashMap::default();
+        for (i, snap) in snapshots.iter().enumerate() {
+            if by_uuid.insert(snap.player.gameprofile.id, i).is_some() {
+                return None;
+            }
+            // Cylindrical subtracts two chunks before its strict radius check.
+            let radius = i32::from(snap.watched.view_distance.get()) + 1;
+            let span = |center: i32| {
+                center.saturating_sub(radius).div_euclid(Self::CELL_CHUNKS)
+                    ..=center.saturating_add(radius).div_euclid(Self::CELL_CHUNKS)
+            };
+            for x in span(snap.watched.center.x) {
+                for z in span(snap.watched.center.y) {
+                    cells.entry((x, z)).or_default().push(i);
+                }
+            }
+        }
+        Some(Self { cells, by_uuid })
+    }
+
+    fn candidates(&self, chunk: Vector2<i32>) -> &[usize] {
+        self.cells
+            .get(&(
+                chunk.x.div_euclid(Self::CELL_CHUNKS),
+                chunk.y.div_euclid(Self::CELL_CHUNKS),
+            ))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BedrockUpdate {
     Hand(u8),
@@ -899,6 +942,7 @@ impl TrackedEntity {
     fn update_players_from_snapshots(
         &self,
         snapshots: &[PlayerViewSnapshot<'_>],
+        index: Option<&SnapshotIndex>,
         chunk_changed: bool,
     ) {
         if snapshots.is_empty() {
@@ -906,16 +950,16 @@ impl TrackedEntity {
         }
         let entity_chunk = self.entity.get_entity().chunk_pos.load();
         let mut lazy_state: Option<(Vector3<f64>, u32)> = None;
-        for snap in snapshots {
+        let mut update = |snap: &PlayerViewSnapshot<'_>| {
             if snap.entity_id == self.entity_id {
-                continue;
+                return;
             }
             if !snap
                 .watched
                 .is_within_distance(entity_chunk.x, entity_chunk.y)
             {
                 self.remove_player(snap.player);
-                continue;
+                return;
             }
             let (entity_pos, effective_range) = *lazy_state.get_or_insert_with(|| {
                 (
@@ -932,7 +976,53 @@ impl TrackedEntity {
                 effective_range,
                 chunk_changed,
             );
+        };
+
+        if let Some(index) = index {
+            let candidates = index.candidates(entity_chunk);
+            if candidates.len() < snapshots.len() / 2 {
+                let mut start = 0;
+                // Bound repeated viewer scans when many players leave together.
+                let mut budget = snapshots.len();
+                'cells: for end in candidates.iter().copied().chain([snapshots.len()]) {
+                    // A packet observer can pair a later viewer. Recheck each skipped
+                    // interval after callbacks, never holding a lock through update.
+                    while start < end {
+                        let next = {
+                            let _transition = self.lock_pairing_transitions();
+                            let viewers =
+                                self.seen_by.read().unwrap_or_else(PoisonError::into_inner);
+                            if viewers.is_empty() {
+                                break;
+                            }
+                            // A once-crowded viewer map can retain many empty buckets.
+                            if viewers.capacity() > budget {
+                                break 'cells;
+                            }
+                            budget -= viewers.capacity();
+                            viewers
+                                .keys()
+                                .filter_map(|id| index.by_uuid.get(id).copied())
+                                .filter(|i| (start..end).contains(i))
+                                .min()
+                        };
+                        let Some(i) = next else {
+                            break;
+                        };
+                        update(&snapshots[i]);
+                        start = i + 1;
+                    }
+                    let Some(snap) = snapshots.get(end) else {
+                        return;
+                    };
+                    update(snap);
+                    start = end + 1;
+                }
+                snapshots[start..].iter().for_each(update);
+                return;
+            }
         }
+        snapshots.iter().for_each(update);
     }
 
     /// Core slimes carry their hitbox size in the scale attribute. Vanilla pairs a
@@ -2321,6 +2411,7 @@ impl EntityTracker {
 
         let tracked_entities = self.tracking_snapshot(|_| true);
 
+        let all_index = SnapshotIndex::build(&all_snapshots);
         let mut entity_moved = vec![false; tracked_entities.len()];
         let moved_player_ids: FxHashSet<i32> = tracked_entities
             .par_iter()
@@ -2335,7 +2426,11 @@ impl EntityTracker {
                 } else {
                     *moved_slot = true;
                     let chunk_changed = old_pos.x != new_pos.x || old_pos.z != new_pos.z;
-                    tracked.update_players_from_snapshots(&all_snapshots, chunk_changed);
+                    tracked.update_players_from_snapshots(
+                        &all_snapshots,
+                        all_index.as_ref(),
+                        chunk_changed,
+                    );
                     if section_changed {
                         tracked.last_section_pos.store(new_pos);
                     }
@@ -2350,12 +2445,17 @@ impl EntityTracker {
                 .copied()
                 .filter(|snap| moved_player_ids.contains(&snap.entity_id))
                 .collect();
+            let moved_index = SnapshotIndex::build(&moved_snapshots);
             tracked_entities
                 .par_iter()
                 .zip(entity_moved.par_iter())
                 .for_each(|(tracked, &moved)| {
                     if !moved {
-                        tracked.update_players_from_snapshots(&moved_snapshots, false);
+                        tracked.update_players_from_snapshots(
+                            &moved_snapshots,
+                            moved_index.as_ref(),
+                            false,
+                        );
                     }
                 });
         }

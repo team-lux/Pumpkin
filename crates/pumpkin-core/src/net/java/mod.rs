@@ -693,7 +693,7 @@ impl JavaClient {
                         self.last_packet_time.store(Instant::now());
                     }
                     for packet in std::mem::take(&mut buffered) {
-                        player.inbound_packets.push((packet, server.perf_profiler.packet_timestamp()));
+                        player.enqueue_java_packet(server, packet);
                     }
                 }
                 () = self.close_token.cancelled() => break None,
@@ -731,7 +731,7 @@ impl JavaClient {
                         }
                         buffered.push(packet);
                     } else {
-                        player.inbound_packets.push((packet, server.perf_profiler.packet_timestamp()));
+                        player.enqueue_java_packet(server, packet);
                     }
                 }
             }
@@ -1607,44 +1607,56 @@ impl JavaClient {
         self.close_token.is_cancelled()
     }
 
-    #[expect(clippy::too_many_lines)]
-    pub fn handle_play_packet(
+    pub(crate) fn prepare_play_packet(
         &self,
         player: &Arc<Player>,
         server: &Arc<Server>,
-        packet: &RawPacket,
-        queued: Option<Instant>,
-    ) -> Result<(), Box<dyn PumpkinError>> {
-        // Classify after translation, but exclude translation and plugin time from queue wait.
-        let timing = queued.map(|start| (start, Instant::now()));
-        let version = CURRENT_MC_VERSION;
-
-        let event_payload;
-        let (packet_id, mut payload) = if server
+        mut packet: RawPacket,
+    ) -> Option<RawPacket> {
+        if server
             .plugin_manager
-            .has_handlers::<crate::plugin::server::packet::PacketReceivedEvent>(
-        ) {
+            .has_handlers::<crate::plugin::server::packet::PacketReceivedEvent>()
+        {
             let mut event = crate::plugin::server::packet::PacketReceivedEvent::new(
                 player.clone(),
                 packet.id,
-                packet.payload.clone(),
+                packet.payload,
             );
             event = server.plugin_manager.fire_blocking(server, event);
             if event.cancelled {
-                if event.packet_id == SClickSlot::to_id(version) {
-                    if let Ok(click) = SClickSlot::read(&mut &event.payload[..], &version) {
+                if event.packet_id == SClickSlot::to_id(CURRENT_MC_VERSION) {
+                    if let Ok(click) =
+                        SClickSlot::read(&mut &event.payload[..], &CURRENT_MC_VERSION)
+                    {
                         player.cancelled_click(click, true);
                     } else {
                         player.correct_plugin_prediction();
                     }
                 }
-                return Ok(());
+                return None;
             }
-            event_payload = event.payload;
-            (event.packet_id, &event_payload[..])
-        } else {
-            (packet.id, &packet.payload[..])
-        };
+            packet.id = event.packet_id;
+            packet.payload = event.payload;
+        }
+        Some(packet)
+    }
+
+    pub(crate) fn needs_tick_preparation(&self, packet: &RawPacket) -> bool {
+        packet.id == SChatCommand::to_id(CURRENT_MC_VERSION)
+            || packet.id == SChatCommandSigned::to_id(CURRENT_MC_VERSION)
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub(crate) fn handle_play_packet(
+        &self,
+        player: &Arc<Player>,
+        server: &Arc<Server>,
+        packet: &RawPacket,
+        timing: Option<(Instant, Instant)>,
+    ) -> Result<(), Box<dyn PumpkinError>> {
+        let version = CURRENT_MC_VERSION;
+        let packet_id = packet.id;
+        let mut payload = &packet.payload[..];
 
         match packet_id {
             id if id == SConfirmTeleport::to_id(version) => {

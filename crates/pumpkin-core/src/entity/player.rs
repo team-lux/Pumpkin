@@ -886,6 +886,9 @@ pub struct Player {
     pub post_effects: std::sync::Mutex<Vec<String>>,
     /// Inbound packets waiting to be processed during player tick.
     pub inbound_packets: SegQueue<(RawPacket, Option<Instant>)>,
+    pub(crate) packet_ready: AtomicBool,
+    packet_usage: AtomicCell<(i32, u8)>,
+    deferred_command: Mutex<Option<RawPacket>>,
     shoulders: Mutex<shoulders::Shoulders>,
 }
 
@@ -1249,6 +1252,9 @@ impl Player {
             spawn_extra_particles_on_fall: AtomicBool::new(false),
             post_effects: std::sync::Mutex::new(Vec::new()),
             inbound_packets: SegQueue::new(),
+            packet_ready: AtomicBool::new(false),
+            packet_usage: AtomicCell::new((0, 0)),
+            deferred_command: Mutex::new(None),
         }
     }
 
@@ -3630,9 +3636,23 @@ impl Player {
         }
     }
 
-    pub fn process_inbound_packets(self: &Arc<Self>) {
-        const MAX_PACKETS_PER_TICK: usize = 64;
+    const MAX_PACKETS_PER_TICK: u8 = 64;
 
+    pub(crate) fn enqueue_java_packet(self: &Arc<Self>, server: &Server, packet: RawPacket) {
+        self.inbound_packets
+            .push((packet, server.perf_profiler.packet_timestamp()));
+        if server.advanced_config.networking.java.inter_tick_packets
+            && self.packet_usage.load()
+                != (
+                    server.tick_count.load(Ordering::Relaxed),
+                    Self::MAX_PACKETS_PER_TICK,
+                )
+        {
+            server.packet_wakeup.notify(self);
+        }
+    }
+
+    pub fn process_inbound_packets(self: &Arc<Self>) {
         // Both callers run this after the world's block-update flush. Acknowledge the previous
         // tick's predictions here so Java clients receive the authoritative block states before
         // resolving those predictions. Sending the ACK from the packet loop would make doors and
@@ -3641,10 +3661,22 @@ impl Player {
         if let ClientPlatform::Java(client) = self.client.as_ref() {
             self.send_block_change_ack(client);
         }
+        self.drain_inbound_packets(None);
+    }
 
-        if self.inbound_packets.is_empty() {
+    pub(crate) fn drain_inbound_packets(self: &Arc<Self>, deadline: Option<Instant>) {
+        let mut deferred = self
+            .deferred_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deadline.is_some() && deferred.is_some() {
             return;
         }
+        if deferred.is_none() && self.inbound_packets.is_empty() {
+            return;
+        }
+        let mut prepared = deferred.take();
+        drop(deferred);
 
         if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             return;
@@ -3652,21 +3684,58 @@ impl Player {
         let Some(player_arc) = self.world().get_online_player_by_uuid(self.gameprofile.id) else {
             return;
         };
+        if !Arc::ptr_eq(self, &player_arc) {
+            return;
+        }
         let Some(server_arc) = self.world().server.upgrade() else {
             return;
         };
 
-        let mut count = 0;
-
-        while let Some((mut packet, queued)) = self.inbound_packets.pop() {
-            if self.client.closed() {
+        let tick = server_arc.tick_count.load(Ordering::Relaxed);
+        let (last_tick, used) = self.packet_usage.load();
+        let mut count = if last_tick == tick { used } else { 0 };
+        let limit = if deadline.is_some() {
+            (count + 8).min(Self::MAX_PACKETS_PER_TICK)
+        } else {
+            Self::MAX_PACKETS_PER_TICK
+        };
+        while count < limit {
+            if self.client.closed() || deadline.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
+            let already_prepared = prepared.is_some();
+            let Some((mut packet, queued)) = prepared
+                .take()
+                .map(|packet| (packet, None))
+                .or_else(|| self.inbound_packets.pop())
+            else {
+                break;
+            };
+            count += 1;
 
             match self.client.as_ref() {
                 ClientPlatform::Java(client) => {
+                    let timing = queued.map(|start| (start, Instant::now()));
+                    if !already_prepared {
+                        let Some(translated) =
+                            client.prepare_play_packet(&player_arc, &server_arc, packet)
+                        else {
+                            continue;
+                        };
+                        packet = translated;
+                        // Commands need the world's POI scan. Hold the FIFO at this
+                        // translated packet so neither plugin hooks nor translation run twice.
+                        if deadline.is_some() && client.needs_tick_preparation(&packet) {
+                            *self
+                                .deferred_command
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(packet);
+                            self.packet_usage.store((tick, count - 1));
+                            return;
+                        }
+                    }
                     if let Err(e) =
-                        client.handle_play_packet(&player_arc, &server_arc, &packet, queued)
+                        client.handle_play_packet(&player_arc, &server_arc, &packet, timing)
                     {
                         if e.is_kick() {
                             if let Some(kick_reason) = e.client_kick_reason() {
@@ -3717,11 +3786,14 @@ impl Player {
 
                 ClientPlatform::SimulatedPlayer(_) => {}
             }
-
-            count += 1;
-            if count >= MAX_PACKETS_PER_TICK {
-                break;
-            }
+        }
+        self.packet_usage.store((tick, count));
+        if deadline.is_some()
+            && count < Self::MAX_PACKETS_PER_TICK
+            && !self.client.closed()
+            && !self.inbound_packets.is_empty()
+        {
+            server_arc.packet_wakeup.notify(self);
         }
     }
 

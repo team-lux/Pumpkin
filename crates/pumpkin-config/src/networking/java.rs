@@ -10,6 +10,9 @@ use toml_spanner::{Context, Failed, FromToml, Item};
 #[serde(default)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct JavaConfig {
+    /// Process queued Java play packets while the simulation waits for its next tick.
+    #[toml(default = Self::default().inter_tick_packets)]
+    pub inter_tick_packets: bool,
     /// Whether Java Edition Clients are Accepted.
     #[toml(default = Self::default().enabled)]
     pub enabled: bool,
@@ -70,6 +73,7 @@ impl Default for JavaConfig {
         let view_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
         let simulation_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
         Self {
+            inter_tick_packets: false,
             enabled: true,
             address,
             encryption: true,

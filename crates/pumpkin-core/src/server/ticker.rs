@@ -1,11 +1,12 @@
 use crate::{
+    entity::player::Player,
     plugin::server::{
         server_tick_end::ServerTickEndEvent, server_tick_start::ServerTickStartEvent,
     },
     server::Server,
 };
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -41,6 +42,37 @@ impl TickSchedule {
 
 pub struct Ticker;
 
+pub(crate) struct PacketWakeup {
+    thread: OnceLock<std::thread::Thread>,
+    ready: crossbeam::queue::ArrayQueue<Weak<Player>>,
+}
+
+impl Default for PacketWakeup {
+    fn default() -> Self {
+        Self {
+            thread: OnceLock::new(),
+            ready: crossbeam::queue::ArrayQueue::new(4096),
+        }
+    }
+}
+
+impl PacketWakeup {
+    pub(crate) fn notify(&self, player: &Arc<Player>) {
+        let Some(thread) = self.thread.get() else {
+            return;
+        };
+        if player.packet_ready.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Only the hint can be dropped. The tick still drains the connection's FIFO.
+        if self.ready.push(Arc::downgrade(player)).is_err() {
+            player.packet_ready.store(false, Ordering::Release);
+            return;
+        }
+        thread.unpark();
+    }
+}
+
 impl Ticker {
     pub(crate) fn spawn(server: Arc<Server>) -> std::io::Result<()> {
         // Register before spawning so shutdown cannot miss the last tick.
@@ -59,6 +91,13 @@ impl Ticker {
         // Single monotonic base, the schedule is plain nanosecond arithmetic.
         let base = Instant::now();
         let mut schedule = TickSchedule::new();
+        let mut packet_work_nanos = 0;
+        if server.advanced_config.networking.java.inter_tick_packets {
+            server
+                .packet_wakeup
+                .thread
+                .get_or_init(std::thread::current);
+        }
         server.game_test_driver.set_ticker_running(true);
 
         let park_thread = std::thread::current();
@@ -132,13 +171,14 @@ impl Ticker {
                 );
             }
 
-            server.update_tick_times(tick_duration_nanos);
+            // Charge packet work since the previous tick, but never the parked time.
+            server.update_tick_times(tick_duration_nanos + packet_work_nanos);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;
             }
 
-            wait_until_next_tick(server, base, schedule.next_tick_nanos);
+            packet_work_nanos = wait_until_next_tick(server, base, schedule.next_tick_nanos);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;
@@ -197,23 +237,32 @@ const fn apply_overload_skip(
     (schedule, None)
 }
 
-/// Vanilla `waitUntilNextTick` / `LockSupport.parkNanos`.
-///
-/// Vanilla drains its server-thread queue here (`pollTask`). there is no such queue:
-/// that work runs on the runtime and keeps going while this thread parks.
-fn wait_until_next_tick(server: &Server, base: Instant, next_tick_nanos: i64) {
-    loop {
-        if server.stop_token.is_cancelled() {
-            return;
+fn wait_until_next_tick(server: &Server, base: Instant, next_tick_nanos: i64) -> i64 {
+    let deadline = base + Duration::from_nanos(next_tick_nanos as u64);
+    let mut work = Duration::ZERO;
+    while !server.stop_token.is_cancelled() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
-
-        let remaining = next_tick_nanos - elapsed_nanos(base);
-        if remaining <= 0 {
-            return;
+        if server.packet_wakeup.ready.is_empty() {
+            std::thread::park_timeout(deadline - now);
+            continue;
         }
-
-        std::thread::park_timeout(Duration::from_nanos(remaining as u64));
+        server.simulation_pool.install(|| {
+            while !server.stop_token.is_cancelled() && Instant::now() < deadline {
+                let Some(entry) = server.packet_wakeup.ready.pop() else {
+                    break;
+                };
+                if let Some(player) = entry.upgrade() {
+                    player.packet_ready.swap(false, Ordering::AcqRel);
+                    player.drain_inbound_packets(Some(deadline));
+                }
+            }
+        });
+        work += now.elapsed();
     }
+    work.as_nanos() as i64
 }
 
 fn elapsed_nanos(base: Instant) -> i64 {

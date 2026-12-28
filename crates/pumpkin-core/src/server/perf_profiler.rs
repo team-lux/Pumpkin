@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a `/perf` profiling run lasts unless it is stopped early.
@@ -8,6 +9,7 @@ struct PerfSession {
     started_at: Instant,
     started_tick: i32,
     generation: u64,
+    attack_wait_ms: [u64; 1001],
 }
 
 /// Measurements collected by a completed `/perf` profiling run.
@@ -52,9 +54,27 @@ struct PerfState {
 #[derive(Default)]
 pub struct PerfProfiler {
     state: Mutex<PerfState>,
+    recording: AtomicBool,
 }
 
 impl PerfProfiler {
+    pub(crate) fn packet_timestamp(&self) -> Option<Instant> {
+        self.recording.load(Ordering::Relaxed).then(Instant::now)
+    }
+
+    pub(crate) fn record_attack_wait(&self, queued: Instant, dequeued: Instant) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = &mut state.session
+            && queued >= session.started_at
+        {
+            let ms = dequeued.duration_since(queued).as_millis().min(1000);
+            session.attack_wait_ms[ms as usize] += 1;
+        }
+    }
+
     /// Starts a profiling run, returning its generation token.
     pub fn start(&self, current_tick: i32) -> Result<u64, StartPerfError> {
         let mut state = self
@@ -72,7 +92,9 @@ impl PerfProfiler {
             started_at: Instant::now(),
             started_tick: current_tick,
             generation,
+            attack_wait_ms: [0; 1001],
         });
+        self.recording.store(true, Ordering::Relaxed);
 
         Ok(generation)
     }
@@ -85,6 +107,8 @@ impl PerfProfiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let session = state.session.take().ok_or(StopPerfError::NotRunning)?;
+        self.recording.store(false, Ordering::Relaxed);
+        drop(state);
         Ok(Self::finish(&session, current_tick))
     }
 
@@ -107,6 +131,8 @@ impl PerfProfiler {
             .is_some_and(|session| session.generation == generation)
         {
             let session = state.session.take()?;
+            self.recording.store(false, Ordering::Relaxed);
+            drop(state);
             return Some(Self::finish(&session, current_tick));
         }
 
@@ -114,8 +140,32 @@ impl PerfProfiler {
     }
 
     fn finish(session: &PerfSession, current_tick: i32) -> PerfProfileResult {
+        let duration = session.started_at.elapsed();
+        let samples = session.attack_wait_ms.iter().sum::<u64>();
+        if samples > 0 {
+            let percentile = |p: u64| {
+                let rank = (samples * p).div_ceil(100);
+                let mut cumulative = 0;
+                session
+                    .attack_wait_ms
+                    .iter()
+                    .position(|count| {
+                        cumulative += count;
+                        cumulative >= rank
+                    })
+                    .unwrap_or(1000)
+            };
+            tracing::info!(
+                samples,
+                p50_ms = percentile(50),
+                p95_ms = percentile(95),
+                p99_ms = percentile(99),
+                at_least_1s = session.attack_wait_ms[1000],
+                "Java attack packet queue wait (whole ms, capped at 1000)"
+            );
+        }
         PerfProfileResult {
-            duration: session.started_at.elapsed(),
+            duration,
             ticks: current_tick
                 .wrapping_sub(session.started_tick)
                 .unsigned_abs(),

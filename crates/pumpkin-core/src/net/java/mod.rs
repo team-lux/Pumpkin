@@ -13,10 +13,10 @@ use futures::{StreamExt, stream};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::translation;
 use pumpkin_protocol::java::server::play::{
-    SAttack, SBlockEntityTagQuery, SBundleItemSelected, SChangeDifficulty, SChangeGameMode,
-    SChatAck, SChatCommand, SChatCommandSigned, SChatMessage, SChunkBatch, SClickSlot,
-    SClientCommand, SClientInformationPlay, SClientTickEnd, SCloseContainer, SCommandSuggestion,
-    SConfigurationAcknowledged, SConfirmTeleport, SContainerButtonClick,
+    ActionType, SAttack, SBlockEntityTagQuery, SBundleItemSelected, SChangeDifficulty,
+    SChangeGameMode, SChatAck, SChatCommand, SChatCommandSigned, SChatMessage, SChunkBatch,
+    SClickSlot, SClientCommand, SClientInformationPlay, SClientTickEnd, SCloseContainer,
+    SCommandSuggestion, SConfigurationAcknowledged, SConfirmTeleport, SContainerButtonClick,
     SContainerSlotStateChanged, SCookieResponse as SPCookieResponse, SCustomPayload,
     SDebugSampleSubscription, SDebugSubscriptionRequest, SEditBook, SEntityTagQuery, SInteract,
     SJigsawGenerate, SLockDifficulty, SMoveVehicle, SPaddleBoat, SPickItemFromBlock, SPlaceRecipe,
@@ -693,7 +693,7 @@ impl JavaClient {
                         self.last_packet_time.store(Instant::now());
                     }
                     for packet in std::mem::take(&mut buffered) {
-                        player.inbound_packets.push(packet);
+                        player.inbound_packets.push((packet, server.perf_profiler.packet_timestamp()));
                     }
                 }
                 () = self.close_token.cancelled() => break None,
@@ -731,7 +731,7 @@ impl JavaClient {
                         }
                         buffered.push(packet);
                     } else {
-                        player.inbound_packets.push(packet);
+                        player.inbound_packets.push((packet, server.perf_profiler.packet_timestamp()));
                     }
                 }
             }
@@ -1613,8 +1613,10 @@ impl JavaClient {
         player: &Arc<Player>,
         server: &Arc<Server>,
         packet: &RawPacket,
+        queued: Option<Instant>,
     ) -> Result<(), Box<dyn PumpkinError>> {
-        // The multiversion plugin has converted older clients' packets to 26.3 by now.
+        // Classify after translation, but exclude translation and plugin time from queue wait.
+        let timing = queued.map(|start| (start, Instant::now()));
         let version = CURRENT_MC_VERSION;
 
         let event_payload;
@@ -1756,7 +1758,16 @@ impl JavaClient {
                 self.handle_paddle_boat(player, &SPaddleBoat::read(&mut payload, &version)?);
             }
             id if id == SInteract::to_id(version) => {
-                self.handle_interact(player, &SInteract::read(&mut payload, &version)?, server);
+                let interact = SInteract::read(&mut payload, &version)?;
+                if let Some((start, end)) = timing
+                    && matches!(
+                        ActionType::try_from(interact.r#type.0),
+                        Ok(ActionType::Attack)
+                    )
+                {
+                    server.perf_profiler.record_attack_wait(start, end);
+                }
+                self.handle_interact(player, &interact, server);
             }
             id if id == SBundleItemSelected::to_id(version) => {
                 self.handle_bundle_item_selected(
@@ -1765,7 +1776,11 @@ impl JavaClient {
                 );
             }
             id if id == SAttack::to_id(version) => {
-                self.handle_attack(player, &SAttack::read(&mut payload, &version)?, server);
+                let attack = SAttack::read(&mut payload, &version)?;
+                if let Some((start, end)) = timing {
+                    server.perf_profiler.record_attack_wait(start, end);
+                }
+                self.handle_attack(player, &attack, server);
             }
             id if id == STeleportToEntity::to_id(version) => {
                 self.handle_teleport_to_entity(

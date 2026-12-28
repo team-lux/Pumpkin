@@ -885,7 +885,7 @@ pub struct Player {
     pub spawn_extra_particles_on_fall: AtomicBool,
     pub post_effects: std::sync::Mutex<Vec<String>>,
     /// Inbound packets waiting to be processed during player tick.
-    pub inbound_packets: SegQueue<RawPacket>,
+    pub inbound_packets: SegQueue<(RawPacket, Option<Instant>)>,
     shoulders: Mutex<shoulders::Shoulders>,
 }
 
@@ -3658,14 +3658,16 @@ impl Player {
 
         let mut count = 0;
 
-        while let Some(mut packet) = self.inbound_packets.pop() {
+        while let Some((mut packet, queued)) = self.inbound_packets.pop() {
             if self.client.closed() {
                 break;
             }
 
             match self.client.as_ref() {
                 ClientPlatform::Java(client) => {
-                    if let Err(e) = client.handle_play_packet(&player_arc, &server_arc, &packet) {
+                    if let Err(e) =
+                        client.handle_play_packet(&player_arc, &server_arc, &packet, queued)
+                    {
                         if e.is_kick() {
                             if let Some(kick_reason) = e.client_kick_reason() {
                                 client.try_kick(&TextComponent::text(kick_reason));

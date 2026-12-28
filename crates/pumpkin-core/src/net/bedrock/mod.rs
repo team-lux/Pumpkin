@@ -1775,7 +1775,7 @@ impl BedrockClient {
 
     pub async fn progress_player_packets(self: &Arc<Self>, player: &Arc<Player>) {
         while let Some(packet) = self.get_packet().await {
-            player.inbound_packets.push(packet);
+            player.inbound_packets.push((packet, None));
         }
     }
 

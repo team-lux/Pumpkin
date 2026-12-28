@@ -10,6 +10,30 @@ struct PerfSession {
     started_tick: i32,
     generation: u64,
     attack_wait_ms: [u64; 1001],
+    velocity_flush_ms: [u64; 1001],
+}
+
+pub(crate) struct VelocitySample {
+    pub server: std::sync::Weak<super::Server>,
+    pub queued: Instant,
+}
+
+impl VelocitySample {
+    pub(crate) fn flushed(self, finished: Instant) {
+        if let Some(server) = self.server.upgrade() {
+            let mut state = server
+                .perf_profiler
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = &mut state.session
+                && self.queued >= session.started_at
+            {
+                let ms = finished.duration_since(self.queued).as_millis().min(1000);
+                session.velocity_flush_ms[ms as usize] += 1;
+            }
+        }
+    }
 }
 
 /// Measurements collected by a completed `/perf` profiling run.
@@ -93,6 +117,7 @@ impl PerfProfiler {
             started_tick: current_tick,
             generation,
             attack_wait_ms: [0; 1001],
+            velocity_flush_ms: [0; 1001],
         });
         self.recording.store(true, Ordering::Relaxed);
 
@@ -141,28 +166,33 @@ impl PerfProfiler {
 
     fn finish(session: &PerfSession, current_tick: i32) -> PerfProfileResult {
         let duration = session.started_at.elapsed();
-        let samples = session.attack_wait_ms.iter().sum::<u64>();
-        if samples > 0 {
-            let percentile = |p: u64| {
-                let rank = (samples * p).div_ceil(100);
-                let mut cumulative = 0;
-                session
-                    .attack_wait_ms
-                    .iter()
-                    .position(|count| {
-                        cumulative += count;
-                        cumulative >= rank
-                    })
-                    .unwrap_or(1000)
-            };
-            tracing::info!(
-                samples,
-                p50_ms = percentile(50),
-                p95_ms = percentile(95),
-                p99_ms = percentile(99),
-                at_least_1s = session.attack_wait_ms[1000],
-                "Java attack packet queue wait (whole ms, capped at 1000)"
-            );
+        for (metric, buckets) in [
+            ("queue_wait", &session.attack_wait_ms),
+            ("direct_velocity_flush", &session.velocity_flush_ms),
+        ] {
+            let samples = buckets.iter().sum::<u64>();
+            if samples > 0 {
+                let percentile = |p: u64| {
+                    let rank = (samples * p).div_ceil(100);
+                    let mut cumulative = 0;
+                    buckets
+                        .iter()
+                        .position(|count| {
+                            cumulative += count;
+                            cumulative >= rank
+                        })
+                        .unwrap_or(1000)
+                };
+                tracing::info!(
+                    metric,
+                    samples,
+                    p50_ms = percentile(50),
+                    p95_ms = percentile(95),
+                    p99_ms = percentile(99),
+                    at_least_1s = buckets[1000],
+                    "Java attack latency (whole ms, capped at 1000)"
+                );
+            }
         }
         PerfProfileResult {
             duration,

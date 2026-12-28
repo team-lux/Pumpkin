@@ -1961,8 +1961,12 @@ impl Player {
         true
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn attack(&self, victim: &Arc<dyn EntityBase>) {
+        self.attack_from_packet(victim, None);
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub(crate) fn attack_from_packet(&self, victim: &Arc<dyn EntityBase>, queued: Option<Instant>) {
         let world = self.world();
         let Some(server) = world.server.upgrade() else {
             return;
@@ -2150,7 +2154,11 @@ impl Player {
             }
         }
 
-        combat::sync_hit_player_velocity(victim.as_ref(), old_movement);
+        let sample = queued.map(|queued| crate::server::perf_profiler::VelocitySample {
+            server: Arc::downgrade(&server),
+            queued,
+        });
+        combat::sync_hit_player_velocity(victim.as_ref(), old_movement, sample);
 
         if attack_properties.sweeping {
             combat::sweep_attack(

@@ -270,7 +270,11 @@ pub fn cause_extra_knockback(
 
 /// End of vanilla `Player.causeExtraKnockback`: the player moving the victim, itself or its
 /// rider, gets the knockback, and the server keeps the old movement.
-pub fn sync_hit_player_velocity(victim: &dyn EntityBase, old_movement: Vector3<f64>) {
+pub(crate) fn sync_hit_player_velocity(
+    victim: &dyn EntityBase,
+    old_movement: Vector3<f64>,
+    sample: Option<crate::server::perf_profiler::VelocitySample>,
+) {
     let controller = victim.get_controlling_passenger();
     let controller = controller.as_deref().unwrap_or(victim);
     let Some(player) = controller.get_player() else {
@@ -289,7 +293,15 @@ pub fn sync_hit_player_velocity(victim: &dyn EntityBase, old_movement: Vector3<f
         if event_velocity != old_movement {
             entity.velocity.store(event_velocity);
         }
-        direct_player.send_own_velocity(entity.velocity.load());
+        let velocity = entity.velocity.load();
+        if let (Some(sample), Some(client)) = (sample, direct_player.client.java()) {
+            let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
+            if let Ok(data) = client.serialize_packet(&packet) {
+                client.enqueue_with_sample(data, Some(sample));
+            }
+        } else {
+            direct_player.send_own_velocity(velocity);
+        }
     } else {
         let velocity = entity.velocity.load();
         let je_packet = CEntityVelocity::new(entity.entity_id.into(), velocity);

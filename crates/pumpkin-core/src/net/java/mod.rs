@@ -1152,15 +1152,26 @@ impl JavaClient {
     /// `PacketSentEvent` cancel happens later, on the writer; see
     /// [`Self::try_enqueue_packet_data_tracked`] to learn about it.
     pub fn try_enqueue_packet_data(&self, packet_data: Bytes) -> bool {
+        self.enqueue_with_sample(packet_data, None)
+    }
+
+    pub(crate) fn enqueue_with_sample(
+        &self,
+        packet_data: Bytes,
+        sample: Option<crate::server::perf_profiler::VelocitySample>,
+    ) -> bool {
         let Some((packet_data, packet_len, transform)) =
             self.reserve_pending_bytes(packet_data, true)
         else {
             return false;
         };
-        self.queue_outgoing(
-            OutgoingPacket::normal(packet_data).with_transform(transform),
-            packet_len,
-        )
+        let mut packet = OutgoingPacket::normal(packet_data).with_transform(transform);
+        if let Some(sample) = sample
+            && let OutgoingPacket::Data { completion, .. } = &mut packet
+        {
+            *completion = Some(outgoing::Completion::Velocity(Box::new(sample)));
+        }
+        self.queue_outgoing(packet, packet_len)
     }
 
     /// Queues the start and returns a prerequisite for the rest of the batch.
@@ -1774,6 +1785,7 @@ impl JavaClient {
             }
             id if id == SInteract::to_id(version) => {
                 let interact = SInteract::read(&mut payload, &version)?;
+                let mut queued = None;
                 if let Some((start, end)) = timing
                     && matches!(
                         ActionType::try_from(interact.r#type.0),
@@ -1781,8 +1793,9 @@ impl JavaClient {
                     )
                 {
                     server.perf_profiler.record_attack_wait(start, end);
+                    queued = Some(start);
                 }
-                self.handle_interact(player, &interact, server);
+                self.handle_interact(player, &interact, server, queued);
             }
             id if id == SBundleItemSelected::to_id(version) => {
                 self.handle_bundle_item_selected(
@@ -1795,7 +1808,7 @@ impl JavaClient {
                 if let Some((start, end)) = timing {
                     server.perf_profiler.record_attack_wait(start, end);
                 }
-                self.handle_attack(player, &attack, server);
+                self.handle_attack(player, &attack, server, timing.map(|(start, _)| start));
             }
             id if id == STeleportToEntity::to_id(version) => {
                 self.handle_teleport_to_entity(

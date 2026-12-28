@@ -74,6 +74,8 @@ pub enum Completion {
     /// After the TCP flush. Disconnect: `close()` follows, so the flush must be done.
     /// Flushes also while suspended, else a kick awaited inside the tick waits on its own barrier.
     Flushed(oneshot::Sender<bool>),
+    /// Passive: never request a flush or break a batch for profiling.
+    Velocity(Box<crate::server::perf_profiler::VelocitySample>),
 }
 
 /// What a [`Transform`] decided for its packet.
@@ -312,12 +314,13 @@ pub async fn wait_for_write(
 }
 
 /// Written: `Framed` releases now, `Flushed` waits for the TCP flush.
-fn complete(completion: Option<Completion>, on_flush: &mut Vec<oneshot::Sender<bool>>) {
+fn complete(completion: Option<Completion>, state: &mut FlushState) {
     match completion {
         Some(Completion::Framed(completion)) => {
             let _ = completion.send(true);
         }
-        Some(Completion::Flushed(completion)) => on_flush.push(completion),
+        Some(Completion::Flushed(completion)) => state.on_flush.push(completion),
+        Some(Completion::Velocity(sample)) => state.velocity_samples.push(*sample),
         None => {}
     }
 }
@@ -602,6 +605,7 @@ struct FlushState {
     last_tcp_flush: Instant,
     /// `Completion::Flushed` of written frames. Sent after the next successful flush.
     on_flush: Vec<oneshot::Sender<bool>>,
+    velocity_samples: Vec<crate::server::perf_profiler::VelocitySample>,
 }
 
 impl FlushState {
@@ -610,6 +614,7 @@ impl FlushState {
             unflushed: false,
             last_tcp_flush: Instant::now(),
             on_flush: Vec::new(),
+            velocity_samples: Vec::new(),
         }
     }
 
@@ -627,6 +632,12 @@ impl FlushState {
             }
             self.unflushed = false;
             self.last_tcp_flush = Instant::now();
+            if !self.velocity_samples.is_empty() {
+                let finished = std::time::Instant::now();
+                for sample in self.velocity_samples.drain(..) {
+                    sample.flushed(finished);
+                }
+            }
             for completion in self.on_flush.drain(..) {
                 let _ = completion.send(true);
             }
@@ -795,7 +806,7 @@ async fn write_ready_frames<W: AsyncWrite + Unpin + Send + 'static>(
         // The frame is in the `BufWriter`
         state.unflushed = true;
         for mut packet in returned_batch {
-            complete(packet.completion.take(), &mut state.on_flush);
+            complete(packet.completion.take(), state);
         }
     }
 

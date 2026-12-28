@@ -157,9 +157,9 @@ mod tests {
         peer_write.write_all(&[12, 13, 2, 2, 20]).await?;
 
         for (id, payload) in [(1, &[10, 11, 12, 13][..]), (2, &[20])] {
-            let (packet, _) = timeout(deadline, async {
+            let packet = timeout(deadline, async {
                 loop {
-                    if let Some(packet) = player.inbound_packets.pop() {
+                    if let Some((packet, _, _)) = player.inbound_packets.pop() {
                         break packet;
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;

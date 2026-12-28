@@ -285,7 +285,7 @@ impl SpearItem {
             }
             // Vanilla syncs after the first knockback, so a hit player's own client
             // doesn't get the enchantment knockback.
-            combat::sync_hit_player_velocity(target.as_ref(), old_movement);
+            combat::sync_hit_player_velocity(target.as_ref(), old_movement, None);
             let knockback = combat::get_attack_knockback(&player.living_entity, stack);
             if config.knockback && knockback > 0.0 {
                 combat::handle_knockback(

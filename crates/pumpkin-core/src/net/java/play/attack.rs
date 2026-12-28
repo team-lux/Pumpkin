@@ -3,7 +3,13 @@ use super::*;
 use crate::net::java::play::use_item::remove_hand_on_interaction;
 
 impl JavaClient {
-    pub fn handle_attack(&self, player: &Arc<Player>, attack: &SAttack, server: &Arc<Server>) {
+    pub fn handle_attack(
+        &self,
+        player: &Arc<Player>,
+        attack: &SAttack,
+        server: &Arc<Server>,
+        queued: Option<std::time::Instant>,
+    ) {
         if !player.has_client_loaded() || player.gamemode.load() == GameMode::Spectator {
             return;
         }
@@ -75,7 +81,7 @@ impl JavaClient {
                 return;
             }
         }
-        player.attack(&target);
+        player.attack_from_packet(&target, queued);
     }
 }
 

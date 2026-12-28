@@ -28,6 +28,14 @@ use crate::{
 
 use crate::net::ClientPlatform;
 
+pub(super) fn death_name(entity: &dyn EntityBase) -> pumpkin_util::text::TextComponent {
+    if entity.get_player().is_some() {
+        entity.get_name()
+    } else {
+        entity.get_display_name()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttackProperties {
     pub full_strength: bool,
@@ -262,7 +270,11 @@ pub fn cause_extra_knockback(
 
 /// End of vanilla `Player.causeExtraKnockback`: the player moving the victim, itself or its
 /// rider, gets the knockback, and the server keeps the old movement.
-pub fn sync_hit_player_velocity(victim: &dyn EntityBase, old_movement: Vector3<f64>) {
+pub(crate) fn sync_hit_player_velocity(
+    victim: &dyn EntityBase,
+    old_movement: Vector3<f64>,
+    sample: Option<crate::server::perf_profiler::VelocitySample>,
+) {
     let controller = victim.get_controlling_passenger();
     let controller = controller.as_deref().unwrap_or(victim);
     let Some(player) = controller.get_player() else {
@@ -281,7 +293,15 @@ pub fn sync_hit_player_velocity(victim: &dyn EntityBase, old_movement: Vector3<f
         if event_velocity != old_movement {
             entity.velocity.store(event_velocity);
         }
-        direct_player.send_own_velocity(entity.velocity.load());
+        let velocity = entity.velocity.load();
+        if let (Some(sample), Some(client)) = (sample, direct_player.client.java()) {
+            let packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
+            if let Ok(data) = client.serialize_packet(&packet) {
+                client.enqueue_with_sample(data, Some(sample));
+            }
+        } else {
+            direct_player.send_own_velocity(velocity);
+        }
     } else {
         let velocity = entity.velocity.load();
         let je_packet = CEntityVelocity::new(entity.entity_id.into(), velocity);
@@ -562,7 +582,7 @@ impl CombatTracker {
 
         let attacker = cause.or(source);
         let attacker_id = attacker.map(|e| e.get_entity().entity_id);
-        let attacker_name = attacker.map(super::EntityBase::get_display_name);
+        let attacker_name = attacker.map(death_name);
         let attacker_is_living = attacker.is_some_and(|e| e.get_living_entity().is_some());
         let attacker_is_player = attacker.is_some_and(|e| {
             e.get_entity().entity_type == &pumpkin_data::entity::EntityType::PLAYER

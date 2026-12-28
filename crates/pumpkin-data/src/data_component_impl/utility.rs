@@ -674,8 +674,8 @@ impl BundleContentsImpl {
         let mut items = Vec::new();
         if let NbtTag::List(l) = tag {
             for item_tag in l {
-                if let NbtTag::Compound(c) = item_tag
-                    && let Some(stack) = crate::item_stack::ItemStack::read_item_stack(c)
+                if let Some(stack) =
+                    crate::item_stack::ItemStack::read_item_stack_template(item_tag)
                 {
                     items.push(stack);
                 }

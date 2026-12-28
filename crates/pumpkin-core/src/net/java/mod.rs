@@ -13,10 +13,10 @@ use futures::{StreamExt, stream};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::translation;
 use pumpkin_protocol::java::server::play::{
-    SAttack, SBlockEntityTagQuery, SBundleItemSelected, SChangeDifficulty, SChangeGameMode,
-    SChatAck, SChatCommand, SChatCommandSigned, SChatMessage, SChunkBatch, SClickSlot,
-    SClientCommand, SClientInformationPlay, SClientTickEnd, SCloseContainer, SCommandSuggestion,
-    SConfigurationAcknowledged, SConfirmTeleport, SContainerButtonClick,
+    ActionType, SAttack, SBlockEntityTagQuery, SBundleItemSelected, SChangeDifficulty,
+    SChangeGameMode, SChatAck, SChatCommand, SChatCommandSigned, SChatMessage, SChunkBatch,
+    SClickSlot, SClientCommand, SClientInformationPlay, SClientTickEnd, SCloseContainer,
+    SCommandSuggestion, SConfigurationAcknowledged, SConfirmTeleport, SContainerButtonClick,
     SContainerSlotStateChanged, SCookieResponse as SPCookieResponse, SCustomPayload,
     SDebugSampleSubscription, SDebugSubscriptionRequest, SEditBook, SEntityTagQuery, SInteract,
     SJigsawGenerate, SLockDifficulty, SMoveVehicle, SPaddleBoat, SPickItemFromBlock, SPlaceRecipe,
@@ -695,7 +695,7 @@ impl JavaClient {
                         self.last_packet_time.store(Instant::now());
                     }
                     for packet in std::mem::take(&mut buffered) {
-                        player.inbound_packets.push(packet);
+                        player.enqueue_java_packet(server, packet);
                     }
                 }
                 () = self.close_token.cancelled() => break None,
@@ -735,7 +735,7 @@ impl JavaClient {
                         }
                         buffered.push(queued);
                     } else {
-                        player.inbound_packets.push(queued);
+                        player.enqueue_java_packet(server, queued);
                     }
                 }
             }
@@ -1156,15 +1156,26 @@ impl JavaClient {
     /// `PacketSentEvent` cancel happens later, on the writer; see
     /// [`Self::try_enqueue_packet_data_tracked`] to learn about it.
     pub fn try_enqueue_packet_data(&self, packet_data: Bytes) -> bool {
+        self.enqueue_with_sample(packet_data, None)
+    }
+
+    pub(crate) fn enqueue_with_sample(
+        &self,
+        packet_data: Bytes,
+        sample: Option<crate::server::perf_profiler::VelocitySample>,
+    ) -> bool {
         let Some((packet_data, packet_len, transform)) =
             self.reserve_pending_bytes(packet_data, true)
         else {
             return false;
         };
-        self.queue_outgoing(
-            OutgoingPacket::normal(packet_data).with_transform(transform),
-            packet_len,
-        )
+        let mut packet = OutgoingPacket::normal(packet_data).with_transform(transform);
+        if let Some(sample) = sample
+            && let OutgoingPacket::Data { completion, .. } = &mut packet
+        {
+            *completion = Some(outgoing::Completion::Velocity(Box::new(sample)));
+        }
+        self.queue_outgoing(packet, packet_len)
     }
 
     /// Queues the start and returns a prerequisite for the rest of the batch.
@@ -1611,44 +1622,61 @@ impl JavaClient {
         self.close_token.is_cancelled()
     }
 
-    #[expect(clippy::too_many_lines)]
-    pub fn handle_play_packet(
+    pub(crate) fn prepare_play_packet(
         &self,
         player: &Arc<Player>,
         server: &Arc<Server>,
-        packet: &RawPacket,
+        mut packet: RawPacket,
         ingress_us: Option<u64>,
-    ) -> Result<(), Box<dyn PumpkinError>> {
-        // The multiversion plugin has converted older clients' packets to 26.3 by now.
-        let version = CURRENT_MC_VERSION;
-
-        let event_payload;
-        let (packet_id, mut payload) = if server
+    ) -> Option<RawPacket> {
+        if server
             .plugin_manager
-            .has_handlers::<crate::plugin::server::packet::PacketReceivedEvent>(
-        ) {
+            .has_handlers::<crate::plugin::server::packet::PacketReceivedEvent>()
+        {
             let mut event = crate::plugin::server::packet::PacketReceivedEvent::new(
                 player.clone(),
                 packet.id,
-                packet.payload.clone(),
+                packet.payload,
             );
             event.ingress_us = ingress_us;
             event = server.plugin_manager.fire_blocking(server, event);
             if event.cancelled {
-                if event.packet_id == SClickSlot::to_id(version) {
-                    if let Ok(click) = SClickSlot::read(&mut &event.payload[..], &version) {
+                if event.packet_id == SClickSlot::to_id(CURRENT_MC_VERSION) {
+                    if let Ok(click) =
+                        SClickSlot::read(&mut &event.payload[..], &CURRENT_MC_VERSION)
+                    {
                         player.cancelled_click(click, true);
                     } else {
                         player.correct_plugin_prediction();
                     }
                 }
-                return Ok(());
+                return None;
             }
-            event_payload = event.payload;
-            (event.packet_id, &event_payload[..])
-        } else {
-            (packet.id, &packet.payload[..])
-        };
+            packet.id = event.packet_id;
+            packet.payload = event.payload;
+        }
+        Some(packet)
+    }
+
+    pub(crate) fn needs_tick_preparation(&self, packet: &RawPacket) -> bool {
+        packet.id == SChatCommand::to_id(CURRENT_MC_VERSION)
+            || packet.id == SChatCommandSigned::to_id(CURRENT_MC_VERSION)
+            || (packet.id == SChatMessage::to_id(CURRENT_MC_VERSION)
+                && SChatMessage::read(&mut &packet.payload[..], &CURRENT_MC_VERSION)
+                    .is_ok_and(|chat| chat.message.starts_with('/')))
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub(crate) fn handle_play_packet(
+        &self,
+        player: &Arc<Player>,
+        server: &Arc<Server>,
+        packet: &RawPacket,
+        timing: Option<(Instant, Instant)>,
+    ) -> Result<(), Box<dyn PumpkinError>> {
+        let version = CURRENT_MC_VERSION;
+        let packet_id = packet.id;
+        let mut payload = &packet.payload[..];
 
         match packet_id {
             id if id == SConfirmTeleport::to_id(version) => {
@@ -1762,7 +1790,18 @@ impl JavaClient {
                 self.handle_paddle_boat(player, &SPaddleBoat::read(&mut payload, &version)?);
             }
             id if id == SInteract::to_id(version) => {
-                self.handle_interact(player, &SInteract::read(&mut payload, &version)?, server);
+                let interact = SInteract::read(&mut payload, &version)?;
+                let mut queued = None;
+                if let Some((start, end)) = timing
+                    && matches!(
+                        ActionType::try_from(interact.r#type.0),
+                        Ok(ActionType::Attack)
+                    )
+                {
+                    server.perf_profiler.record_attack_wait(start, end);
+                    queued = Some(start);
+                }
+                self.handle_interact(player, &interact, server, queued);
             }
             id if id == SBundleItemSelected::to_id(version) => {
                 self.handle_bundle_item_selected(
@@ -1771,7 +1810,11 @@ impl JavaClient {
                 );
             }
             id if id == SAttack::to_id(version) => {
-                self.handle_attack(player, &SAttack::read(&mut payload, &version)?, server);
+                let attack = SAttack::read(&mut payload, &version)?;
+                if let Some((start, end)) = timing {
+                    server.perf_profiler.record_attack_wait(start, end);
+                }
+                self.handle_attack(player, &attack, server, timing.map(|(start, _)| start));
             }
             id if id == STeleportToEntity::to_id(version) => {
                 self.handle_teleport_to_entity(

@@ -9,6 +9,7 @@ impl JavaClient {
         player: &Arc<Player>,
         interact: &SInteract,
         server: &Arc<Server>,
+        queued: Option<std::time::Instant>,
     ) {
         if !player.has_client_loaded() {
             return;
@@ -106,7 +107,7 @@ impl JavaClient {
                                     return;
                                 }
                             }
-                            player.attack(&event.target);
+                            player.attack_from_packet(&event.target, queued);
                         }
                         ActionType::Interact | ActionType::InteractAt => {
                             if event.action == ActionType::InteractAt

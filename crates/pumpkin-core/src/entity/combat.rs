@@ -28,6 +28,14 @@ use crate::{
 
 use crate::net::ClientPlatform;
 
+pub(super) fn death_name(entity: &dyn EntityBase) -> pumpkin_util::text::TextComponent {
+    if entity.get_player().is_some() {
+        entity.get_name()
+    } else {
+        entity.get_display_name()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttackProperties {
     pub full_strength: bool,
@@ -562,7 +570,7 @@ impl CombatTracker {
 
         let attacker = cause.or(source);
         let attacker_id = attacker.map(|e| e.get_entity().entity_id);
-        let attacker_name = attacker.map(super::EntityBase::get_display_name);
+        let attacker_name = attacker.map(death_name);
         let attacker_is_living = attacker.is_some_and(|e| e.get_living_entity().is_some());
         let attacker_is_player = attacker.is_some_and(|e| {
             e.get_entity().entity_type == &pumpkin_data::entity::EntityType::PLAYER

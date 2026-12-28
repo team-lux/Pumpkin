@@ -4152,15 +4152,18 @@ impl LivingEntity {
         source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> TextComponent {
+        use super::combat::death_name;
+
         let kill_credit = dyn_self.get_living_entity().and_then(Self::get_kill_credit);
-        let kill_credit_name = kill_credit.as_ref().map(|c| c.get_display_name());
+        let kill_credit_name = kill_credit.as_deref().map(death_name);
+        let victim_name = death_name(dyn_self);
 
         if let Some(living) = dyn_self.get_living_entity() {
             let tracker = living
                 .combat_tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return tracker.get_death_message(dyn_self.get_display_name(), kill_credit_name);
+            return tracker.get_death_message(victim_name, kill_credit_name);
         }
 
         if let Some(cause) = cause
@@ -4169,23 +4172,19 @@ impl LivingEntity {
             TextComponent::translate_cross(
                 format!("death.attack.{}", damage_type.message_id),
                 format!("death.attack.{}", damage_type.message_id),
-                [dyn_self.get_display_name(), cause.get_display_name()],
+                [victim_name, death_name(cause)],
             )
-        } else if let Some(killer) = cause
-            .or(source)
-            .map(|c| c.get_display_name())
-            .or(kill_credit_name)
-        {
+        } else if let Some(killer) = cause.or(source).map(death_name).or(kill_credit_name) {
             TextComponent::translate_cross(
                 format!("death.attack.{}.player", damage_type.message_id),
                 format!("death.attack.{}.player", damage_type.message_id),
-                [dyn_self.get_display_name(), killer],
+                [victim_name, killer],
             )
         } else {
             TextComponent::translate_cross(
                 format!("death.attack.{}", damage_type.message_id),
                 format!("death.attack.{}", damage_type.message_id),
-                [dyn_self.get_display_name()],
+                [victim_name],
             )
         }
     }

@@ -7,6 +7,7 @@ use crate::{
     server::Server,
     world::World,
 };
+use pumpkin_data::data_component_impl::PotionDurationScaleImpl;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::world::WorldEvent;
 use pumpkin_data::{Block, BlockId};
@@ -342,10 +343,16 @@ impl EntityBase for SplashPotionEntity {
             return;
         }
 
-        let radius = 4.0f64;
-        let min = Vector3::new(hit_pos.x - radius, hit_pos.y - radius, hit_pos.z - radius);
-        let max = Vector3::new(hit_pos.x + radius, hit_pos.y + radius, hit_pos.z + radius);
-        let aabb = BoundingBox::new(min, max);
+        let duration_scale = stack
+            .get_data_component::<PotionDurationScaleImpl>()
+            .map_or(1.0, |scale| scale.scale);
+        let projectile = self.get_entity();
+        let impact = projectile
+            .bounding_box
+            .load()
+            .shift(hit_pos - projectile.pos.load());
+        let aabb = impact.expand(4.0, 2.0, 4.0);
+        let margin = super::compute_margin(projectile);
 
         // Gather entity and player candidates
         let mut candidates = world.get_entities_at_box(&aabb);
@@ -354,17 +361,20 @@ impl EntityBase for SplashPotionEntity {
             candidates.push(p as Arc<dyn EntityBase>);
         }
 
-        let mut affected: Vec<(Arc<dyn EntityBase>, f32)> = Vec::new();
+        let mut affected = Vec::new();
         for cand in candidates {
             if cand.get_living_entity().is_some() {
-                let pos = cand.get_entity().pos.load();
-                let dx = pos.x - hit_pos.x;
-                let dy = pos.y - hit_pos.y;
-                let dz = pos.z - hit_pos.z;
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                if dist <= radius {
-                    let scale = (1.0f32 - (dist as f32 / radius as f32)).max(0.0);
-                    affected.push((cand, scale));
+                let target = cand.get_entity().bounding_box.load().expand_all(margin);
+                let a = target.min - impact.max;
+                let b = impact.min - target.max;
+                let gap = Vector3::new(
+                    a.x.max(b.x).max(0.0),
+                    a.y.max(b.y).max(0.0),
+                    a.z.max(b.z).max(0.0),
+                );
+                let distance_squared = gap.length_squared();
+                if distance_squared < 16.0 {
+                    affected.push((cand, 1.0 - distance_squared.sqrt() / 4.0));
                 }
             }
         }
@@ -390,13 +400,13 @@ impl EntityBase for SplashPotionEntity {
 
         let owner = self.thrown.owner.get(&world);
         let effect_source: &dyn crate::entity::EntityBase = owner.as_deref().unwrap_or(self);
-        for (cand, scale) in affected {
+        for (cand, intensity) in affected {
             if let Some(living) = cand.get_living_entity() {
                 crate::item::potion::PotionContents::apply_effects_to(
                     living,
                     effects.clone(),
-                    scale,
-                    crate::item::potion::PotionApplicationSource::Normal,
+                    duration_scale,
+                    crate::item::potion::PotionApplicationSource::Splash { intensity },
                     Some(crate::entity::living::EffectSource {
                         direct: self,
                         owner: owner.as_deref(),

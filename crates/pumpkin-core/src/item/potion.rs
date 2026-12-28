@@ -13,21 +13,24 @@ use pumpkin_data::potion::Potion;
 pub struct PotionContents;
 
 /// Source context for applying potion effects (affects scaling rules).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PotionApplicationSource {
-    /// Normal application (drinking / splash)
     Normal,
+    Splash {
+        intensity: f64,
+    },
     /// `AreaEffectCloud` application (shorter durations and weaker instant potency)
     AreaEffectCloud,
     Arrow,
 }
 
 impl PotionApplicationSource {
-    const fn instant_scale(self, scale: f32) -> Option<f32> {
+    const fn instant_scale(self, scale: f32) -> Option<f64> {
         match self {
             Self::AreaEffectCloud => Some(0.5),
             Self::Arrow => None,
-            Self::Normal => Some(scale),
+            Self::Normal => Some(scale as f64),
+            Self::Splash { intensity } => Some(intensity),
         }
     }
 }
@@ -270,10 +273,20 @@ impl PotionContents {
             if !target.apply_instant_effect(
                 effect_type,
                 amplifier,
-                source.instant_scale(scale).map(f64::from),
+                source.instant_scale(scale),
                 effect_source,
             ) {
-                let dur = scaled_duration(duration, scale);
+                let dur = match source {
+                    PotionApplicationSource::Splash { intensity } if duration != -1 => {
+                        let ticks =
+                            (intensity * f64::from(duration) * f64::from(scale) + 0.5) as i32;
+                        if ticks <= 20 {
+                            continue;
+                        }
+                        ticks
+                    }
+                    _ => scaled_duration(duration, scale),
+                };
                 let eff = pumpkin_data::potion::Effect {
                     effect_type,
                     duration: dur,

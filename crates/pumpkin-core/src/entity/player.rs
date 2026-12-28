@@ -888,7 +888,7 @@ pub struct Player {
     pub inbound_packets: SegQueue<(RawPacket, Option<Instant>)>,
     pub(crate) packet_ready: AtomicBool,
     packet_usage: AtomicCell<(i32, u8)>,
-    deferred_command: Mutex<Option<RawPacket>>,
+    inbound_drain: Mutex<Option<RawPacket>>,
     shoulders: Mutex<shoulders::Shoulders>,
 }
 
@@ -1254,7 +1254,7 @@ impl Player {
             inbound_packets: SegQueue::new(),
             packet_ready: AtomicBool::new(false),
             packet_usage: AtomicCell::new((0, 0)),
-            deferred_command: Mutex::new(None),
+            inbound_drain: Mutex::new(None),
         }
     }
 
@@ -3653,30 +3653,31 @@ impl Player {
     }
 
     pub fn process_inbound_packets(self: &Arc<Self>) {
-        // Both callers run this after the world's block-update flush. Acknowledge the previous
-        // tick's predictions here so Java clients receive the authoritative block states before
-        // resolving those predictions. Sending the ACK from the packet loop would make doors and
-        // other predicted blocks briefly revert because their updates are not flushed until the
-        // next tick.
-        if let ClientPlatform::Java(client) = self.client.as_ref() {
-            self.send_block_change_ack(client);
-        }
         self.drain_inbound_packets(None);
     }
 
     pub(crate) fn drain_inbound_packets(self: &Arc<Self>, deadline: Option<Instant>) {
-        let mut deferred = self
-            .deferred_command
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A world transfer can leave the same connection in two parallel tick snapshots.
+        let mut deferred = match self.inbound_drain.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        // Only the normal tick has flushed authoritative block updates before this ACK.
+        if deadline.is_none()
+            && let ClientPlatform::Java(client) = self.client.as_ref()
+        {
+            self.send_block_change_ack(client);
+        }
         if deadline.is_some() && deferred.is_some() {
             return;
         }
-        if deferred.is_none() && self.inbound_packets.is_empty() {
+        if deferred.is_none()
+            && self.inbound_packets.is_empty()
+            && (deadline.is_some() || self.packet_usage.load().1 != Self::MAX_PACKETS_PER_TICK)
+        {
             return;
         }
-        let mut prepared = deferred.take();
-        drop(deferred);
 
         if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             return;
@@ -3703,8 +3704,8 @@ impl Player {
             if self.client.closed() || deadline.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
-            let already_prepared = prepared.is_some();
-            let Some((mut packet, queued)) = prepared
+            let already_prepared = deferred.is_some();
+            let Some((mut packet, queued)) = deferred
                 .take()
                 .map(|packet| (packet, None))
                 .or_else(|| self.inbound_packets.pop())
@@ -3726,10 +3727,7 @@ impl Player {
                         // Commands need the world's POI scan. Hold the FIFO at this
                         // translated packet so neither plugin hooks nor translation run twice.
                         if deadline.is_some() && client.needs_tick_preparation(&packet) {
-                            *self
-                                .deferred_command
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(packet);
+                            *deferred = Some(packet);
                             self.packet_usage.store((tick, count - 1));
                             return;
                         }
@@ -3788,10 +3786,18 @@ impl Player {
             }
         }
         self.packet_usage.store((tick, count));
-        if deadline.is_some()
-            && count < Self::MAX_PACKETS_PER_TICK
+        // The normal drain is followed by a budget reset before wakeups are consumed.
+        // Re-arm even an empty exhausted FIFO: arrivals until reset suppress notification.
+        let exhausted = count == Self::MAX_PACKETS_PER_TICK;
+        if server_arc
+            .advanced_config
+            .networking
+            .java
+            .inter_tick_packets
+            && self.client.java().is_some()
             && !self.client.closed()
-            && !self.inbound_packets.is_empty()
+            && ((deadline.is_none() && exhausted)
+                || (!exhausted && !self.inbound_packets.is_empty()))
         {
             server_arc.packet_wakeup.notify(self);
         }

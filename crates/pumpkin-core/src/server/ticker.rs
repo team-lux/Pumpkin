@@ -239,28 +239,37 @@ const fn apply_overload_skip(
 
 fn wait_until_next_tick(server: &Server, base: Instant, next_tick_nanos: i64) -> i64 {
     let deadline = base + Duration::from_nanos(next_tick_nanos as u64);
+    let dispatch_until = deadline - Duration::from_millis(1);
     let mut work = Duration::ZERO;
     while !server.stop_token.is_cancelled() {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        if server.packet_wakeup.ready.is_empty() {
+        if now >= dispatch_until || server.packet_wakeup.ready.is_empty() {
             std::thread::park_timeout(deadline - now);
             continue;
         }
         server.simulation_pool.install(|| {
-            while !server.stop_token.is_cancelled() && Instant::now() < deadline {
+            while !server.stop_token.is_cancelled() && Instant::now() < dispatch_until {
                 let Some(entry) = server.packet_wakeup.ready.pop() else {
                     break;
                 };
                 if let Some(player) = entry.upgrade() {
                     player.packet_ready.swap(false, Ordering::AcqRel);
-                    player.drain_inbound_packets(Some(deadline));
+                    player.drain_inbound_packets(Some(dispatch_until));
                 }
             }
         });
-        work += now.elapsed();
+        let finished = Instant::now();
+        work += finished - now;
+        if finished > deadline {
+            debug!(
+                batch_us = (finished - now).as_micros(),
+                overrun_us = (finished - deadline).as_micros(),
+                "Inter-tick packet processing exceeded tick deadline"
+            );
+        }
     }
     work.as_nanos() as i64
 }

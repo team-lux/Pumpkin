@@ -1644,6 +1644,9 @@ impl JavaClient {
     pub(crate) fn needs_tick_preparation(&self, packet: &RawPacket) -> bool {
         packet.id == SChatCommand::to_id(CURRENT_MC_VERSION)
             || packet.id == SChatCommandSigned::to_id(CURRENT_MC_VERSION)
+            || (packet.id == SChatMessage::to_id(CURRENT_MC_VERSION)
+                && SChatMessage::read(&mut &packet.payload[..], &CURRENT_MC_VERSION)
+                    .is_ok_and(|chat| chat.message.starts_with('/')))
     }
 
     #[expect(clippy::too_many_lines)]

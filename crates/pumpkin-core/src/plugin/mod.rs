@@ -2466,8 +2466,10 @@ impl PluginManager {
             let mut new_handlers = (**handlers).clone();
             let entries = new_handlers.entry(event_type).or_default();
             entries.push(handler.clone());
-            if event_type == server::packet::PacketReceivedEvent::get_name_static() {
-                // Translate incoming IDs before guards interpret them, regardless of load order.
+            if event_type == server::packet::PacketReceivedEvent::get_name_static()
+                || event_type == server::packet::PacketSentEvent::get_name_static()
+            {
+                // Translators run first inbound and last outbound, independent of load order.
                 entries.sort_by(|a, b| a.get_priority().cmp(b.get_priority()));
             }
             Arc::new(new_handlers)

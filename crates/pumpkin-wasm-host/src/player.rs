@@ -4335,6 +4335,7 @@ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
     }
 
     fn drop(&mut self, rep: Resource<pumpkin::plugin::player::JavaPlayer>) -> wasmtime::Result<()> {
+        self.sign_probes.remove(&rep.rep());
         self.drop(rep)
     }
 }
@@ -4347,16 +4348,48 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
         player: Resource<pumpkin::plugin::player::JavaPlayer>,
         packet: pumpkin::plugin::java_packets::ClientboundPacket,
     ) -> wasmtime::Result<()> {
+        use pumpkin::plugin::java_packets::ClientboundPacket;
+        let handle = player.rep();
         let player = accessor.get_res(&player)?;
 
         let client = player
             .client
             .java()
             .ok_or_else(|| wasmtime::Error::msg("Not a java player"))?;
+        // Only the check plugin's typed delimiters delimit a local collection.
+        // No delimiter can reach the socket through an individual send.
+        if matches!(packet, ClientboundPacket::CBundleDelimiter) {
+            let batch = accessor.with(|mut host| {
+                let state = host.get();
+                if state.name.as_deref() != Some("lux-checkhacks") {
+                    return None;
+                }
+                if let Some(batch) = state.sign_probes.remove(&handle) {
+                    return batch.try_into().ok();
+                }
+                state.sign_probes.insert(handle, Vec::with_capacity(5));
+                None
+            });
+            if let Some(batch) = batch {
+                client.enqueue_sign_probe(batch);
+            }
+            return Ok(());
+        }
         if let Some(bytes) = crate::generated_packets::serialize_java_packet(
             &packet,
             pumpkin_data::packet::CURRENT_MC_VERSION,
         ) {
+            if accessor.with(|mut host| {
+                let Some(batch) = host.get().sign_probes.get_mut(&handle) else {
+                    return false;
+                };
+                if batch.len() < 6 {
+                    batch.push(bytes.clone());
+                }
+                true
+            }) {
+                return Ok(());
+            }
             if let pumpkin::plugin::java_packets::ClientboundPacket::CSetPassengers(data) = &packet
                 && accessor.with(|mut host| host.get().name.as_deref() == Some("lux-style"))
             {

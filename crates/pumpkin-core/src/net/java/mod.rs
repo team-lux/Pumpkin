@@ -1007,6 +1007,86 @@ impl JavaClient {
         }))
     }
 
+    /// Translate the whole probe before emitting either delimiter. In particular
+    /// a cancelled sign editor must never leave a standalone container close.
+    pub fn enqueue_sign_probe(&self, packets: [Bytes; 5]) {
+        use pumpkin_data::packet::clientbound::play::{
+            BLOCK_ENTITY_DATA, BLOCK_UPDATE, CONTAINER_CLOSE, OPEN_SIGN_EDITOR,
+        };
+        let expected = [
+            BLOCK_UPDATE,
+            BLOCK_ENTITY_DATA,
+            OPEN_SIGN_EDITOR,
+            CONTAINER_CLOSE,
+            BLOCK_UPDATE,
+        ];
+        if self.is_closed()
+            || self.version.load() < JavaMinecraftVersion::V_1_21_5
+            || packets.iter().zip(expected).any(|(data, id)| {
+                !data
+                    .as_ref()
+                    .get_var_int()
+                    .is_ok_and(|actual| actual.0 == id.0)
+            })
+        {
+            return;
+        }
+        let Ok(delimiter) = Self::encode_packet(&CBundleDelimiter) else {
+            return;
+        };
+        self.drain_pending_waypoint_untracks();
+        let Some(reserved) =
+            self.reserve_bytes(packets.iter().map(Bytes::len).sum::<usize>() + 2 * delimiter.len())
+        else {
+            return;
+        };
+        let members = packets.map(|data| (data, self.outgoing_transform(true)));
+        let observed = members.iter().any(|(_, transform)| transform.is_some());
+        let transform: Transform = Box::new(move |delimiter| {
+            Box::pin(async move {
+                let discard = || Transformed {
+                    packet: None,
+                    extras: Vec::new(),
+                };
+                let mut extras = Vec::with_capacity(6);
+                for (data, transform) in members {
+                    let data = if let Some(transform) = transform {
+                        let result = transform(data).await;
+                        let Some(packet) = result.packet else {
+                            return discard();
+                        };
+                        if !result.extras.is_empty()
+                            || !packet.as_ref().get_var_int().is_ok_and(|id| id.0 > 0)
+                        {
+                            return discard();
+                        }
+                        packet
+                    } else {
+                        data
+                    };
+                    extras.push(TransformedExtra::plain(data));
+                }
+                extras.push(TransformedExtra::plain(delimiter.clone()));
+                Transformed {
+                    packet: Some(delimiter),
+                    extras,
+                }
+            })
+        });
+        self.queue_outgoing(
+            OutgoingPacket::Data {
+                data: delimiter,
+                reserved,
+                group: PacketGroup::Bundle { observed },
+                transform: Some(transform),
+                completion: None,
+                chunk_batch: None,
+                waypoint: None,
+            },
+            reserved,
+        );
+    }
+
     /// Keep a projectile's motion and power in one writer turn. A plugin can
     /// replace the viewer during either event, invalidating both packets.
     #[allow(clippy::too_many_lines)]

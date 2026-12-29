@@ -196,6 +196,7 @@ static NEXT_ENTITY_SPAWN_DENY_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_REMOVE_ON_INTERACTION_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 
 pub struct PluginHostState {
+    pub(crate) sign_probes: std::collections::HashMap<u32, Vec<bytes::Bytes>>,
     pub storage_issuer: Arc<()>,
     pub wasi_ctx: WasiCtx,
     pub wasi_http_ctx: WasiHttpCtx,
@@ -244,6 +245,7 @@ impl PluginHostState {
     pub fn new() -> Self {
         let resource_table = ResourceTable::new();
         Self {
+            sign_probes: std::collections::HashMap::new(),
             storage_issuer: Arc::new(()),
             wasi_ctx: WasiCtxBuilder::new()
                 .inherit_stdout() // allow messages & errors to be printed

@@ -277,6 +277,35 @@ impl Context {
         self.register_event(id, E::EVENT_TYPE, event_priority, blocking);
         id
     }
+
+    /// Registers a Java play handler for specific (protocol, packet ID) pairs.
+    /// IDs reflect edits by earlier blocking handlers, not necessarily wire IDs.
+    /// Cancellation does not affect matching. An empty slice matches nothing.
+    ///
+    /// # Panics
+    /// Panics for event kinds other than `PacketReceivedEvent` and `PacketSentEvent`.
+    pub fn register_java_packet_handler<E, H>(
+        &self,
+        handler: H,
+        event_priority: EventPriority,
+        blocking: bool,
+        interests: &[(i32, i32)],
+    ) -> u32
+    where
+        E: EventKind + 'static,
+        H: EventHandler<E>,
+    {
+        assert!(matches!(
+            E::EVENT_TYPE,
+            EventType::PacketReceived | EventType::PacketSent
+        ));
+        let id = EVENT_HANDLERS.register(Arc::new(HandlerWrapper {
+            handler,
+            _kind: PhantomData::<fn() -> E>,
+        }));
+        self.register_java_packet_event(id, E::EVENT_TYPE, event_priority, blocking, interests);
+        id
+    }
 }
 
 /// Drops the handler registered under `handler_id` and returns whether there was one

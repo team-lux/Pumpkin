@@ -43,6 +43,10 @@ interface context {
         ///   handler may suspend
         register-event: func(handler-id: u32, event-type: event-type, event-priority: event-priority, blocking: bool);
 
+        /// Java play only. Match (connection protocol, current packet id) at this
+        /// handler's turn, including cancelled packets. An empty list matches nothing.
+        register-java-packet-event: func(handler-id: u32, event-type: event-type, event-priority: event-priority, blocking: bool, interests: list<tuple<s32, s32>>);
+
         /// Registers a new command.
         ///
         /// * `command`: The command definition.

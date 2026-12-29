@@ -11,7 +11,7 @@ use wasmtime::component::Resource;
 
 use crate::pumpkin::{
     self,
-    plugin::event::{Event as WasmEvent, TeleportDetails},
+    plugin::event::{Event as WasmEvent, JavaPacketHeader, TeleportDetails},
 };
 use crate::{plugin::WasmPlugin, state::PluginHostState};
 use pumpkin_core::plugin::events::player::PlayerTeleportEvent;
@@ -189,6 +189,32 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
         get_player_teleport,
         set_player_teleport
     );
+    fn java_packet_header(
+        &mut self,
+        event: Resource<WasmEvent>,
+    ) -> wasmtime::Result<Option<JavaPacketHeader>> {
+        use pumpkin_core::plugin::events::server::{PacketReceivedEvent, PacketSentEvent};
+
+        let Some(handle) = self.get(&event)?.as_ref() else {
+            return Ok(None);
+        };
+        let (player, packet_id, cancelled, ingress_us) =
+            if let Some(p) = handle.read::<PacketReceivedEvent>() {
+                (&p.player, p.packet_id, p.cancelled, p.ingress_us)
+            } else if let Some(p) = handle.read::<PacketSentEvent>() {
+                (&p.player, p.packet_id, p.cancelled, None)
+            } else {
+                return Ok(None);
+            };
+        Ok(player.client.java().map(|client| JavaPacketHeader {
+            connection_id: client.id,
+            protocol: client.version.load().protocol_version(),
+            packet_id,
+            cancelled,
+            ingress_us,
+        }))
+    }
+
     fn packet_ingress_us(&mut self, event: Resource<WasmEvent>) -> wasmtime::Result<Option<u64>> {
         Ok(self
             .get(&event)?

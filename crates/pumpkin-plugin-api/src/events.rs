@@ -28,7 +28,9 @@
 
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-pub use crate::host::event::{Event, EventPriority, EventType, TeleportCause, TeleportDetails};
+pub use crate::host::event::{
+    Event, EventPriority, EventType, JavaPacketHeader, TeleportCause, TeleportDetails,
+};
 use crate::{
     Context, Server,
     registry::{LocalBoxFuture, Registry},
@@ -90,6 +92,14 @@ impl EventRef<'_, PacketReceivedEvent> {
     #[must_use]
     pub fn packet_ingress_us(&self) -> Option<u64> {
         self.event.packet_ingress_us()
+    }
+}
+
+impl<E> EventRef<'_, E> {
+    /// Returns the current Java play packet header, or `None` for other events and platforms.
+    #[must_use]
+    pub fn java_packet_header(&self) -> Option<JavaPacketHeader> {
+        self.event.java_packet_header()
     }
 }
 

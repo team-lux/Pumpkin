@@ -429,6 +429,14 @@ interface event {
         cancelled: bool
     }
 
+    record java-packet-header {
+        connection-id: u64,
+        protocol: s32,
+        packet-id: s32,
+        cancelled: bool,
+        ingress-us: option<u64>,
+    }
+
     record packet-received-event {
         player: player,
         packet: serverbound-packet,
@@ -2508,6 +2516,9 @@ interface event {
         get-service-unregister: func() -> result<service-unregister-event>;
         set-service-unregister: func(data: service-unregister-event) -> result;
 
+        /// Current play event fields without converting the packet or copying its payload.
+        /// The protocol identifies the connection, not the packet's translation stage.
+        java-packet-header: func() -> option<java-packet-header>;
         get-packet-received: func() -> result<packet-received-event>;
         /// Microseconds from this Java play reader's start to frame decode, before queuing.
         /// Absent for other events and platforms. Not comparable across connections.

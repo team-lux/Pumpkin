@@ -2,7 +2,7 @@
 use super::*;
 use crate::block::BlockPlaceContext;
 use crate::item::registry::{should_defer_use_on_stat, should_try_block_placement};
-use crate::net::java::play::use_item::remove_hand_on_interaction;
+use crate::net::java::play::use_item::{force_inventory_slot, remove_hand_on_interaction};
 use pumpkin_data::block_properties::BlockProperties;
 use pumpkin_inventory::Inventory;
 
@@ -96,6 +96,12 @@ impl JavaClient {
         let world = entity.world.load_full();
         let block = world.get_block(&position);
 
+        // A handler can change the selection, but the client predicted use in the original slot.
+        let predicted_slot = if matches!(hand, Hand::Right) {
+            player.inventory.get_selected_slot() as usize
+        } else {
+            PlayerInventory::OFF_HAND_SLOT
+        };
         let event = PlayerInteractEvent::new(
             player,
             InteractAction::RightClickBlock,
@@ -110,6 +116,7 @@ impl JavaClient {
             event;
             'cancelled: {
                 resend_use_item_on(player, &world, position, face);
+                force_inventory_slot(player, predicted_slot);
                 return Ok(());
             }
         }}

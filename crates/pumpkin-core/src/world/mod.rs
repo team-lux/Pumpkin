@@ -190,7 +190,9 @@ pub mod scoreboard;
 pub use environment::time::calculate_celestial_angle;
 pub use environment::{EnvironmentAttributes, brightness, sleep_status, time, weather};
 pub(crate) use protected_regions::BreakPermit;
-pub use protected_regions::{ProtectedRegion, ProtectedRegionId, ProtectedRegionRegistrationError};
+pub use protected_regions::{
+    ProtectedRegion, ProtectedRegionId, ProtectedRegionRegistrationError, ProtectedRegionTag,
+};
 pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
 pub use target_damage_admission::{
     TargetDamageAdmission, TargetDamageAdmissionHandle, TargetDamageLease, TargetDamageOwnerId,
@@ -1237,6 +1239,42 @@ impl World {
     /// registration covering the position fail until the permit is released.
     pub(crate) fn acquire_break_permit(&self, position: &BlockPos) -> Option<BreakPermit<'_>> {
         self.protected_regions.authorize_break(position)
+    }
+
+    /// Reserves `position` for a direct player break or placement.
+    ///
+    /// A player with exact `lux-core:bypass.active = true` and exact
+    /// `lux-ranks:rank.manager = true` or `lux-ranks:rank.admin = true` may pass
+    /// `lux-core` registered regions; any other registered protection still
+    /// denies. The reservation is identical to [`Self::acquire_break_permit`].
+    pub(crate) fn acquire_player_break_permit(
+        &self,
+        position: &BlockPos,
+        player: &Player,
+    ) -> Option<BreakPermit<'_>> {
+        self.acquire_break_permit(position).or_else(|| {
+            self.player_has_core_bypass(player)
+                .then(|| self.protected_regions.authorize_core_edit(position))
+                .flatten()
+        })
+    }
+
+    fn player_has_core_bypass(&self, player: &Player) -> bool {
+        let Some(server) = self.server.upgrade() else {
+            return false;
+        };
+        let permissions = &server.permission_manager;
+        let player_id = &player.gameprofile.id;
+        permissions.has_permission_set(player_id, protected_regions::CORE_BYPASS_ACTIVE_PERMISSION)
+            == Some(true)
+            && (permissions.has_permission_set(
+                player_id,
+                protected_regions::CORE_BYPASS_RANK_MANAGER_PERMISSION,
+            ) == Some(true)
+                || permissions.has_permission_set(
+                    player_id,
+                    protected_regions::CORE_BYPASS_RANK_ADMIN_PERMISSION,
+                ) == Some(true))
     }
 
     /// Registers `admission` as the decision maker for hits aimed at `target_id`.
@@ -5647,6 +5685,19 @@ impl World {
         self.break_block_inner(position, cause, flags, None, None, None)
     }
 
+    pub(crate) fn break_linked_half(
+        self: &Arc<Self>,
+        position: &BlockPos,
+        player: &Arc<Player>,
+        flags: BlockFlags,
+        expected: BlockStateId,
+    ) -> Option<BlockStateId> {
+        if !self.is_in_protected_region(position) {
+            return self.break_block(position, Some(player), flags);
+        }
+        self.break_block_inner(position, Some(player), flags, Some(expected), None, None)
+    }
+
     /// Direct player mining, excluding secondary breaks such as the other half of a door.
     pub(crate) fn mine_block(
         self: &Arc<Self>,
@@ -5750,7 +5801,17 @@ impl World {
         // registration covering this position cannot complete until the permit
         // drops at the end of this function, so keep it through the event and
         // every write below.
-        let _break_permit = self.acquire_break_permit(position)?;
+        // Only direct mining and a checked door/bed counterpart carry a player
+        // together with a mining tool or an expected state.
+        let break_permit = match cause {
+            Some(player) if mining_tool.is_some() || expected.is_some() => {
+                self.acquire_player_break_permit(position, player)
+            }
+            _ => self.acquire_break_permit(position),
+        };
+        let Some(_break_permit) = break_permit else {
+            return None;
+        };
 
         let mut flags = flags;
         let state_id = broken_block_state.id;

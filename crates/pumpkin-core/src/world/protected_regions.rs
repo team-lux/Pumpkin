@@ -1,24 +1,68 @@
+//! Per-world protected block volumes.
+//!
+//! Regions tagged by the trusted `lux-core` plugin may be passed by direct player
+//! breaks and placements when the host verifies the exact bypass attachments.
+//! Environmental, secondary, and non-player paths use the untagged authorization
+//! and never bypass.
+
 use std::sync::{PoisonError, RwLock};
 
 use pumpkin_util::math::position::BlockPos;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
+/// Permission attachment required for a player to bypass `lux-core` regions.
+pub(super) const CORE_BYPASS_ACTIVE_PERMISSION: &str = "lux-core:bypass.active";
+/// Rank attachments that allow bypassing `lux-core` regions.
+pub(super) const CORE_BYPASS_RANK_MANAGER_PERMISSION: &str = "lux-ranks:rank.manager";
+pub(super) const CORE_BYPASS_RANK_ADMIN_PERMISSION: &str = "lux-ranks:rank.admin";
+
+/// Trusted plugin tag attached to a protected region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectedRegionTag {
+    /// A region that direct player bypass never applies to.
+    Untagged,
+    /// A region registered by the trusted `lux-core` plugin.
+    LuxCore,
+}
+
+impl ProtectedRegionTag {
+    #[must_use]
+    const fn allows_core_bypass(self) -> bool {
+        matches!(self, Self::LuxCore)
+    }
+}
+
 /// An inclusive block volume registered as protected in one world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtectedRegion {
     min: BlockPos,
     max: BlockPos,
+    tag: ProtectedRegionTag,
 }
 
 impl ProtectedRegion {
-    /// Creates a region from two inclusive corners, in any order.
+    /// Creates an untagged region from two inclusive corners, in any order.
     #[must_use]
     pub fn new(first: BlockPos, second: BlockPos) -> Self {
+        Self::new_tagged(first, second, ProtectedRegionTag::Untagged)
+    }
+
+    /// Creates a region tagged with the trusted plugin that registered it.
+    #[must_use]
+    pub fn new_tagged(first: BlockPos, second: BlockPos, tag: ProtectedRegionTag) -> Self {
         Self {
             min: BlockPos::min(first, second),
             max: BlockPos::max(first, second),
+            tag,
         }
+    }
+
+    /// Returns whether direct player breaks and placements may bypass this region
+    /// when the host's exact bypass attachments are present.
+    #[must_use]
+    const fn allows_core_bypass(&self) -> bool {
+        self.tag.allows_core_bypass()
     }
 
     /// Returns whether `position` is inside this region.
@@ -124,12 +168,22 @@ impl ProtectedRegions {
     /// registration does not wait for in-flight breaks, it fails if one intersects
     /// instead.
     pub(super) fn authorize_break(&self, position: &BlockPos) -> Option<BreakPermit<'_>> {
+        self.authorize_break_with_bypass(position, false)
+    }
+
+    pub(super) fn authorize_core_edit(&self, position: &BlockPos) -> Option<BreakPermit<'_>> {
+        self.authorize_break_with_bypass(position, true)
+    }
+
+    fn authorize_break_with_bypass(
+        &self,
+        position: &BlockPos,
+        allow_core_bypass: bool,
+    ) -> Option<BreakPermit<'_>> {
         let mut inner = self.lock_write();
-        if inner
-            .regions
-            .iter()
-            .any(|(_, region)| region.contains(position))
-        {
+        if inner.regions.iter().any(|(_, region)| {
+            region.contains(position) && !(allow_core_bypass && region.allows_core_bypass())
+        }) {
             return None;
         }
 

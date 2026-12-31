@@ -1153,6 +1153,13 @@ use pumpkin_protocol::java::client::play::CSetContainerSlot;
 
 use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 
+fn staff_command_node(node: &str) -> bool {
+    matches!(
+        node,
+        "lux:anticheat.alerts" | "lux-ranks:rank.manager" | "lux-ranks:rank.admin"
+    )
+}
+
 fn refresh_staff_commands(
     state: &PluginHostState,
     player: &Arc<pumpkin_core::entity::player::Player>,
@@ -1324,7 +1331,11 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
             .java
             .additional_view_distance
             .contains_key(&node);
-        let affects_staff_commands = node == "lux:anticheat.alerts";
+        let affects_staff_commands = staff_command_node(&node)
+            && server
+                .permission_manager
+                .has_permission_set(&player.gameprofile.id, &node)
+                != Some(value);
         server
             .permission_manager
             .set_permission(player.gameprofile.id, node, value);
@@ -1351,10 +1362,15 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
             .java
             .additional_view_distance
             .contains_key(&node);
+        let affects_staff_commands = staff_command_node(&node)
+            && server
+                .permission_manager
+                .has_permission_set(&player.gameprofile.id, &node)
+                .is_some();
         server
             .permission_manager
             .unset_permission(&player.gameprofile.id, &node);
-        if node == "lux:anticheat.alerts" {
+        if affects_staff_commands {
             refresh_staff_commands(self, player);
         }
         if affects_view_distance {

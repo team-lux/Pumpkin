@@ -331,7 +331,7 @@ impl BlockBehaviour for DoorBlock {
         };
 
         args.world
-            .break_block(&other_half_pos, Some(args.player), flags);
+            .break_linked_half(&other_half_pos, args.player, flags, other_state.id);
     }
 
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {

@@ -138,6 +138,10 @@ impl BlockBehaviour for BedBlock {
             return;
         }
 
+        let other = BedProperties::from_state_id(neighbor_state_id);
+        if other.part == bed_props.part || other.facing != bed_props.facing {
+            return;
+        }
         let is_creative = args.player.gamemode.load() == GameMode::Creative;
         let flags = if bed_props.part == BedPart::Foot && !is_creative {
             // Breaking foot in survival -> allow head to drop
@@ -148,7 +152,7 @@ impl BlockBehaviour for BedBlock {
         };
 
         args.world
-            .break_block(&other_half_pos, Some(args.player), flags);
+            .break_linked_half(&other_half_pos, args.player, flags, neighbor_state_id);
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {

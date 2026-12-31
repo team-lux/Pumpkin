@@ -1,6 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use pumpkin_core::world::{ProtectedRegion, ProtectedRegionId, World};
+use pumpkin_core::world::{ProtectedRegion, ProtectedRegionId, ProtectedRegionTag, World};
 use pumpkin_util::math::position::BlockPos;
 use wasmtime::component::Resource;
 
@@ -12,6 +12,8 @@ use crate::{
     },
     state::PluginHostState,
 };
+
+const LUX_CORE_PLUGIN_NAME: &str = "lux-core";
 
 struct RegionHandle {
     world: Weak<World>,
@@ -34,9 +36,17 @@ impl Host for PluginHostState {
         second: WitBlockPos,
     ) -> wasmtime::Result<Result<Resource<WitProtectedRegion>, String>> {
         let world = self.get(&world)?.clone();
-        let region = ProtectedRegion::new(
+        // The host-set plugin name from trusted metadata tags the region; guests
+        // cannot choose their own tag through this call.
+        let tag = if self.name.as_deref() == Some(LUX_CORE_PLUGIN_NAME) {
+            ProtectedRegionTag::LuxCore
+        } else {
+            ProtectedRegionTag::Untagged
+        };
+        let region = ProtectedRegion::new_tagged(
             BlockPos::new(first.x, first.y, first.z),
             BlockPos::new(second.x, second.y, second.z),
+            tag,
         );
         let id = match world.register_protected_region(region) {
             Ok(id) => id,

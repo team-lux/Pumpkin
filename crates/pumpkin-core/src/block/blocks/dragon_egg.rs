@@ -22,6 +22,9 @@ impl DragonEggBlock {
     const TELEPORT_RADIUS_Y: i32 = 8;
 
     fn teleport(world: &Arc<World>, pos: &BlockPos) {
+        let Some(_source) = world.acquire_break_permit(pos) else {
+            return;
+        };
         for _ in 0..1000 {
             let test_pos = pos.add(
                 rng().random_range(0..Self::TELEPORT_RADIUS_XZ)
@@ -35,6 +38,9 @@ impl DragonEggBlock {
             let state = world.get_block_state(&test_pos);
 
             if state.is_air() && world.is_in_build_limit(test_pos) {
+                let Some(_destination) = world.acquire_break_permit(&test_pos) else {
+                    continue;
+                };
                 let packed_diff = pos.pack_difference_in_position(
                     &test_pos,
                     Self::TELEPORT_RADIUS_XZ,

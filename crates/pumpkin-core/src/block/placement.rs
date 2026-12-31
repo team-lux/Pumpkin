@@ -244,7 +244,7 @@ impl BlockRegistry {
             return Ok(None);
         }
 
-        let Some(_permit) = world.acquire_break_permit(&final_block_pos) else {
+        let Some(_permit) = world.acquire_player_break_permit(&final_block_pos, player) else {
             return Ok(None);
         };
 
@@ -341,7 +341,7 @@ impl BlockRegistry {
                 if !world.get_block_state(&position).replaceable() {
                     return Ok(None);
                 }
-                let Some(permit) = world.acquire_break_permit(&position) else {
+                let Some(permit) = world.acquire_player_break_permit(&position, player) else {
                     return Ok(None);
                 };
                 placement_permits.push(permit);

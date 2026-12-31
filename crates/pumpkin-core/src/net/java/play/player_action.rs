@@ -108,7 +108,8 @@ impl JavaClient {
                     let _break_permit = if state.is_air() {
                         None
                     } else {
-                        let Some(permit) = world.acquire_break_permit(&position) else {
+                        let Some(permit) = world.acquire_player_break_permit(&position, player)
+                        else {
                             player.sync_block_state(&world, position);
                             self.update_sequence(player_action.sequence.0);
                             return;
@@ -120,9 +121,11 @@ impl JavaClient {
                         Ordering::Relaxed,
                     );
                     if !state.is_air() {
-                        server
-                            .block_registry
-                            .attack(&world, block, state, &position, player);
+                        if !world.is_in_protected_region(&position) {
+                            server
+                                .block_registry
+                                .attack(&world, block, state, &position, player);
+                        }
                         // the attack callback may have moved the player
                         if !Arc::ptr_eq(&player.world(), &world) {
                             self.update_sequence(player_action.sequence.0);

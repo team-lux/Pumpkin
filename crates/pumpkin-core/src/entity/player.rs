@@ -885,7 +885,7 @@ pub struct Player {
     pub spawn_extra_particles_on_fall: AtomicBool,
     pub post_effects: std::sync::Mutex<Vec<String>>,
     /// Inbound packets waiting to be processed during player tick.
-    pub inbound_packets: SegQueue<(RawPacket, Option<Instant>)>,
+    pub inbound_packets: SegQueue<(RawPacket, Option<Instant>, Option<u64>)>,
     pub(crate) packet_ready: AtomicBool,
     packet_usage: AtomicCell<(i32, u8)>,
     inbound_drain: Mutex<Option<RawPacket>>,
@@ -3646,9 +3646,13 @@ impl Player {
 
     const MAX_PACKETS_PER_TICK: u8 = 64;
 
-    pub(crate) fn enqueue_java_packet(self: &Arc<Self>, server: &Server, packet: RawPacket) {
+    pub(crate) fn enqueue_java_packet(
+        self: &Arc<Self>,
+        server: &Server,
+        (packet, ingress_us): (RawPacket, Option<u64>),
+    ) {
         self.inbound_packets
-            .push((packet, server.perf_profiler.packet_timestamp()));
+            .push((packet, server.perf_profiler.packet_timestamp(), ingress_us));
         if server.advanced_config.networking.java.inter_tick_packets
             && self.packet_usage.load()
                 != (
@@ -3713,9 +3717,9 @@ impl Player {
                 break;
             }
             let already_prepared = deferred.is_some();
-            let Some((mut packet, queued)) = deferred
+            let Some((mut packet, queued, ingress_us)) = deferred
                 .take()
-                .map(|packet| (packet, None))
+                .map(|packet| (packet, None, None))
                 .or_else(|| self.inbound_packets.pop())
             else {
                 break;
@@ -3726,9 +3730,12 @@ impl Player {
                 ClientPlatform::Java(client) => {
                     let timing = queued.map(|start| (start, Instant::now()));
                     if !already_prepared {
-                        let Some(translated) =
-                            client.prepare_play_packet(&player_arc, &server_arc, packet)
-                        else {
+                        let Some(translated) = client.prepare_play_packet(
+                            &player_arc,
+                            &server_arc,
+                            packet,
+                            ingress_us,
+                        ) else {
                             continue;
                         };
                         packet = translated;

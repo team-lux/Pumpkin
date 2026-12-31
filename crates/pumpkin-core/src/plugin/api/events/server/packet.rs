@@ -10,6 +10,8 @@ use crate::entity::player::Player;
 #[derive(Event, Clone)]
 pub struct PacketReceivedEvent {
     pub player: Arc<Player>,
+    /// Monotonic microseconds from Java play reader start to frame decode.
+    pub ingress_us: Option<u64>,
     pub packet_id: i32,
     pub payload: Bytes,
 }
@@ -18,6 +20,7 @@ impl PacketReceivedEvent {
     pub const fn new(player: Arc<Player>, packet_id: i32, payload: Bytes) -> Self {
         Self {
             player,
+            ingress_us: None,
             packet_id,
             payload,
             cancelled: false,

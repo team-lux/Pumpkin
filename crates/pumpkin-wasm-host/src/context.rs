@@ -623,15 +623,15 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
     }
 }
 
-impl pumpkin::plugin::context::HostContext for PluginHostState {
-    #[allow(clippy::too_many_lines)]
-    fn register_event(
+impl PluginHostState {
+    fn install_event(
         &mut self,
         context: Resource<WitContext>,
         handler_id: u32,
         event_type: EventType,
         event_priority: EventPriority,
         blocking: bool,
+        interests: Option<Box<[(i32, i32)]>>,
     ) -> wasmtime::Result<()> {
         let priority = match event_priority {
             EventPriority::Highest => pumpkin_core::plugin::EventPriority::Highest,
@@ -652,6 +652,7 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
         let ctx: &Context = self.get(&context)?.as_ref();
         let handler: Arc<dyn DynEventHandler> = Arc::new(WasmPluginEventHandler {
             handler_id,
+            interests,
             priority,
             blocking,
             plugin,
@@ -661,6 +662,53 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
         ctx.register_event_dyn(event_type_to_name(event_type), &handler);
 
         Ok(())
+    }
+}
+
+impl pumpkin::plugin::context::HostContext for PluginHostState {
+    fn register_event(
+        &mut self,
+        context: Resource<WitContext>,
+        handler_id: u32,
+        event_type: EventType,
+        event_priority: EventPriority,
+        blocking: bool,
+    ) -> wasmtime::Result<()> {
+        self.install_event(
+            context,
+            handler_id,
+            event_type,
+            event_priority,
+            blocking,
+            None,
+        )
+    }
+
+    fn register_java_packet_event(
+        &mut self,
+        context: Resource<WitContext>,
+        handler_id: u32,
+        event_type: EventType,
+        event_priority: EventPriority,
+        blocking: bool,
+        mut interests: Vec<(i32, i32)>,
+    ) -> wasmtime::Result<()> {
+        if !matches!(
+            event_type,
+            EventType::PacketReceived | EventType::PacketSent
+        ) {
+            return Err(wasmtime::Error::msg("expected a play packet event"));
+        }
+        interests.sort_unstable();
+        interests.dedup();
+        self.install_event(
+            context,
+            handler_id,
+            event_type,
+            event_priority,
+            blocking,
+            Some(interests.into_boxed_slice()),
+        )
     }
 
     fn register_permission(

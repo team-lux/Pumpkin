@@ -107,7 +107,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Bump this whenever the public plugin API or any event layout changes in a way
 /// that makes old binary plugins incompatible.
-pub const PLUGIN_API_VERSION: u32 = 17;
+pub const PLUGIN_API_VERSION: u32 = 18;
 
 const PLUGIN_DIR: &str = "./plugins";
 // Older decisions were keyed by a declared name or a separate read of the path.
@@ -2466,8 +2466,10 @@ impl PluginManager {
             let mut new_handlers = (**handlers).clone();
             let entries = new_handlers.entry(event_type).or_default();
             entries.push(handler.clone());
-            if event_type == server::packet::PacketReceivedEvent::get_name_static() {
-                // Translate incoming IDs before guards interpret them, regardless of load order.
+            if event_type == server::packet::PacketReceivedEvent::get_name_static()
+                || event_type == server::packet::PacketSentEvent::get_name_static()
+            {
+                // Translators run first inbound and last outbound, independent of load order.
                 entries.sort_by(|a, b| a.get_priority().cmp(b.get_priority()));
             }
             Arc::new(new_handlers)

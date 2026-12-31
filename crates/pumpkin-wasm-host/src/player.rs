@@ -1153,6 +1153,23 @@ use pumpkin_protocol::java::client::play::CSetContainerSlot;
 
 use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 
+fn refresh_staff_commands(
+    state: &PluginHostState,
+    player: &Arc<pumpkin_core::entity::player::Player>,
+) {
+    // Command filtering can call back into plugins. Leave the synchronous permission import first.
+    if let Some(context) = state
+        .mailbox_context
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+    {
+        let target = Arc::clone(player);
+        player.spawn_task(async move {
+            context.reload_commands_for(&target);
+        });
+    }
+}
+
 impl pumpkin::plugin::player::HostPlayer for PluginHostState {
     fn get_inventory(
         &mut self,
@@ -1307,9 +1324,13 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
             .java
             .additional_view_distance
             .contains_key(&node);
+        let affects_staff_commands = node == "lux:anticheat.alerts";
         server
             .permission_manager
             .set_permission(player.gameprofile.id, node, value);
+        if affects_staff_commands {
+            refresh_staff_commands(self, player);
+        }
         if affects_view_distance {
             let task_player = player.clone();
             player.spawn_task(async move {
@@ -1333,6 +1354,9 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         server
             .permission_manager
             .unset_permission(&player.gameprofile.id, &node);
+        if node == "lux:anticheat.alerts" {
+            refresh_staff_commands(self, player);
+        }
         if affects_view_distance {
             let task_player = player.clone();
             player.spawn_task(async move {

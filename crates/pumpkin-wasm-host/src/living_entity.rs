@@ -255,6 +255,29 @@ impl HostLivingEntity for PluginHostState {
         Ok(())
     }
 
+    fn movement_attributes(
+        &mut self,
+        this: Resource<WitLivingEntity>,
+    ) -> wasmtime::Result<(f64, f64, f64, f64, f64, f64, f64)> {
+        let entity = self.get(&this)?;
+        let living = entity.get_living_entity();
+        let value = |attr| {
+            let a = from_wit_attribute(attr);
+            living
+                .as_ref()
+                .map_or(a.default_value, |l| l.get_attribute_value(a))
+        };
+        Ok((
+            value(Attribute::MovementSpeed),
+            value(Attribute::Gravity),
+            value(Attribute::JumpStrength),
+            value(Attribute::AirDragModifier),
+            value(Attribute::FrictionModifier),
+            value(Attribute::Scale),
+            value(Attribute::StepHeight),
+        ))
+    }
+
     fn get_attribute_value(
         &mut self,
         this: Resource<WitLivingEntity>,

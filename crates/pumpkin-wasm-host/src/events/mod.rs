@@ -189,6 +189,23 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
         get_player_teleport,
         set_player_teleport
     );
+    fn sent_chunk_coordinates(
+        &mut self,
+        event: Resource<WasmEvent>,
+    ) -> wasmtime::Result<Option<(i32, i32, i32, i32)>> {
+        Ok(self.get(&event)?.as_ref().and_then(|handle| {
+            let packet = handle.read::<pumpkin_core::plugin::events::server::PacketSentEvent>()?;
+            if packet.packet_id != pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT {
+                return None;
+            }
+            packet.player.client.java()?;
+            let x = i32::from_be_bytes(packet.payload.get(..4)?.try_into().ok()?);
+            let z = i32::from_be_bytes(packet.payload.get(4..8)?.try_into().ok()?);
+            let pos = packet.player.position();
+            Some((x, z, pos.x.floor() as i32 >> 4, pos.z.floor() as i32 >> 4))
+        }))
+    }
+
     fn java_packet_header(
         &mut self,
         event: Resource<WasmEvent>,

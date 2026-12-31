@@ -2516,6 +2516,8 @@ interface event {
         get-service-unregister: func() -> result<service-unregister-event>;
         set-service-unregister: func(data: service-unregister-event) -> result;
 
+        /// Chunk X/Z and viewer chunk X/Z, without materializing the sent packet.
+        sent-chunk-coordinates: func() -> option<tuple<s32,s32,s32,s32>>;
         /// Current play event fields without converting the packet or copying its payload.
         /// The protocol identifies the connection, not the packet's translation stage.
         java-packet-header: func() -> option<java-packet-header>;

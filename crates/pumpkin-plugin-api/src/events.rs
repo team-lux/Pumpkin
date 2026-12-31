@@ -103,6 +103,14 @@ impl<E> EventRef<'_, E> {
     }
 }
 
+impl EventRef<'_, PacketSentEvent> {
+    /// Chunk X/Z and viewer chunk X/Z for an outgoing Java chunk.
+    #[must_use]
+    pub fn sent_chunk_coordinates(&self) -> Option<(i32, i32, i32, i32)> {
+        self.event.sent_chunk_coordinates()
+    }
+}
+
 impl EventRef<'_, PlayerTeleportEvent> {
     /// Reads the requested rotation and cause of this teleport.
     ///

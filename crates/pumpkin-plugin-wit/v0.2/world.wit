@@ -606,6 +606,8 @@ interface %world {
         set-absorption: func(amount: f32);
 
         // Attributes
+        /// Speed, gravity, jump strength, air drag, friction, scale and step height.
+        movement-attributes: func() -> tuple<f64,f64,f64,f64,f64,f64,f64>;
         get-attribute-value: func(attr: attribute) -> f64;
         get-attribute-base: func(attr: attribute) -> f64;
         set-attribute-base: func(attr: attribute, value: f64);

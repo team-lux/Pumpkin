@@ -134,6 +134,43 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         Ok(server.get_tps())
     }
 
+    fn anticheat_recipients(
+        &mut self,
+        _res: Resource<Server>,
+    ) -> wasmtime::Result<Vec<Resource<Player>>> {
+        let server = self.require_server()?.clone();
+        let permissions = &server.permission_manager;
+        let version = permissions
+            .version
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let staff = |id: &::uuid::Uuid| {
+            permissions.has_permission_set(id, "lux:anticheat.alerts") == Some(true)
+        };
+        if self
+            .alert_recipients
+            .as_ref()
+            .is_none_or(|(seen, _)| *seen != version)
+        {
+            let ids = permissions
+                .attachments
+                .iter()
+                .filter_map(|entry| {
+                    (entry.value().get("lux:anticheat.alerts").as_deref() == Some(&true))
+                        .then_some(*entry.key())
+                })
+                .collect();
+            self.alert_recipients = Some((version, ids));
+        }
+        let players = self
+            .alert_recipients
+            .iter()
+            .flat_map(|(_, ids)| ids)
+            .filter(|id| staff(id))
+            .filter_map(|id| server.get_player_by_uuid(*id))
+            .collect::<Vec<_>>();
+        players.into_iter().map(|p| self.add(p)).collect()
+    }
+
     fn get_all_players(
         &mut self,
         _res: Resource<Server>,

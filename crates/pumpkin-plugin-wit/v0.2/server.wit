@@ -223,6 +223,8 @@ interface server {
         /// Lux combat policy. Only lux-combat may install or clear it.
         configure-combat: func(duration-secs: u32, window-ms: u32, threshold: u32, min-tps: f64, recovery-secs: u32) -> bool;
 
+        /// Online players with the exact Lux anticheat alert attachment.
+        anticheat-recipients: func() -> list<player>;
         /// Returns a list of all online players across all worlds.
         get-all-players: func() -> list<player>;
 

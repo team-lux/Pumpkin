@@ -109,7 +109,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Bump this whenever the public plugin API or any event layout changes in a way
 /// that makes old binary plugins incompatible.
-pub const PLUGIN_API_VERSION: u32 = 29;
+pub const PLUGIN_API_VERSION: u32 = 30;
 
 const PLUGIN_DIR: &str = "./plugins";
 // Older decisions were keyed by a declared name or a separate read of the path.
@@ -184,6 +184,11 @@ pub trait DynEventHandler: Send + Sync {
     /// # Returns
     /// The priority of the event handler.
     fn get_priority(&self) -> &EventPriority;
+
+    /// Whether this handler tolerates independent islands with players and damage targets grouped.
+    fn allows_grouped_islands(&self) -> bool {
+        false
+    }
 
     /// Returns the plugin that registered this handler, when applicable.
     fn source(&self) -> Option<&str> {
@@ -2505,14 +2510,14 @@ impl PluginManager {
         });
     }
 
-    pub(crate) fn has_handlers_outside<E: Payload + 'static>(&self, allowed: &[&str]) -> bool {
+    pub(crate) fn blocks_entity_islands<E: Payload + 'static>(&self, grouped: bool) -> bool {
         self.handlers
             .load()
             .get(E::get_name_static())
             .is_some_and(|handlers| {
                 handlers
                     .iter()
-                    .any(|h| h.source().is_none_or(|name| !allowed.contains(&name)))
+                    .any(|h| !grouped || !h.allows_grouped_islands())
             })
     }
 

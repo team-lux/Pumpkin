@@ -1642,6 +1642,8 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
 }
 
 pub struct WasmPluginEventHandler {
+    pub(crate) grouped_islands: bool,
+    pub(crate) translation_only: bool,
     pub(crate) interests: Option<Box<[(i32, i32)]>>,
     pub handler_id: u32,
     pub priority: EventPriority,
@@ -1856,7 +1858,7 @@ impl DynEventHandler for WasmPluginEventHandler {
                 events::server::{PacketReceivedEvent, PacketSentEvent},
                 wasm_metrics,
             };
-            if self.source == "pumpkin-java-multiversion" {
+            if self.translation_only {
                 use pumpkin_util::version::JavaMinecraftVersion;
                 let skip = if let Some(packet) = event.read::<PacketReceivedEvent>() {
                     packet.player.client.java().is_none_or(|java| {
@@ -1930,6 +1932,10 @@ impl DynEventHandler for WasmPluginEventHandler {
 
     fn is_blocking(&self) -> bool {
         self.blocking
+    }
+
+    fn allows_grouped_islands(&self) -> bool {
+        self.grouped_islands
     }
 
     fn source(&self) -> Option<&str> {

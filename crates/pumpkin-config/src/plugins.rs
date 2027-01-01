@@ -138,6 +138,12 @@ impl PluginsConfig {
 #[serde(default)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct PluginOverride {
+    /// Audited event handlers that tolerate island order when combat targets are grouped.
+    #[toml(default = Self::default().grouped_island_events)]
+    pub grouped_island_events: Vec<String>,
+    /// Play packet handlers only translate Java clients with a different wire layout.
+    #[toml(default = Self::default().translation_only)]
+    pub translation_only: bool,
     /// Whether this specific plugin is enabled. If set to `false`, the plugin will be ignored during loading.
     #[toml(default = Self::default().enabled)]
     pub enabled: bool,
@@ -180,6 +186,8 @@ pub struct PluginOverride {
 impl Default for PluginOverride {
     fn default() -> Self {
         Self {
+            grouped_island_events: Vec::new(),
+            translation_only: false,
             enabled: true,
             allow_unsigned: None,
             max_memory_mb: None,

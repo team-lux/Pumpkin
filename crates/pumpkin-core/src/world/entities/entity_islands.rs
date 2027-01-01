@@ -312,15 +312,14 @@ pub(in crate::world) fn plugins_observe_entity_ticks(plugins: &PluginManager) ->
 }
 
 pub(in crate::world) fn blocks_islands(plugins: &PluginManager, grouped_combat: bool) -> bool {
-    let allowed = |names: &'static [&'static str]| if grouped_combat { names } else { &[] };
     plugins.has_handlers::<EntityTargetEvent>()
         || plugins.has_handlers::<EntityCombustEvent>()
         || plugins.has_handlers::<EntityTeleportEvent>()
-        || plugins.has_handlers_outside::<EntityDamageEvent>(allowed(&["lux-ranks"]))
-        || plugins.has_handlers_outside::<EntityDamageByEntityEvent>(allowed(&["lux-ranks", "lux-nations"]))
+        || plugins.blocks_entity_islands::<EntityDamageEvent>(grouped_combat)
+        || plugins.blocks_entity_islands::<EntityDamageByEntityEvent>(grouped_combat)
         || plugins.has_handlers::<EntityDamageByBlockEvent>()
         || plugins.has_handlers::<EntityDeathEvent>()
-        || plugins.has_handlers_outside::<PlayerDeathEvent>(allowed(&["lux-ranks", "lux-nations", "lux-style"]))
+        || plugins.blocks_entity_islands::<PlayerDeathEvent>(grouped_combat)
         || plugins.has_handlers::<EntityResurrectEvent>()
         || plugins.has_handlers::<ExplosionPrimeEvent>()
         || plugins.has_handlers::<BlockExplodeEvent>()
@@ -337,7 +336,7 @@ pub(in crate::world) fn blocks_islands(plugins: &PluginManager, grouped_combat: 
         || plugins.has_handlers::<EntityKnockbackByEntityEvent>()
         || plugins.has_handlers::<EntitySpawnEvent>()
         || plugins.has_handlers::<GenericGameEvent>()
-        || plugins.has_handlers_outside::<PacketSentEvent>(allowed(&["lux-anticheat", "pumpkin-java-multiversion"]))
+        || plugins.blocks_entity_islands::<PacketSentEvent>(grouped_combat)
         // Every vehicle tick, and a minecart picking up a mob.
         || plugins.has_handlers::<VehicleUpdateEvent>()
         || plugins.has_handlers::<VehicleDamageEvent>()

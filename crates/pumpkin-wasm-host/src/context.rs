@@ -650,7 +650,32 @@ impl PluginHostState {
             .ok_or_else(|| wasmtime::Error::msg("Plugin has been dropped"))?;
 
         let ctx: &Context = self.get(&context)?.as_ref();
+        let policy = ctx
+            .server
+            .advanced_config
+            .plugins
+            .overrides
+            .get(&ctx.get_metadata().name);
+        let grouped_islands = policy.is_some_and(|policy| {
+            let key = match event_type {
+                EventType::EntityDamage => "entity-damage",
+                EventType::EntityDamageByEntity => "entity-damage-by-entity",
+                EventType::PlayerDeath => "player-death",
+                EventType::PacketSent => "packet-sent",
+                _ => return false,
+            };
+            policy
+                .grouped_island_events
+                .iter()
+                .any(|event| event == key)
+        });
+        let translation_only = matches!(
+            event_type,
+            EventType::PacketReceived | EventType::PacketSent
+        ) && policy.is_some_and(|policy| policy.translation_only);
         let handler: Arc<dyn DynEventHandler> = Arc::new(WasmPluginEventHandler {
+            grouped_islands,
+            translation_only,
             handler_id,
             interests,
             priority,

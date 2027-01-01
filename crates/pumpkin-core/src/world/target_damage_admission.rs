@@ -226,6 +226,10 @@ impl TargetDamageAdmissions {
         self.lock_read().targets.is_empty()
     }
 
+    pub(super) fn target_ids(&self) -> Vec<i32> {
+        self.lock_read().targets.keys().copied().collect()
+    }
+
     fn lock_write(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
         self.inner.write().unwrap_or_else(PoisonError::into_inner)
     }

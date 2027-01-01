@@ -1840,8 +1840,8 @@ impl World {
         } else {
             Vec::new()
         };
-        let ordered_callbacks = self.has_damage_target_admissions()
-            || entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
+        let ordered_callbacks = (regional && self.has_damage_target_admissions())
+            || entity_islands::blocks_islands(&server.plugin_manager, !regional)
             || (!passive_writers.is_empty()
                 && entity_islands::plugins_observe_passive_block_writes(&server.plugin_manager))
             || tickable.iter().any(|(i, _)| {
@@ -1903,8 +1903,12 @@ impl World {
         tickable: &[(usize, Vector2<i32>)],
         schedule: &Mutex<entity_islands::Schedule>,
     ) -> Option<entity_islands::Islands> {
-        let gated = self.has_damage_target_admissions()
-            || entity_islands::plugins_observe_entity_ticks(plugins);
+        let grouped = self
+            .server
+            .upgrade()
+            .is_some_and(|server| !server.advanced_config.world.region_tick_scheduler);
+        let gated = (!grouped && self.has_damage_target_admissions())
+            || entity_islands::blocks_islands(plugins, grouped);
         let serial = gated
             || tickable.iter().any(|(idx, _)| {
                 entities_to_tick[*idx]
@@ -1996,11 +2000,17 @@ impl World {
                     .iter()
                     .map(|player| (player.get_entity().entity_id, pickup_body(player).0))
                     .collect();
-                let mut islands = entity_islands::partition_with_passive_writes(
+                let targets = grouped.then(|| {
+                    let mut ids = self.target_damage_admissions.target_ids();
+                    ids.sort_unstable();
+                    ids
+                });
+                let mut islands = entity_islands::partition_grouped(
                     &nodes,
                     &idle_entities,
                     &player_bodies,
                     &passive_writes,
+                    targets.as_deref(),
                 )?;
                 // Start the largest islands first.
                 islands

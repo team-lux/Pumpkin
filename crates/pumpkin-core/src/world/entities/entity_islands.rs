@@ -235,6 +235,7 @@ static SERIAL_GLOBAL: AtomicU64 = AtomicU64::new(0);
 static SERIAL_BUDGET: AtomicU64 = AtomicU64::new(0);
 static SERIAL_PASSIVE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
 pub(crate) enum SerialFallback {
     Small,
     Cooldown,
@@ -307,14 +308,19 @@ pub(crate) fn island_stats() -> String {
 /// Keep list order when a plugin can observe the order of entity ticks.
 #[must_use]
 pub(in crate::world) fn plugins_observe_entity_ticks(plugins: &PluginManager) -> bool {
+    blocks_islands(plugins, false)
+}
+
+pub(in crate::world) fn blocks_islands(plugins: &PluginManager, grouped_combat: bool) -> bool {
+    let allowed = |names: &'static [&'static str]| if grouped_combat { names } else { &[] };
     plugins.has_handlers::<EntityTargetEvent>()
         || plugins.has_handlers::<EntityCombustEvent>()
         || plugins.has_handlers::<EntityTeleportEvent>()
-        || plugins.has_handlers::<EntityDamageEvent>()
-        || plugins.has_handlers::<EntityDamageByEntityEvent>()
+        || plugins.has_handlers_outside::<EntityDamageEvent>(allowed(&["lux-ranks"]))
+        || plugins.has_handlers_outside::<EntityDamageByEntityEvent>(allowed(&["lux-ranks", "lux-nations"]))
         || plugins.has_handlers::<EntityDamageByBlockEvent>()
         || plugins.has_handlers::<EntityDeathEvent>()
-        || plugins.has_handlers::<PlayerDeathEvent>()
+        || plugins.has_handlers_outside::<PlayerDeathEvent>(allowed(&["lux-ranks", "lux-nations", "lux-style"]))
         || plugins.has_handlers::<EntityResurrectEvent>()
         || plugins.has_handlers::<ExplosionPrimeEvent>()
         || plugins.has_handlers::<BlockExplodeEvent>()
@@ -331,7 +337,7 @@ pub(in crate::world) fn plugins_observe_entity_ticks(plugins: &PluginManager) ->
         || plugins.has_handlers::<EntityKnockbackByEntityEvent>()
         || plugins.has_handlers::<EntitySpawnEvent>()
         || plugins.has_handlers::<GenericGameEvent>()
-        || plugins.has_handlers::<PacketSentEvent>()
+        || plugins.has_handlers_outside::<PacketSentEvent>(allowed(&["lux-anticheat", "pumpkin-java-multiversion"]))
         // Every vehicle tick, and a minecart picking up a mob.
         || plugins.has_handlers::<VehicleUpdateEvent>()
         || plugins.has_handlers::<VehicleDamageEvent>()
@@ -1211,6 +1217,16 @@ pub(crate) fn partition_with_passive_writes(
     players: &[(i32, BoundingBox)],
     passive_writes: &[(i32, PassiveBlockWrites)],
 ) -> Option<Islands> {
+    partition_grouped(nodes, idle_entities, players, passive_writes, None)
+}
+
+pub(crate) fn partition_grouped(
+    nodes: &[(i32, TickReach)],
+    idle_entities: &[(i32, BoundingBox)],
+    players: &[(i32, BoundingBox)],
+    passive_writes: &[(i32, PassiveBlockWrites)],
+    combat_targets: Option<&[i32]>,
+) -> Option<Islands> {
     if nodes.iter().any(|(_, reach)| reach.global) {
         return None;
     }
@@ -1230,6 +1246,34 @@ pub(crate) fn partition_with_passive_writes(
         )?;
         if !buffers.writers.is_empty() || !passive_writes.is_empty() {
             join_block_writes(nodes, passive_writes, buffers, &mut budget)?;
+        }
+        if let Some(targets) = combat_targets {
+            // Lux death and capture handlers can inspect other players. Join their
+            // dependency sets before extracting islands in original tick order.
+            let first_player = nodes.len() + idle_entities.len();
+            let mut anchor = None;
+            let mut link = |slot| {
+                if let Some(first) = anchor {
+                    buffers.sets.union(first, slot);
+                } else {
+                    anchor = Some(slot);
+                }
+            };
+            for slot in first_player..first_player + players.len() {
+                link(slot);
+            }
+            if !targets.is_empty() {
+                for (slot, id) in nodes
+                    .iter()
+                    .map(|n| n.0)
+                    .chain(idle_entities.iter().map(|n| n.0))
+                    .enumerate()
+                {
+                    if targets.binary_search(&id).is_ok() {
+                        link(slot);
+                    }
+                }
+            }
         }
         Some(buffers.islands(nodes.len()))
     })

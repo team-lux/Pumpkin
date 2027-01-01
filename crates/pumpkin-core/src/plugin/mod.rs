@@ -31,7 +31,6 @@ mod deny_rules;
 mod entity_spawn_deny_rules;
 pub mod loader;
 pub mod mailbox;
-pub mod wasm_metrics;
 /// Constants for plugin permissions.
 ///
 /// Plugins can request these permissions in their metadata to access specific
@@ -42,6 +41,7 @@ mod remove_on_interaction_rules;
 mod rule_dimension_scope;
 mod server_stopping;
 mod unload;
+pub mod wasm_metrics;
 
 pub use deny_rules::{
     DenyActions, DenyRule, DenyRuleError, DenyRuleLease, DenyRuleOwnerId,
@@ -2503,6 +2503,17 @@ impl PluginManager {
             }
             Arc::new(new_handlers)
         });
+    }
+
+    pub(crate) fn has_handlers_outside<E: Payload + 'static>(&self, allowed: &[&str]) -> bool {
+        self.handlers
+            .load()
+            .get(E::get_name_static())
+            .is_some_and(|handlers| {
+                handlers
+                    .iter()
+                    .any(|h| h.source().is_none_or(|name| !allowed.contains(&name)))
+            })
     }
 
     #[must_use]

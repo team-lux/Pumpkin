@@ -217,7 +217,7 @@ impl Ticker {
             }
 
             // Charge packet work since the previous tick, but never the parked time.
-            server.update_tick_times(tick_duration_nanos + packet_work_nanos);
+            server.update_tick_times(tick_duration_nanos + packet_work_nanos, tick_start_nanos);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;

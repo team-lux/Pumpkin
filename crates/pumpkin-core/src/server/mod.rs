@@ -22,11 +22,11 @@ use crate::item::carried::{CarriedItemRemoval, remove_matching_carried_items};
 use crate::item::potion::PotionContents;
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
+use crate::net::java::JavaClient;
 #[cfg(target_os = "linux")]
 use crate::net::management::local_events::{
     LocalChatBridge, LocalConsoleCommandBridge, LocalEventBridge, LocalPlayerSnapshotBridge,
 };
-use crate::net::java::JavaClient;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
@@ -264,6 +264,8 @@ pub struct Server {
     pub tick_rate_manager: Arc<ServerTickRateManager>,
     /// Stores the duration of the last 100 ticks for performance analysis
     pub tick_times_nanos: std::sync::Mutex<[i64; 100]>,
+    /// Monotonic start times for the last 100 ticks.
+    tick_starts_nanos: std::sync::Mutex<[i64; 100]>,
     /// Aggregated tick times for efficient rolling average calculation
     pub aggregated_tick_times_nanos: AtomicI64,
     /// Total number of ticks processed by the server
@@ -622,6 +624,7 @@ impl Server {
             white_list,
             tick_rate_manager,
             tick_times_nanos: std::sync::Mutex::new([0; 100]),
+            tick_starts_nanos: std::sync::Mutex::new([0; 100]),
             aggregated_tick_times_nanos: AtomicI64::new(0),
             tick_count: AtomicI32::new(0),
             packet_wakeup: ticker::PacketWakeup::default(),
@@ -2830,9 +2833,15 @@ impl Server {
     }
 
     /// Updates the tick time statistics with the duration of the last tick.
-    pub fn update_tick_times(&self, tick_duration_nanos: i64) {
+    pub fn update_tick_times(&self, tick_duration_nanos: i64, tick_start_nanos: i64) {
+        let mut starts = self
+            .tick_starts_nanos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tick_count = self.tick_count.fetch_add(1, Ordering::Relaxed);
         let index = (tick_count % 100) as usize;
+        starts[index] = tick_start_nanos;
+        drop(starts);
 
         let mut tick_times = self
             .tick_times_nanos
@@ -2890,11 +2899,22 @@ impl Server {
 
     /// Returns the Ticks Per Second (TPS).
     pub fn get_tps(&self) -> f64 {
-        let mspt = self.get_mspt();
-        if mspt <= 0.0 {
+        let starts = self
+            .tick_starts_nanos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total_ticks = self.tick_count.load(Ordering::Relaxed) as usize;
+        let tick_count = total_ticks.min(100);
+        if tick_count < 2 {
             return 0.0;
         }
-        1000.0 / mspt
+        let first_index = (total_ticks - tick_count) % 100;
+        let last_index = (first_index + tick_count - 1) % 100;
+        let elapsed_nanos = starts[last_index] - starts[first_index];
+        if elapsed_nanos <= 0 {
+            return 0.0;
+        }
+        (tick_count - 1) as f64 * 1_000_000_000.0 / elapsed_nanos as f64
     }
 
     /// Returns a copy of the last 100 tick times.

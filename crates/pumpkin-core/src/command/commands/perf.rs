@@ -54,6 +54,16 @@ fn send_stopped_feedback(source: &CommandSource, result: PerfProfileResult) {
     source.send_feedback(feedback, false);
 }
 
+struct Diagnostic(fn() -> String);
+impl CommandExecutor for Diagnostic {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        context
+            .source
+            .send_feedback(TextComponent::text((self.0)()), false);
+        Ok(0)
+    }
+}
+
 struct PerfStartExecutor;
 
 impl CommandExecutor for PerfStartExecutor {
@@ -119,6 +129,10 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     dispatcher.register(
         command("perf", DESCRIPTION)
             .requires(PERMISSION)
+            .then(literal("wasm").executes(Diagnostic(crate::plugin::wasm_metrics::stats)))
+            .then(
+                literal("islands").executes(Diagnostic(crate::world::entity_islands::island_stats)),
+            )
             .then(literal("start").executes(PerfStartExecutor))
             .then(literal("stop").executes(PerfStopExecutor)),
     );

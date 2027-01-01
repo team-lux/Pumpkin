@@ -1852,6 +1852,30 @@ fn java_packet_header(handle: &QueuedEvent) -> Option<JavaPacketHeader> {
 impl DynEventHandler for WasmPluginEventHandler {
     fn handle_dyn<'a>(&'a self, server: &'a Arc<Server>, event: QueuedEvent) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            use pumpkin_core::plugin::{
+                events::server::{PacketReceivedEvent, PacketSentEvent},
+                wasm_metrics,
+            };
+            if self.source == "pumpkin-java-multiversion" {
+                use pumpkin_util::version::JavaMinecraftVersion;
+                let skip = if let Some(packet) = event.read::<PacketReceivedEvent>() {
+                    packet.player.client.java().is_none_or(|java| {
+                        java.version.load() == pumpkin_data::packet::CURRENT_MC_VERSION
+                    })
+                } else if let Some(packet) = event.read::<PacketSentEvent>() {
+                    packet
+                        .player
+                        .client
+                        .java()
+                        .is_none_or(|java| java.version.load() >= JavaMinecraftVersion::V_26_4)
+                } else {
+                    false
+                };
+                if skip {
+                    wasm_metrics::skipped_translation();
+                    return;
+                }
+            }
             if let Some(interests) = &self.interests {
                 let Some(header) = java_packet_header(&event) else {
                     return;
@@ -1864,6 +1888,7 @@ impl DynEventHandler for WasmPluginEventHandler {
                 }
             }
             let server = Arc::clone(server);
+            let _timer = wasm_metrics::EventTimer::start();
             let handler_id = self.handler_id;
             let plugin = Arc::clone(&self.plugin);
             let packet_writer = pumpkin_core::net::bedrock::current_packet_writer();

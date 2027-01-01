@@ -1840,19 +1840,23 @@ impl World {
         } else {
             Vec::new()
         };
-        let ordered_callbacks =
-            self.has_damage_target_admissions()
-                || entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
-                || (!passive_writers.is_empty()
-                    && entity_islands::plugins_observe_passive_block_writes(
-                        &server.plugin_manager,
-                    ))
-                || tickable.iter().any(|(i, _)| {
-                    entities_to_tick[*i]
-                        .get_mob()
-                        .is_some_and(|mob| mob.requires_serial_tick(&server.plugin_manager))
-                });
+        let ordered_callbacks = self.has_damage_target_admissions()
+            || entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
+            || (!passive_writers.is_empty()
+                && entity_islands::plugins_observe_passive_block_writes(&server.plugin_manager))
+            || tickable.iter().any(|(i, _)| {
+                entities_to_tick[*i]
+                    .get_mob()
+                    .is_some_and(|mob| mob.requires_serial_tick(&server.plugin_manager))
+            });
         let ordered = needs_ordered_entity_ticks || ordered_callbacks;
+        if ordered && !tickable.is_empty() {
+            entity_islands::note_serial_fallback(if ordered_callbacks {
+                entity_islands::SerialFallback::Gated
+            } else {
+                entity_islands::SerialFallback::RequiresSerial
+            });
+        }
         let planned_high_visibility =
             pumpkin_inventory::entity_equipment::has_high_mob_visibility_equipped();
         let islands = if !regional && !ordered {
@@ -1899,18 +1903,24 @@ impl World {
         tickable: &[(usize, Vector2<i32>)],
         schedule: &Mutex<entity_islands::Schedule>,
     ) -> Option<entity_islands::Islands> {
-        let plan_islands = !self.has_damage_target_admissions()
-            && !entity_islands::plugins_observe_entity_ticks(plugins)
-            && !tickable.iter().any(|(idx, _)| {
+        let gated = self.has_damage_target_admissions()
+            || entity_islands::plugins_observe_entity_ticks(plugins);
+        let serial = gated
+            || tickable.iter().any(|(idx, _)| {
                 entities_to_tick[*idx]
                     .get_mob()
                     .is_some_and(|mob| mob.requires_serial_tick(plugins))
-            })
+            });
+        let plan_islands = !serial
             && schedule
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .should_plan(tickable.len());
         if plan_islands {
+            entity_islands::note_plan_attempted();
+            let plan_started = std::time::Instant::now();
+            let mut passive_serial = false;
+            let mut global_failure = false;
             let islands = (|| {
                 let mut passive_writes = Vec::new();
                 let observes_writes = entity_islands::plugins_observe_passive_block_writes(plugins);
@@ -1919,6 +1929,7 @@ impl World {
                         && let Some(reach) = mob.passive_block_writes()
                     {
                         if observes_writes || mob.requires_serial_tick(plugins) {
+                            passive_serial = true;
                             return None;
                         }
                         passive_writes.push((entity.get_entity().entity_id, reach));
@@ -1950,7 +1961,8 @@ impl World {
                         report.block_write_check(entities_to_tick[*index].as_ref())
                     })
                     .collect();
-                let mut reaches = entity_islands::resolve(reports, islands_config)?;
+                let mut reaches =
+                    entity_islands::resolve_tracked(reports, islands_config, &mut global_failure)?;
                 entity_islands::prune_block_writes(
                     self,
                     &mut reaches,
@@ -1996,14 +2008,44 @@ impl World {
                     .sort_by_key(|island| std::cmp::Reverse(island.len()));
                 Some(islands)
             })();
+            entity_islands::note_plan_time(plan_started.elapsed());
+            let largest_island = islands.as_ref().map_or(0, |partitioned| {
+                partitioned.islands.first().map_or(0, Vec::len)
+            });
+            if let Some(partitioned) = &islands {
+                entity_islands::note_islands_partitioned(partitioned.islands.len(), largest_island);
+            }
             let parallel = schedule
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_plan(islands.as_ref().map_or(tickable.len(), |islands| {
-                    islands.islands.first().map_or(0, Vec::len)
-                }));
+                .record_plan(islands.as_ref().map_or(tickable.len(), |_| largest_island));
+            if islands.is_some() {
+                if parallel {
+                    entity_islands::note_plan_accepted();
+                } else {
+                    entity_islands::note_serial_fallback(entity_islands::SerialFallback::Dominant);
+                }
+            } else {
+                entity_islands::note_serial_fallback(if passive_serial {
+                    entity_islands::SerialFallback::Passive
+                } else if global_failure {
+                    entity_islands::SerialFallback::Global
+                } else {
+                    entity_islands::SerialFallback::Budget
+                });
+            }
             islands.filter(|_| parallel)
         } else {
+            let fallback = if tickable.len() < entity_islands::MIN_PARALLEL_ENTITIES {
+                entity_islands::SerialFallback::Small
+            } else if gated {
+                entity_islands::SerialFallback::Gated
+            } else if !serial {
+                entity_islands::SerialFallback::Cooldown
+            } else {
+                entity_islands::SerialFallback::RequiresSerial
+            };
+            entity_islands::note_serial_fallback(fallback);
             None
         }
     }

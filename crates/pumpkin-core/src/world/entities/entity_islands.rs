@@ -26,6 +26,7 @@
 //! that limit, the caller can tick the original list without splitting it.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(debug_assertions)]
 use std::sync::Arc;
@@ -173,7 +174,7 @@ impl PlanningBudget {
     }
 }
 
-const MIN_PARALLEL_ENTITIES: usize = 16;
+pub(crate) const MIN_PARALLEL_ENTITIES: usize = 16;
 const SERIAL_PROBE_INTERVAL: u8 = 20;
 const PARALLEL_SHARE_DIVISOR: usize = 4;
 
@@ -216,6 +217,91 @@ impl Schedule {
         };
         parallel
     }
+}
+
+// Cumulative relaxed counters for `/perf islands`; approximate under concurrency.
+static PLANS_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
+static PLANS_ACCEPTED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_ISLANDS: AtomicU64 = AtomicU64::new(0);
+static MAX_LARGEST_ISLAND: AtomicU64 = AtomicU64::new(0);
+static PLAN_TIME_NS: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static SERIAL_SMALL: AtomicU64 = AtomicU64::new(0);
+static SERIAL_COOLDOWN: AtomicU64 = AtomicU64::new(0);
+static SERIAL_GATED: AtomicU64 = AtomicU64::new(0);
+static SERIAL_REQUIRES_SERIAL: AtomicU64 = AtomicU64::new(0);
+static SERIAL_DOMINANT: AtomicU64 = AtomicU64::new(0);
+static SERIAL_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static SERIAL_BUDGET: AtomicU64 = AtomicU64::new(0);
+static SERIAL_PASSIVE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) enum SerialFallback {
+    Small,
+    Cooldown,
+    Gated,
+    RequiresSerial,
+    Dominant,
+    Global,
+    Budget,
+    Passive,
+}
+
+pub(crate) fn note_plan_attempted() {
+    PLANS_ATTEMPTED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_plan_accepted() {
+    PLANS_ACCEPTED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_islands_partitioned(total_islands: usize, largest_island: usize) {
+    TOTAL_ISLANDS.fetch_add(total_islands as u64, Ordering::Relaxed);
+    MAX_LARGEST_ISLAND.fetch_max(largest_island as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn note_plan_time(elapsed: std::time::Duration) {
+    let ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+    PLAN_TIME_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn note_serial_fallback(kind: SerialFallback) {
+    let counter = match kind {
+        SerialFallback::Small => &SERIAL_SMALL,
+        SerialFallback::Cooldown => &SERIAL_COOLDOWN,
+        SerialFallback::Gated => &SERIAL_GATED,
+        SerialFallback::RequiresSerial => &SERIAL_REQUIRES_SERIAL,
+        SerialFallback::Dominant => &SERIAL_DOMINANT,
+        SerialFallback::Global => &SERIAL_GLOBAL,
+        SerialFallback::Budget => &SERIAL_BUDGET,
+        SerialFallback::Passive => &SERIAL_PASSIVE,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_blocked_callbacks(count: usize) {
+    if count > 0 {
+        BLOCKED_CALLBACKS.fetch_add(count as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn island_stats() -> String {
+    format!(
+        "islands attempted={} accepted={} total={} max_largest={} plan_ns={} blocked={} serial_small={} serial_cooldown={} serial_gated={} serial_requires_serial={} serial_dominant={} serial_global={} serial_budget={} serial_passive={}",
+        PLANS_ATTEMPTED.load(Ordering::Relaxed),
+        PLANS_ACCEPTED.load(Ordering::Relaxed),
+        TOTAL_ISLANDS.load(Ordering::Relaxed),
+        MAX_LARGEST_ISLAND.load(Ordering::Relaxed),
+        PLAN_TIME_NS.load(Ordering::Relaxed),
+        BLOCKED_CALLBACKS.load(Ordering::Relaxed),
+        SERIAL_SMALL.load(Ordering::Relaxed),
+        SERIAL_COOLDOWN.load(Ordering::Relaxed),
+        SERIAL_GATED.load(Ordering::Relaxed),
+        SERIAL_REQUIRES_SERIAL.load(Ordering::Relaxed),
+        SERIAL_DOMINANT.load(Ordering::Relaxed),
+        SERIAL_GLOBAL.load(Ordering::Relaxed),
+        SERIAL_BUDGET.load(Ordering::Relaxed),
+        SERIAL_PASSIVE.load(Ordering::Relaxed),
+    )
 }
 
 /// Keep list order when a plugin can observe the order of entity ticks.
@@ -655,10 +741,19 @@ impl PlanningBuffers {
 /// planner exceeds its limit on the number of checks.
 #[must_use]
 pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Option<Vec<TickReach>> {
+    resolve_tracked(reports, config, &mut false)
+}
+
+pub(in crate::world) fn resolve_tracked(
+    reports: Vec<EntityReach>,
+    config: &EntityIslandsConfig,
+    global: &mut bool,
+) -> Option<Vec<TickReach>> {
     if reports.iter().any(|report| match report {
         EntityReach::Audited(reach) => reach.global,
         EntityReach::Conservative(reach) => reach.global,
     }) {
+        *global = true;
         return None;
     }
     let mut budget = PlanningBudget::for_nodes(reports.len());

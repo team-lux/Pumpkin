@@ -31,6 +31,7 @@ mod deny_rules;
 mod entity_spawn_deny_rules;
 pub mod loader;
 pub mod mailbox;
+pub mod wasm_metrics;
 /// Constants for plugin permissions.
 ///
 /// Plugins can request these permissions in their metadata to access specific

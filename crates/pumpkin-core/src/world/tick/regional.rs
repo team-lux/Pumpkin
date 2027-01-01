@@ -62,7 +62,7 @@ use super::{
 use crate::{
     entity::{EntityBase, player::Player},
     world::{
-        PendingWeather,
+        PendingWeather, entity_islands,
         entity_tracker::{TrackingBatch, TrackingGroups, TrackingRegion},
         region::{RegionAccessError, group_region_work},
     },
@@ -1310,7 +1310,7 @@ impl LocalEntityTicks {
     }
 
     fn into_pending_batch(self, plan: &TickPlan) -> EntityTickBatch {
-        match self.pending {
+        let batch = match self.pending {
             Some(work) => *work,
             // The region was busy or changed before the first entity could tick.
             None => EntityTickBatch {
@@ -1318,7 +1318,9 @@ impl LocalEntityTicks {
                 tracking: vec![self.tracking_group],
                 ..EntityTickBatch::default()
             },
-        }
+        };
+        entity_islands::note_blocked_callbacks(batch.entities.len());
+        batch
     }
 }
 

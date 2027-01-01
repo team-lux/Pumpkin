@@ -195,6 +195,53 @@ static NEXT_DENY_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_ENTITY_SPAWN_DENY_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_REMOVE_ON_INTERACTION_RULE_OWNER: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Default)]
+pub struct MeteredLimits {
+    pub inner: wasmtime::StoreLimits,
+    pub bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+impl wasmtime::ResourceLimiter for MeteredLimits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let approved = self.inner.memory_growing(current, desired, maximum)?;
+        if approved && maximum.is_none_or(|max| desired <= max) {
+            // A failed grow notification need not correspond to the last request.
+            self.bytes.fetch_add(
+                desired.saturating_sub(current),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Ok(approved)
+    }
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.memory_grow_failed(error)
+    }
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.table_grow_failed(error)
+    }
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
+}
+
 pub struct PluginHostState {
     pub(crate) sign_probes: std::collections::HashMap<u32, Vec<bytes::Bytes>>,
     pub storage_issuer: Arc<()>,
@@ -202,7 +249,7 @@ pub struct PluginHostState {
     pub wasi_http_ctx: WasiHttpCtx,
     pub wasi_http_hooks: PluginHttpHooks,
     pub resource_table: ResourceTable,
-    pub limits: wasmtime::StoreLimits,
+    pub limits: MeteredLimits,
     pub plugin: Option<Weak<WasmPlugin>>,
     pub(crate) alert_recipients: Option<(u64, Vec<::uuid::Uuid>)>,
     pub mailbox_context: Option<Weak<Context>>,
@@ -255,7 +302,7 @@ impl PluginHostState {
             wasi_http_ctx: WasiHttpCtx::new(),
             wasi_http_hooks: PluginHttpHooks::new(),
             resource_table,
-            limits: wasmtime::StoreLimitsBuilder::new().build(),
+            limits: MeteredLimits::default(),
             plugin: None,
             alert_recipients: None,
             mailbox_context: None,

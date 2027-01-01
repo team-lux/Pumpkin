@@ -737,11 +737,17 @@ pub async fn on_load(
                 guest.with(|mut store| {
                     if let Some(mb) = max_memory_mb {
                         let limit_bytes = (mb as usize).saturating_mul(1024 * 1024);
-                        store.data_mut().limits = wasmtime::StoreLimitsBuilder::new()
+                        store.data_mut().limits.inner = wasmtime::StoreLimitsBuilder::new()
                             .memory_size(limit_bytes)
                             .build();
                     }
 
+                    if !is_native {
+                        pumpkin_core::plugin::wasm_metrics::register_memory(
+                            &load_context,
+                            &store.data_mut().limits.bytes,
+                        );
+                    }
                     store.data_mut().permissions = filtered_permissions;
                     store.data_mut().wasi_ctx = wasi_ctx;
                     store.data_mut().wasi_http_hooks.allow_outbound = allow_http_outbound;

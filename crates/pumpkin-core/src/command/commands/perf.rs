@@ -54,6 +54,30 @@ fn send_stopped_feedback(source: &CommandSource, result: PerfProfileResult) {
     source.send_feedback(feedback, false);
 }
 
+struct Memory;
+impl CommandExecutor for Memory {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let rows = crate::plugin::wasm_metrics::memory(context.server());
+        let mib = |bytes: usize| bytes as f64 / 1_048_576.0;
+        let total = rows.iter().map(|row| row.1).sum();
+        context.source.send_feedback(
+            TextComponent::text(format!(
+                "Estimated Wasm linear memory: {:.2} MiB ({} stores, excludes host RAM)",
+                mib(total),
+                rows.len()
+            )),
+            false,
+        );
+        for (name, bytes) in rows {
+            context.source.send_feedback(
+                TextComponent::text(format!("{name}: {:.2} MiB", mib(bytes))),
+                false,
+            );
+        }
+        Ok(0)
+    }
+}
+
 struct Diagnostic(fn() -> String);
 impl CommandExecutor for Diagnostic {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
@@ -129,6 +153,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     dispatcher.register(
         command("perf", DESCRIPTION)
             .requires(PERMISSION)
+            .then(literal("memory").executes(Memory))
             .then(literal("wasm").executes(Diagnostic(crate::plugin::wasm_metrics::stats)))
             .then(
                 literal("islands").executes(Diagnostic(crate::world::entity_islands::island_stats)),

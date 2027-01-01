@@ -1668,23 +1668,23 @@ impl World {
             let ticking_server = server.clone();
             self.run_simulation(move |world| {
                 let unload_hold = world.level.hold_unloads();
-                let cap_visibility =
-                    executing.islands.is_some() && !executing.planned_high_visibility;
-                let batches = executing.islands.as_ref().map_or_else(
-                    || vec![(0..executing.tickable.len()).collect()],
-                    |islands| islands.islands.clone(),
-                );
-                batches.par_iter().with_max_len(1).try_for_each(|batch| {
-                    unload_hold.with_chunk_read_cache(|| {
-                        let _vis_cap = cap_visibility.then(
-                            crate::entity::ai::target_predicate::ParallelVisibilityCapGuard::enter,
-                        );
-                        let _scope = EntityTickScope;
-                        batch.iter().try_for_each(|&index| {
-                            world.tick_entity_turn(&executing, index, &ticking_server, None)
+                let tick = |index| world.tick_entity_turn(&executing, index, &ticking_server, None);
+                if let Some(plan) = &executing.islands {
+                    plan.islands.par_iter().with_max_len(1).try_for_each(|batch| {
+                        unload_hold.with_chunk_read_cache(|| {
+                            let _vis_cap = (!executing.planned_high_visibility).then(
+                                crate::entity::ai::target_predicate::ParallelVisibilityCapGuard::enter,
+                            );
+                            let _scope = EntityTickScope;
+                            batch.iter().copied().try_for_each(tick)
                         })
-                    })
-                })?;
+                    })?;
+                } else {
+                    unload_hold.with_chunk_read_cache(|| {
+                        let _scope = EntityTickScope;
+                        (0..executing.tickable.len()).try_for_each(tick)
+                    })?;
+                }
                 drop(unload_hold);
                 world.finish_entity_ticks(&executing);
                 Ok::<_, pumpkin_scheduler::SchedulerError>(())
@@ -1940,9 +1940,14 @@ impl World {
                     }
                 }
                 let unload_hold = self.level.hold_unloads();
+                // Keep contact-cache locality without giving a single worker the entire small plan.
+                let batch = tickable
+                    .len()
+                    .div_ceil(rayon::current_num_threads())
+                    .clamp(16, 64);
                 let reports: Vec<_> = tickable
-                    .par_chunks(64)
-                    .flat_map(|chunk| {
+                    .par_chunks(batch)
+                    .flat_map_iter(|chunk| {
                         unload_hold.with_chunk_read_cache(|| {
                             let _contact_cache = entity_islands::ContactSectionCacheGuard::new();
                             chunk

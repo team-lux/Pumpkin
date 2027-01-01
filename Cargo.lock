@@ -3046,8 +3046,8 @@ dependencies = [
  "rayon",
  "rustls",
  "tempfile",
- "tikv-jemallocator",
  "terminal_size",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "zip",
@@ -3179,6 +3179,7 @@ dependencies = [
  "pumpkin-macros",
  "pumpkin-nbt",
  "pumpkin-protocol",
+ "pumpkin-scheduler",
  "pumpkin-util",
  "pumpkin-world",
  "rand 0.10.5",
@@ -3213,6 +3214,7 @@ dependencies = [
 name = "pumpkin-data"
 version = "0.3.1+26.4.1-26.70"
 dependencies = [
+ "arc-swap",
  "crc32c",
  "criterion",
  "flate2",
@@ -3366,6 +3368,7 @@ name = "pumpkin-plugin-runtime"
 version = "0.3.1+26.4.1-26.70"
 dependencies = [
  "futures",
+ "pumpkin-scheduler",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3417,6 +3420,7 @@ name = "pumpkin-scheduler"
 version = "0.3.1+26.4.1-26.70"
 dependencies = [
  "futures",
+ "rayon",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3504,6 +3508,7 @@ dependencies = [
  "pumpkin-data",
  "pumpkin-datafix",
  "pumpkin-nbt",
+ "pumpkin-scheduler",
  "pumpkin-util",
  "rand 0.10.5",
  "rayon",

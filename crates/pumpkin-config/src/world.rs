@@ -36,6 +36,12 @@ pub struct LevelConfig {
     #[serde(default)]
     #[toml(default = Self::default().mob_spawning)]
     pub mob_spawning: MobSpawningConfig,
+    /// Tick separate regions in parallel. If a region falls behind, other regions
+    /// can start their next tick unless they need to interact with it.
+    /// With plugins loaded, all regions finish before the next tick.
+    #[serde(default, alias = "region_tick_preparation")]
+    #[toml(default = Self::default().region_tick_scheduler, alias = "region_tick_preparation")]
+    pub region_tick_scheduler: bool,
     // TODO: More options
 }
 
@@ -279,6 +285,7 @@ impl Default for LevelConfig {
             anti_xray: AntiXrayConfig::default(),
             chunk_io_threads: 0,
             mob_spawning: MobSpawningConfig::default(),
+            region_tick_scheduler: false,
         }
     }
 }

@@ -49,6 +49,8 @@ impl ItemBehaviour for GoatHornItem {
             player.sync_hand_slot(snapshot.slot(), current);
             return;
         }
+        // TODO: instruments a data pack adds do not play: their sound, range and duration are
+        // only in the registry entry.
         let stack = snapshot.stack();
         let Some(instrument) = stack
             .get_data_component::<InstrumentImpl>()
@@ -94,7 +96,7 @@ impl ItemBehaviour for GoatHornItem {
             volume,
             1.0,
         );
-        world.emit_game_event(GameEvent::InstrumentPlay.name(), pos);
+        world.game_event(Some(player), GameEvent::InstrumentPlay, pos);
         if duration > 0 {
             player.start_cooldown(cooldown_group, duration);
         }

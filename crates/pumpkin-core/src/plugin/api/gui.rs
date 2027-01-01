@@ -384,22 +384,24 @@ impl ScreenHandler for PluginScreenHandler {
         self.sync_state();
     }
 
-    fn on_closed(&mut self, player: &dyn InventoryPlayer) {
+    fn on_closed(&mut self, player: &dyn InventoryPlayer) -> Vec<ItemStack> {
         self.closed = true;
-        if self.storage_cursor {
-            // The visible cursor mirrors player NBT; vanilla offer/drop would duplicate it.
+        let items = if self.storage_cursor {
+            // The visible cursor mirrors player NBT; returning it would duplicate it.
             *self
                 .behaviour
                 .cursor_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+            Vec::new()
         } else {
-            self.default_on_closed(player);
-        }
+            self.take_cursor_items()
+        };
         if Self::protected(self) {
             player.get_inventory().return_storage_cursor();
         }
         self.inventory.on_close();
+        items
     }
 
     fn as_any(&self) -> &dyn Any {

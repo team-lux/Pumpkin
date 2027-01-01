@@ -749,6 +749,8 @@ pub(crate) async fn in_active_context<R>(
     accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
     future: impl std::future::Future<Output = R>,
 ) -> wasmtime::Result<R> {
+    // Keep a single copy of the host future across the nested plugin and region scopes.
+    let future = std::pin::pin!(future);
     active_plugin(accessor)?
         .store
         .in_active_context(async {

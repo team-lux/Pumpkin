@@ -70,7 +70,7 @@ impl BundleItem {
                     0.8,
                     0.8 + rand::random::<f32>() * 0.4,
                 );
-                player.drop_item(extracted_stack);
+                player.throw_item(extracted_stack);
                 let current = player.inventory.get_slot(committed.slot());
                 player.sync_hand_slot(committed.slot(), current);
                 player.increment_stat(
@@ -114,7 +114,7 @@ impl BundleItem {
                     0.8,
                     0.8 + rand::random::<f32>() * 0.4,
                 );
-                player.drop_item(extracted_stack);
+                player.throw_item(extracted_stack);
                 let slot_index = match hand {
                     Hand::Right => player.inventory.get_selected_slot() as usize,
                     Hand::Left => PlayerInventory::OFF_HAND_SLOT,
@@ -129,7 +129,7 @@ impl BundleItem {
 
 impl ItemMetadata for BundleItem {
     fn ids() -> Box<[u16]> {
-        tag::Item::MINECRAFT_BUNDLES.1.into()
+        tag::Item::MINECRAFT_BUNDLES.built_in_ids().into()
     }
 }
 

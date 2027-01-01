@@ -1915,12 +1915,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         effect: pumpkin::plugin::status_effect::StatusEffectType,
     ) -> wasmtime::Result<()> {
         let player = self.get(&player)?;
-        let effect_type = super::status_effect::from_wasm_status_effect_type(effect);
-        if let Some(status_effect) =
-            pumpkin_data::effect::StatusEffect::from_name(effect_type.to_name())
-        {
-            player.remove_effect(status_effect);
-        }
+        let status_effect = super::status_effect::from_wasm_status_effect_type(effect);
+        player.remove_effect(status_effect);
         Ok(())
     }
 
@@ -1936,11 +1932,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         effect: pumpkin::plugin::status_effect::StatusEffectType,
     ) -> wasmtime::Result<bool> {
         let player = self.get(&player)?;
-        let effect_type = super::status_effect::from_wasm_status_effect_type(effect);
-        Ok(
-            pumpkin_data::effect::StatusEffect::from_name(effect_type.to_name())
-                .is_some_and(|status_effect| player.has_effect(status_effect)),
-        )
+        let status_effect = super::status_effect::from_wasm_status_effect_type(effect);
+        Ok(player.has_effect(status_effect))
     }
 
     fn get_effect(
@@ -1949,11 +1942,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         effect: pumpkin::plugin::status_effect::StatusEffectType,
     ) -> wasmtime::Result<Option<pumpkin::plugin::status_effect::StatusEffectInstance>> {
         let player = self.get(&player)?;
-        let effect_type = super::status_effect::from_wasm_status_effect_type(effect);
-        if let Some(status_effect) =
-            pumpkin_data::effect::StatusEffect::from_name(effect_type.to_name())
-            && let Some(eff) = player.get_effect(status_effect)
-        {
+        let status_effect = super::status_effect::from_wasm_status_effect_type(effect);
+        if let Some(eff) = player.get_effect(status_effect) {
             return Ok(super::status_effect::to_wasm_status_effect_instance(&eff));
         }
         Ok(None)
@@ -3648,12 +3638,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         effect: pumpkin::plugin::status_effect::StatusEffectInstance,
     ) -> wasmtime::Result<()> {
         let player = accessor.get_res(&player)?;
-        let effect_type = super::status_effect::from_wasm_status_effect_type(effect.effect_type);
-        let Some(status_effect) =
-            pumpkin_data::effect::StatusEffect::from_name(effect_type.to_name())
-        else {
-            return Ok(());
-        };
+        let status_effect = super::status_effect::from_wasm_status_effect_type(effect.effect_type);
         let effect = pumpkin_data::potion::Effect {
             effect_type: status_effect,
             duration: effect.duration as i32,
@@ -3802,17 +3787,23 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         run_blocking(accessor, move || {
             if nation_travel {
                 if pumpkin_core::lux_combat::remaining_ms(player.gameprofile.id) == 0 {
-                    runtime.block_on(player.teleport_nation_world(world, position, yaw, pitch));
+                    pumpkin_plugin_runtime::block_on_with_region(
+                        &runtime,
+                        player.teleport_nation_world(world, position, yaw, pitch),
+                    );
                 }
                 return;
             }
-            runtime.block_on(player.teleport_world_with_cause(
-                world,
-                position,
-                Some(yaw),
-                Some(pitch),
-                pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
-            ));
+            pumpkin_plugin_runtime::block_on_with_region(
+                &runtime,
+                player.teleport_world_with_cause(
+                    world,
+                    position,
+                    Some(yaw),
+                    Some(pitch),
+                    pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
+                ),
+            );
         })
         .await
     }
@@ -3824,7 +3815,10 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         let player = accessor.get_res(&player)?;
         let runtime = tokio::runtime::Handle::current();
 
-        run_blocking(accessor, move || runtime.block_on(player.respawn())).await
+        run_blocking(accessor, move || {
+            pumpkin_plugin_runtime::block_on_with_region(&runtime, player.respawn())
+        })
+        .await
     }
 
     async fn open_gui(
@@ -4554,7 +4548,8 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
         })?;
 
         let operation = async move {
-            if let Some(server) = player.world().server.upgrade() {
+            let server = player.world().server.upgrade();
+            if let Some(server) = server {
                 let mut event =
                     pumpkin_core::plugin::api::events::dialog::dialog_show::DialogShowEvent::new(
                         player.clone(),
@@ -4607,7 +4602,8 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
         })?;
 
         let operation = async move {
-            if let Some(server) = player.world().server.upgrade() {
+            let server = player.world().server.upgrade();
+            if let Some(server) = server {
                 let mut event =
                     pumpkin_core::plugin::api::events::dialog::dialog_clear::DialogClearEvent::new(
                         player.clone(),

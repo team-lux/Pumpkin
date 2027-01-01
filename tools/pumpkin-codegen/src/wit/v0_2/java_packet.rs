@@ -167,6 +167,13 @@ fn process_struct(
     }
 
     let fields_list = match s.fields {
+        // Keep the v0.2 list representation when the packet borrows a tag snapshot.
+        Fields::Named(mut fields) if s.ident == "CUpdateTags" || s.ident == "CUpdateTagsPlay" => {
+            for field in &mut fields.named {
+                field.ty = syn::parse_quote!(&'a [pumpkin_data::tag::RegistryKey]);
+            }
+            collect_fields(&fields.named, defined_types)
+        }
         // WIT 0.2 exposes a single speed and no randomization mode.
         Fields::Named(fields) if s.ident == "CParticle" => {
             let fields = fields

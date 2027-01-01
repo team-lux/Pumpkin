@@ -58,7 +58,7 @@ impl CommandExecutor for WasmCommandExecutor {
         let plugin = Arc::clone(&self.plugin);
 
         tokio::task::block_in_place(|| {
-            self.server.runtime.block_on(async {
+            pumpkin_plugin_runtime::block_on_with_region(&self.server.runtime, async {
                 self.plugin
                     .store
                     .call_guest(move |mut guest| {
@@ -140,7 +140,7 @@ impl SuggestionProvider for WasmCommandSuggestionProvider {
 
         // The console asks for suggestions from its own thread, outside Tokio
         tokio::task::block_in_place(|| {
-            self.server.runtime.block_on(async {
+            pumpkin_plugin_runtime::block_on_with_region(&self.server.runtime, async {
                 match self
                     .plugin
                     .store

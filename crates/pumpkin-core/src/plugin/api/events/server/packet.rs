@@ -8,11 +8,14 @@ use crate::entity::player::Player;
 
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct PacketReceivedEvent {
     pub player: Arc<Player>,
     /// Monotonic microseconds from Java play reader start to frame decode.
     pub ingress_us: Option<u64>,
+    #[event(writable)]
     pub packet_id: i32,
+    #[event(writable)]
     pub payload: Bytes,
 }
 
@@ -30,11 +33,16 @@ impl PacketReceivedEvent {
 
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct PacketSentEvent {
     pub player: Arc<Player>,
+    #[event(writable)]
     pub packet_id: i32,
+    #[event(writable)]
     pub payload: Bytes,
     pub packet: Arc<dyn std::any::Any + Send + Sync>,
+    /// Sent right after this packet, even when it is cancelled.
+    #[event(writable)]
     pub extra_packets: Vec<(i32, Bytes)>,
 }
 
@@ -65,11 +73,14 @@ impl PacketSentEvent {
 /// A Java packet from a client below `CURRENT_MC_VERSION` before play, in the client's format.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct JavaConnectionPacketReceivedEvent {
     pub connection_id: u64,
     pub version: JavaMinecraftVersion,
     pub state: ConnectionState,
+    #[event(writable)]
     pub packet_id: i32,
+    #[event(writable)]
     pub payload: Bytes,
 }
 
@@ -96,12 +107,16 @@ impl JavaConnectionPacketReceivedEvent {
 /// The login encryption request and response are in the 26.3 format, which has the RSA fields.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct JavaConnectionPacketSentEvent {
     pub connection_id: u64,
     pub version: JavaMinecraftVersion,
     pub state: ConnectionState,
+    #[event(writable)]
     pub packet_id: i32,
+    #[event(writable)]
     pub payload: Bytes,
+    #[event(writable)]
     pub extra_packets: Vec<(i32, Bytes)>,
 }
 
@@ -128,11 +143,14 @@ impl JavaConnectionPacketSentEvent {
 /// A Bedrock packet from a client on a non-current protocol before play, in the client's format.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct BedrockConnectionPacketReceivedEvent {
     pub connection_id: u64,
     pub protocol_version: u32,
     pub version: BedrockMinecraftVersion,
+    #[event(writable)]
     pub packet_id: i32,
+    #[event(writable)]
     pub payload: Bytes,
 }
 
@@ -158,12 +176,16 @@ impl BedrockConnectionPacketReceivedEvent {
 /// A Bedrock packet to a client on a non-current protocol before play, in the current server format.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct BedrockConnectionPacketSentEvent {
     pub connection_id: u64,
     pub protocol_version: u32,
     pub version: BedrockMinecraftVersion,
+    #[event(writable)]
     pub packet_id: i32,
+    #[event(writable)]
     pub payload: Bytes,
+    #[event(writable)]
     pub extra_packets: Vec<(i32, Bytes)>,
 }
 

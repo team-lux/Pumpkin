@@ -190,7 +190,7 @@ impl LightningBoltEntity {
 }
 
 impl EntityBase for LightningBoltEntity {
-    fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {
+    fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
         let entity = &self.entity;
         let life = self.life.load(Ordering::Relaxed);
 
@@ -222,6 +222,8 @@ impl EntityBase for LightningBoltEntity {
 
             self.power_lightning_rod(&world);
             self.clear_copper_on_lightning_strike(&world);
+            entity
+                .emit_own_game_event(caller, pumpkin_data::game_event::GameEvent::LightningStrike);
         }
 
         let new_life = life - 1;

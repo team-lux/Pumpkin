@@ -20,15 +20,37 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
 
-use pumpkin_data::data_component_impl::{EquipmentSlot, EquippableImpl};
+use pumpkin_data::data_component_impl::{EquipmentSlot, EquippableImpl, MobVisibilityImpl};
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::trim_material::TrimMaterial;
 use pumpkin_data::trim_pattern::TrimPattern;
 
 use crate::storage_identity::{StorageIdentity, next_generation};
+
+/// Active count of equipped stacks with `mob_visibility > 1.0`.
+static HIGH_MOB_VISIBILITY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn is_high_mob_visibility(stack: &ItemStack) -> bool {
+    !stack.is_empty()
+        && stack
+            .get_data_component::<MobVisibilityImpl>()
+            .is_some_and(|vis| vis.visibility > 1.0)
+}
+
+/// Returns `true` if any entity currently has an item equipped that increases mob visibility above `1.0`.
+#[must_use]
+pub fn has_high_mob_visibility_equipped() -> bool {
+    HIGH_MOB_VISIBILITY_COUNT.load(Ordering::Acquire) > 0
+}
+
+fn count_high_mob_visibility<'a>(stacks: impl Iterator<Item = &'a ItemStack>) -> usize {
+    stacks.filter(|stack| is_high_mob_visibility(stack)).count()
+}
 
 /// One humanoid armor slot's trim choice.
 ///
@@ -561,11 +583,34 @@ pub struct ArmorSlotTransition {
 ///
 /// Clones are independent value copies; storage identity belongs to the
 /// surrounding [`EntityEquipment`] instance.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct EquipmentData {
     equipment: HashMap<EquipmentSlot, ItemStack>,
     generations: HashMap<EquipmentSlot, u64>,
     trim_policy: Option<ArmorTrimPolicy>,
+}
+
+impl Clone for EquipmentData {
+    fn clone(&self) -> Self {
+        let high = count_high_mob_visibility(self.equipment.values());
+        if high > 0 {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_add(high, Ordering::Release);
+        }
+        Self {
+            equipment: self.equipment.clone(),
+            generations: self.generations.clone(),
+            trim_policy: self.trim_policy,
+        }
+    }
+}
+
+impl Drop for EquipmentData {
+    fn drop(&mut self) {
+        let high = count_high_mob_visibility(self.equipment.values());
+        if high > 0 {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_sub(high, Ordering::AcqRel);
+        }
+    }
 }
 
 impl EquipmentData {
@@ -607,16 +652,30 @@ impl EquipmentData {
 
     fn put(&mut self, slot: &EquipmentSlot, stack: ItemStack) -> ItemStack {
         self.bump_generation(slot);
-        self.equipment
+        let new_high = is_high_mob_visibility(&stack);
+        if new_high {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_add(1, Ordering::Release);
+        }
+        let previous = self
+            .equipment
             .insert(slot.clone(), stack)
-            .unwrap_or_else(|| ItemStack::EMPTY.clone())
+            .unwrap_or_else(|| ItemStack::EMPTY.clone());
+        if is_high_mob_visibility(&previous) {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        previous
     }
 
     fn remove(&mut self, slot: &EquipmentSlot) -> ItemStack {
         self.bump_generation(slot);
-        self.equipment
+        let removed = self
+            .equipment
             .remove(slot)
-            .unwrap_or_else(|| ItemStack::EMPTY.clone())
+            .unwrap_or_else(|| ItemStack::EMPTY.clone());
+        if is_high_mob_visibility(&removed) {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        removed
     }
 
     fn get_mut(&mut self, slot: &EquipmentSlot) -> Option<&mut ItemStack> {
@@ -640,6 +699,10 @@ impl EquipmentData {
         for slot in taken.keys() {
             self.bump_generation(slot);
         }
+        let high = count_high_mob_visibility(taken.values());
+        if high > 0 {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_sub(high, Ordering::AcqRel);
+        }
         taken
     }
 
@@ -647,6 +710,10 @@ impl EquipmentData {
         let slots: Vec<_> = self.equipment.keys().cloned().collect();
         for slot in &slots {
             self.bump_generation(slot);
+        }
+        let high = count_high_mob_visibility(self.equipment.values());
+        if high > 0 {
+            HIGH_MOB_VISIBILITY_COUNT.fetch_sub(high, Ordering::AcqRel);
         }
         self.equipment.clear();
     }

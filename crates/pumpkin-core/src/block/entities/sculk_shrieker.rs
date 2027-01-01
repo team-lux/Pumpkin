@@ -350,7 +350,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .world_age = time + elapsed;
-            f.world.tick(&f.server);
+            f.world.tick(&f.server).await?;
             observed.push(f.shrieking());
         }
         f.world.level.shutdown().await;
@@ -398,7 +398,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .world_age = time * 2 + 1;
-            f.world.tick(&server);
+            f.world.tick(&server).await?;
             let shrieks = positions
                 .iter()
                 .filter(|pos| {
@@ -903,7 +903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shrieker_placement_waterlogs_in_flowing_water()
+    async fn shrieker_placement_only_waterlogs_in_source_water()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::block::{BlockIsReplacing, BlockPlaceContext, OnPlaceArgs};
         use pumpkin_data::BlockDirection;
@@ -925,9 +925,10 @@ mod tests {
                 replacing: BlockIsReplacing::Water(level),
                 place_context: &place_context,
             });
-            assert!(
+            assert_eq!(
                 SculkShriekerLikeProperties::from_state_id(state).waterlogged,
-                "Water level {level} must waterlog a placed shrieker"
+                level == 0,
+                "Unexpected waterlogging at water level {level}"
             );
         }
         f.world.level.shutdown().await;

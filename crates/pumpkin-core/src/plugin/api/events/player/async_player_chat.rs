@@ -41,6 +41,7 @@ impl ChatDecoration {
 /// An asynchronous event that occurs when a player sends a chat message.
 #[cancellable]
 #[derive(Event, Clone)]
+#[event(writeback = "selective")]
 pub struct AsyncPlayerChatEvent {
     /// The player sending the message.
     pub player: Arc<Player>,
@@ -48,6 +49,7 @@ pub struct AsyncPlayerChatEvent {
     message: String,
 
     /// The formatted chat message.
+    #[event(writable)]
     pub format: TextComponent,
 
     decoration: Option<ChatDecoration>,

@@ -185,6 +185,9 @@ impl TaskScheduler {
             }
         }
 
+        if tasks_to_run.is_empty() {
+            return tasks_to_run;
+        }
         let mut disabled_plugins = self
             .disabled_plugins
             .lock()
@@ -193,21 +196,25 @@ impl TaskScheduler {
         tasks_to_run
     }
 
-    /// Queues a repeating task for its next run, unless its plugin has been disabled in the meantime.
-    pub fn reschedule(&self, mut task: ScheduledTask, current_tick: u64) {
-        let Some(period) = task.period else {
+    fn reschedule_batch(&self, due: Vec<ScheduledTask>, current_tick: u64) {
+        if !due.iter().any(|t| t.period.is_some()) {
             return;
-        };
-        task.next_tick = current_tick + period;
-        let mut disabled_plugins = self
+        }
+        let mut disabled = self
             .disabled_plugins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !Self::is_plugin_disabled(&mut disabled_plugins, &task.plugin) {
-            self.tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(task);
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for mut task in due {
+            if let Some(period) = task.period
+                && !Self::is_plugin_disabled(&mut disabled, &task.plugin)
+            {
+                task.next_tick = current_tick + period;
+                tasks.push(task);
+            }
         }
     }
 }
@@ -215,10 +222,11 @@ impl TaskScheduler {
 /// Runs the plugin tasks that are due on this tick.
 pub fn tick(scheduler: &TaskScheduler, server: &Arc<Server>) {
     let current_tick = server.tick_count.load(AtomicOrdering::Relaxed) as u64;
-    for task in scheduler.take_due_tasks(current_tick) {
-        run_task(server, &task);
-        scheduler.reschedule(task, current_tick);
+    let due = scheduler.take_due_tasks(current_tick);
+    for task in &due {
+        run_task(server, task);
     }
+    scheduler.reschedule_batch(due, current_tick);
 }
 
 fn run_task(server: &Arc<Server>, task: &ScheduledTask) {

@@ -153,7 +153,7 @@ impl WasmPluginLoader {
         }
         Self {
             verify_signatures,
-            legacy_sync_reentry: LegacySyncReentry::new(),
+            legacy_sync_reentry: LegacySyncReentry::concurrent(),
             task_scheduler: Arc::new(TaskScheduler::new()),
         }
     }

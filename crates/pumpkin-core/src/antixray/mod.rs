@@ -13,6 +13,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::chunk::ChunkData;
+use pumpkin_world::chunk_system::ChunkPos;
 use pumpkin_world::level::Level;
 use tracing::warn;
 
@@ -25,6 +26,7 @@ use layer::{LayerRandom, LayerSweeper, NeighborPlanes};
 pub const BYPASS_PERMISSION: &str = "pumpkin:antixray.bypass";
 
 const SECTION_SIZE: usize = 16;
+const HORIZONTAL: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 const MAX_UPDATE_RADIUS: u8 = 2;
 
 /// One bit per replaced block, in the sweep's Y/Z/X order.
@@ -85,6 +87,7 @@ pub struct SectionPacketInfo {
 
 /// Per-world anti-xray settings, precomputed for the state registry.
 pub struct AntiXray {
+    pending_edges: dashmap::DashSet<(ChunkPos, ChunkPos)>,
     engine_mode: EngineMode,
     max_block_height: i32,
     max_block_height_update_position: i32,
@@ -163,6 +166,7 @@ impl AntiXray {
         let update_radius = config.update_radius.min(MAX_UPDATE_RADIUS);
 
         Some(Self {
+            pending_edges: dashmap::DashSet::new(),
             engine_mode,
             max_block_height,
             max_block_height_update_position: max_block_height + i32::from(update_radius) - 1,
@@ -283,11 +287,94 @@ impl AntiXray {
         }
     }
 
-    /// Whether an anti-xray viewer receives a filler instead of `state` at `position`.
-    ///
-    /// Matches the chunk serializer: only a solid obfuscated state below `max_block_height`
-    /// is hidden, and only unless it touches a non-solid block on any face. Unloaded chunk
-    /// edges count as transparent here just as they do in the serializer's neighbour planes.
+    fn unknown_edge(&self, level: &Level, source: ChunkPos, neighbor: ChunkPos) -> bool {
+        if level.is_chunk_loaded(&neighbor) {
+            return false;
+        }
+        // Register before rechecking so publication cannot race past the waiter.
+        self.pending_edges.insert((source, neighbor));
+        if !level.is_chunk_loaded(&source) {
+            self.pending_edges.remove(&(source, neighbor));
+        }
+        !level.is_chunk_loaded(&neighbor)
+    }
+
+    pub(crate) fn forget_edges(&self, source: ChunkPos) {
+        for (dx, dz) in HORIZONTAL {
+            self.pending_edges.remove(&(source, source.add_raw(dx, dz)));
+        }
+    }
+
+    /// Only newly transparent cells can expose a previously masked face.
+    pub(crate) fn exposed_edges(
+        &self,
+        level: &Level,
+        loaded: ChunkPos,
+        updates: &mut Vec<BlockPos>,
+    ) {
+        if !level.is_chunk_loaded(&loaded) {
+            return;
+        }
+        for (dx, dz) in HORIZONTAL {
+            let source = loaded.add_raw(dx, dz);
+            if self.pending_edges.remove(&(source, loaded)).is_none()
+                || !level.is_chunk_loaded(&source)
+            {
+                continue;
+            }
+            let start = updates.len();
+            level.read_chunk_sync(&loaded, |chunk| {
+                chunk.section.with_blocks(|sections| {
+                    for (index, section) in sections.iter().enumerate() {
+                        let base = chunk.section.min_y + index as i32 * 16;
+                        if base >= self.max_block_height {
+                            break;
+                        }
+                        for y in 0..16 {
+                            for along in 0..16 {
+                                let (x, z) = match (dx, dz) {
+                                    (-1, 0) => (0, along),
+                                    (1, 0) => (15, along),
+                                    (0, -1) => (along, 0),
+                                    _ => (along, 15),
+                                };
+                                if !self.is_solid(section.get(x, y, z)) {
+                                    updates.push(BlockPos::new(
+                                        loaded.x * 16 + x as i32 + dx,
+                                        base + y as i32,
+                                        loaded.y * 16 + z as i32 + dz,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            // Avoid holding two section locks or queuing the air above terrain.
+            let mut end = start;
+            level.read_chunk_sync(&source, |chunk| {
+                chunk.section.with_blocks(|sections| {
+                    for i in start..updates.len() {
+                        let pos = updates[i].0;
+                        let y = (pos.y - chunk.section.min_y) as usize;
+                        if let Some(section) = sections.get(y >> 4)
+                            && self.is_obfuscated(section.get(
+                                (pos.x & 15) as usize,
+                                y & 15,
+                                (pos.z & 15) as usize,
+                            ))
+                        {
+                            updates[end] = updates[i];
+                            end += 1;
+                        }
+                    }
+                });
+            });
+            updates.truncate(end);
+        }
+    }
+
+    /// Unknown horizontal neighbors do not establish visibility.
     #[must_use]
     pub fn is_hidden_at(&self, level: &Level, position: BlockPos, state: BlockStateId) -> bool {
         if position.0.y >= self.max_block_height || !self.is_hidden_eligible(state) {
@@ -303,7 +390,25 @@ impl AntiXray {
             (vector.x, vector.y, vector.z - 1),
         ]
         .into_iter()
-        .all(|(x, y, z)| self.is_solid(level.get_block_state(&BlockPos::new(x, y, z))))
+        .all(|(x, y, z)| {
+            let adjacent = BlockPos::new(x, y, z);
+            let source = position.chunk_position();
+            let neighbor = adjacent.chunk_position();
+            if neighbor == source {
+                return self.is_solid(level.get_block_state(&adjacent));
+            }
+            let read = || {
+                level.read_chunk_sync(&neighbor, |chunk| {
+                    chunk
+                        .section
+                        .get_block_absolute_y((x & 15) as usize, y, (z & 15) as usize)
+                        .is_none_or(|state| self.is_solid(state))
+                })
+            };
+            read().unwrap_or_else(|| {
+                self.unknown_edge(level, source, neighbor) || read().unwrap_or(true)
+            })
+        })
     }
 
     /// Returns the filler state for a hidden position.
@@ -355,6 +460,10 @@ impl AntiXray {
             return HiddenBlocks::default();
         }
 
+        let source = ChunkPos::new(chunk.x, chunk.z);
+        for (dx, dz) in HORIZONTAL {
+            self.unknown_edge(level, source, source.add_raw(dx, dz));
+        }
         let mut hidden = HiddenBlocks {
             layers: vec![[0; 4]; (max_section_index as usize + 1) * SECTION_SIZE],
         };

@@ -36,7 +36,7 @@ impl World {
             changes.edits.insert(*position, new_state);
             if let Some(anti_xray) = &self.anti_xray {
                 anti_xray.on_block_change(*position, old_state, new_state, |pos| {
-                    changes.reveals.insert(pos);
+                    changes.refreshes.insert(pos, true);
                 });
             }
         }
@@ -102,7 +102,7 @@ impl World {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             mask.refresh_nearby(position, |pos| {
-                changes.reveals.insert(pos);
+                changes.refreshes.insert(pos, true);
             });
         }
     }
@@ -115,7 +115,10 @@ impl World {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let PendingBlockChanges { mut edits, reveals } = {
+        let PendingBlockChanges {
+            mut edits,
+            refreshes,
+        } = {
             let _order = self
                 .chunk_send_order
                 .write()
@@ -126,7 +129,11 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        for &position in &reveals {
+        let mut reveals = FxHashSet::default();
+        for (position, reveal) in refreshes {
+            if reveal {
+                reveals.insert(position);
+            }
             if let std::collections::hash_map::Entry::Vacant(entry) = edits.entry(position)
                 && let Some(state) = self.reveal_state(position)
             {

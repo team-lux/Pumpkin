@@ -704,8 +704,8 @@ impl World {
             .map(|(&pos, &state)| (pos, Some(state)))
             .chain(
                 queue
-                    .reveals
-                    .iter()
+                    .refreshes
+                    .keys()
                     .filter(|pos| !queue.edits.contains_key(*pos))
                     .map(|&pos| (pos, None)),
             )
@@ -728,8 +728,10 @@ impl World {
         let mut reveals = rustc_hash::FxHashSet::default();
         changes.retain_mut(|(pos, state)| {
             *state = queue.edits.remove(pos);
-            if queue.reveals.remove(pos) {
-                reveals.insert(*pos);
+            if let Some(reveal) = queue.refreshes.remove(pos) {
+                if reveal {
+                    reveals.insert(*pos);
+                }
                 true
             } else {
                 state.is_some()
@@ -789,7 +791,7 @@ impl World {
                 for (pos, state) in waiting {
                     if queue.edits.get(&pos).copied() == state {
                         queue.edits.remove(&pos);
-                        queue.reveals.remove(&pos);
+                        queue.refreshes.remove(&pos);
                     }
                 }
             }

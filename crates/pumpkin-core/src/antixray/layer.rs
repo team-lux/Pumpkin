@@ -297,8 +297,7 @@ impl NeighborPlanes {
         Self { planes }
     }
 
-    /// An unloaded or racing neighbour counts as transparent, matching Paper: it treats a
-    /// missing section and a palette race the same way.
+    /// A missing plane stays masked until the neighbor publishes.
     pub(super) fn is_transparent(
         &self,
         direction: usize,
@@ -311,7 +310,7 @@ impl NeighborPlanes {
             return true;
         }
         let Some(plane) = self.planes.get(direction).and_then(Option::as_ref) else {
-            return true;
+            return false;
         };
         let index = match direction {
             0 | 1 => y as usize * SECTION_SIZE + z,

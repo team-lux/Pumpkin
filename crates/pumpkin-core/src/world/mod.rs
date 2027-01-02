@@ -415,20 +415,21 @@ type PlayerRegistry = Vec<Arc<Player>>;
 #[derive(Default)]
 struct PendingBlockChanges {
     edits: HashMap<BlockPos, BlockStateId>,
-    reveals: FxHashSet<BlockPos>,
+    /// Mining reveals (true) take precedence over border visibility rechecks (false).
+    refreshes: rustc_hash::FxHashMap<BlockPos, bool>,
 }
 
 impl PendingBlockChanges {
     fn keys(&self) -> impl Iterator<Item = &BlockPos> {
         self.edits.keys().chain(
-            self.reveals
-                .iter()
+            self.refreshes
+                .keys()
                 .filter(|pos| !self.edits.contains_key(*pos)),
         )
     }
 
     fn is_empty(&self) -> bool {
-        self.edits.is_empty() && self.reveals.is_empty()
+        self.edits.is_empty() && self.refreshes.is_empty()
     }
 }
 
@@ -860,9 +861,23 @@ impl World {
         }
         // An active position can unload and reload between drains. Deduplicate only
         // within this pass so the replacement chunk gets its own migration.
+        let mut edge_loads = Vec::new();
         for change in self.level.loaded_chunk_changes() {
-            if let pumpkin_world::level::LoadedChunkChange::Loaded(pos) = change {
-                newly_active.push(pos);
+            use pumpkin_world::level::LoadedChunkChange;
+            match change {
+                LoadedChunkChange::Loaded(pos) => {
+                    newly_active.push(pos);
+                    if self.anti_xray.is_some() {
+                        edge_loads.push(pos);
+                    }
+                }
+                LoadedChunkChange::Unloaded(pos) => {
+                    if let Some(mask) = &self.anti_xray
+                        && !self.level.is_chunk_loaded(&pos)
+                    {
+                        mask.forget_edges(pos);
+                    }
+                }
             }
         }
         for pos in newly_active {
@@ -877,6 +892,21 @@ impl World {
         self.collect_pending_block_entity_migrations(&active_chunks, &mut migrations);
         drop(active_chunks);
         drop(tracker);
+        if let Some(mask) = &self.anti_xray {
+            let mut updates = Vec::new();
+            for pos in edge_loads {
+                mask.exposed_edges(&self.level, pos, &mut updates);
+            }
+            if !updates.is_empty() {
+                let mut queue = self
+                    .unsent_block_changes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for pos in updates {
+                    queue.refreshes.entry(pos).or_insert(false);
+                }
+            }
+        }
         let spawn_mobs = self.level_info.load().game_rules.spawn_mobs;
         let spawnable_chunks = spawn_mobs.then(|| {
             self.count_natural_spawn_chunks(

@@ -24,20 +24,22 @@ struct SkyFill {
 
 impl SkyFill {
     /// `tops`: `WorldSurface` of this chunk's 16x16. Fill starts one section above the surface section.
-    fn from_surface(tops: impl IntoIterator<Item = i32>, bottom_y: i32, sections: usize) -> Self {
+    fn from_surface(tops: impl IntoIterator<Item = i32>, bottom_y: i32) -> Self {
         let highest = tops.into_iter().max().unwrap_or(bottom_y);
         let top_section = ((highest + 1 - bottom_y).max(0) as usize) >> 4;
         Self {
-            open_sky_start: (top_section + 1).min(sections),
+            open_sky_start: top_section + 1,
         }
     }
 
-    const fn fill_end(self) -> usize {
-        self.open_sky_start
+    // Reloaded chunks can have different section counts within one lighting pass.
+    fn fill_end(self, sky: &[LightContainer]) -> usize {
+        self.open_sky_start.min(sky.len())
     }
 
     fn mark(self, sky_light: &mut [LightContainer]) {
-        for container in &mut sky_light[self.open_sky_start..] {
+        let start = self.fill_end(sky_light);
+        for container in &mut sky_light[start..] {
             *container = LightContainer::Empty(15);
         }
     }
@@ -48,10 +50,10 @@ fn fill_sky_above(
     local_x: usize,
     local_z: usize,
     from_rel_y: usize,
-    until_section: usize,
+    fill: SkyFill,
 ) {
     let top_sec = from_rel_y >> 4;
-    let fill_end = until_section.min(sky.len());
+    let fill_end = fill.fill_end(sky);
     if top_sec >= fill_end {
         return;
     }
@@ -202,14 +204,10 @@ impl SkyLightPropagator {
         };
         // The centre is always a proto chunk: `bottom_y` above already requires it.
         let center = cache.get_center_chunk_mut();
-        let sky_fill = SkyFill::from_surface(center_tops(), bottom_y, center.light.sky_light.len());
+        let sky_fill = SkyFill::from_surface(center_tops(), bottom_y);
         sky_fill.mark(&mut center.light.sky_light);
 
-        let rim_fill = SkyFill::from_surface(
-            surface_heights.iter().copied(),
-            bottom_y,
-            center.light.sky_light.len(),
-        );
+        let rim_fill = SkyFill::from_surface(surface_heights.iter().copied(), bottom_y);
 
         Self::fill_and_descend(
             cache,
@@ -395,17 +393,12 @@ impl SkyLightPropagator {
 
                 match &mut cache.chunks[chunk_idx] {
                     Chunk::Proto(c) => {
-                        let fill_end = if is_center {
-                            sky_fill.fill_end()
-                        } else {
-                            rim_fill.fill_end().min(c.light.sky_light.len())
-                        };
                         fill_sky_above(
                             &mut c.light.sky_light,
                             local_x,
                             local_z,
                             from_rel_y,
-                            fill_end,
+                            if is_center { sky_fill } else { rim_fill },
                         );
                         let map = c.flat_block_map.as_slice();
                         descend_sky_column(

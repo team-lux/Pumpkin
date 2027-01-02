@@ -2074,6 +2074,33 @@ impl Level {
         self.fetch_chunk(pos, false).await.map(|(_, ticket)| ticket)
     }
 
+    /// Pins a published chunk without scheduling a read or waiting for IO.
+    pub fn retain_loaded_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> Option<FetchTicket> {
+        let mut reservations = self
+            .unload_reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_chunk_loaded(&pos) {
+            return None;
+        }
+        *reservations.fetches.entry(pos).or_default() += 1;
+        drop(reservations);
+        Some(self.force_fetch_ticket(pos))
+    }
+
+    fn force_fetch_ticket(self: &Arc<Self>, pos: Vector2<i32>) -> FetchTicket {
+        let mut loading = self
+            .chunk_loading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loading.add_force_ticket(pos);
+        loading.send_change();
+        FetchTicket {
+            level: self.clone(),
+            pos,
+        }
+    }
+
     async fn fetch_chunk(
         self: &Arc<Self>,
         pos: Vector2<i32>,
@@ -2096,18 +2123,7 @@ impl Level {
             .listen_or_loaded(pos, holds_guest_admission, || {
                 self.read_chunk_sync(&pos, Arc::clone)
             });
-        let ticket = {
-            let mut loading = self
-                .chunk_loading
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loading.add_force_ticket(pos);
-            loading.send_change();
-            FetchTicket {
-                level: self.clone(),
-                pos,
-            }
-        };
+        let ticket = self.force_fetch_ticket(pos);
         let chunk = tokio::select! {
             biased;
             () = self.cancel_token.cancelled() => return None,

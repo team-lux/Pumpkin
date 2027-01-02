@@ -857,6 +857,7 @@ pub struct Player {
     pub is_changing_dimension: AtomicBool,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
+    pub(crate) teleport_pin: Mutex<Option<pumpkin_world::level::FetchTicket>>,
     /// Nation travel needs a position confirmation ordered after the destination chunk.
     travel_terrain_pending: AtomicBool,
     /// The coordinates of the chunk section the player is currently watching.
@@ -1209,6 +1210,7 @@ impl Player {
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
+            teleport_pin: Mutex::new(None),
             travel_terrain_pending: AtomicBool::new(false),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
@@ -2055,6 +2057,10 @@ impl Player {
     }
 
     pub fn clean_up_chunk_tickets(&self, level: &Arc<pumpkin_world::level::Level>) {
+        self.teleport_pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let mut lock = level
             .chunk_loading
             .lock()
@@ -6789,11 +6795,21 @@ impl Player {
         let Some(server) = new_world.server.upgrade() else {
             return false;
         };
-        if self.get_entity().teleport_revision() != revision
-            || !new_world.can_enter_chunk(self, position).await
-        {
+        if self.get_entity().teleport_revision() != revision {
             return false;
         }
+        let _terrain = if new_world.level.prebuilt_only() {
+            let chunk = BlockPos::floored_v(position).chunk_position();
+            let Some(ticket) = new_world.level.retain_chunk(chunk).await else {
+                return false;
+            };
+            Some(ticket)
+        } else {
+            if !new_world.can_enter_chunk(self, position).await {
+                return false;
+            }
+            None
+        };
         let source = current_world.clone();
         let target = new_world.clone();
         let block_pos = pumpkin_util::math::position::BlockPos::floored_v(position);
@@ -7077,10 +7093,15 @@ impl Player {
     /// pending teleport always belongs to the newest id, as in vanilla `teleport`.
     /// Java clients before 1.9 have no teleport confirmation and get only the id.
     pub fn start_teleport(&self, position: Vector3<f64>) -> i32 {
-        self.start_teleport_with_terrain(position, false)
+        self.start_teleport_with_terrain(position, false, &mut None)
     }
 
-    fn start_teleport_with_terrain(&self, position: Vector3<f64>, wait: bool) -> i32 {
+    fn start_teleport_with_terrain(
+        &self,
+        position: Vector3<f64>,
+        wait: bool,
+        terrain: &mut Option<pumpkin_world::level::FetchTicket>,
+    ) -> i32 {
         let mut awaiting = self
             .awaiting_teleport
             .lock()
@@ -7090,6 +7111,11 @@ impl Player {
             self.client.as_ref(),
             ClientPlatform::Java(c) if c.version.load() < JavaMinecraftVersion::V_1_9
         ) {
+            // Replace the reservation under the same lock as the pending ID.
+            *self
+                .teleport_pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = terrain.take();
             *awaiting = Some((teleport_id.into(), position));
             self.travel_terrain_pending.store(wait, Ordering::Relaxed);
         }
@@ -7319,8 +7345,7 @@ impl Player {
         else {
             return false;
         };
-        self.send_teleport_with_terrain(position, yaw, pitch, cause, false);
-        true
+        self.send_teleport_with_terrain(position, yaw, pitch, cause, false)
     }
 
     pub fn teleport_nation(
@@ -7357,7 +7382,9 @@ impl Player {
         if self.is_sleeping() {
             self.stop_sleep_in_bed(true, true);
         }
-        self.send_teleport_with_terrain(position, yaw, pitch, cause, nation_travel);
+        if !self.send_teleport_with_terrain(position, yaw, pitch, cause, nation_travel) {
+            return None;
+        }
         if cause == TeleportCause::EndGateway {
             world.place_portal_ticket(BlockPos::floored_v(position));
         }
@@ -7389,9 +7416,9 @@ impl Player {
         pitch: Option<f32>,
         cause: TeleportCause,
         nation_travel: bool,
-    ) {
+    ) -> bool {
         self.get_entity().invalidate_pending_teleports();
-        self.send_committed_teleport(position, yaw, pitch, cause, None, nation_travel, true);
+        self.send_committed_teleport(position, yaw, pitch, cause, None, nation_travel, true)
     }
 
     fn send_committed_teleport(
@@ -7403,7 +7430,17 @@ impl Player {
         yaw_turn: Option<f32>,
         nation_travel: bool,
         notify_viewers: bool,
-    ) {
+    ) -> bool {
+        let world = self.world();
+        let mut terrain = if world.level.prebuilt_only() && self.client.java().is_some() {
+            let chunk = BlockPos::floored_v(position).chunk_position();
+            let Some(ticket) = world.level.retain_loaded_chunk(chunk) else {
+                return false;
+            };
+            Some(ticket)
+        } else {
+            None
+        };
         self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
         self.living_entity.entity.cancel_gateway();
         let wait = nation_travel
@@ -7412,7 +7449,7 @@ impl Player {
                 .chunk_sender
                 .try_lock()
                 .is_ok_and(|s| s.is_chunk_ready(&BlockPos::floored_v(position).chunk_position()));
-        let teleport_id = self.start_teleport_with_terrain(position, wait);
+        let teleport_id = self.start_teleport_with_terrain(position, wait, &mut terrain);
         self.living_entity.entity.set_pos(position);
         let entity = &self.living_entity.entity;
         let (new_yaw, new_pitch) = (
@@ -7454,6 +7491,13 @@ impl Player {
                     .collect(),
                 );
                 self.send_teleport_packet(&packet);
+                // Legacy Java has no confirmation to install the destination view.
+                if terrain.is_some()
+                    && let Some(player) = world.get_player_by_uuid(self.gameprofile.id)
+                    && std::ptr::eq(self, player.as_ref())
+                {
+                    crate::world::chunker::update_position(&player);
+                }
             }
             ClientPlatform::Bedrock(client) => {
                 self.send_bedrock_teleport(client);
@@ -7465,6 +7509,7 @@ impl Player {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
+        true
     }
 
     /// `MovePlayer` at the current position and rotation, for the own client and watchers
@@ -11138,7 +11183,9 @@ impl EntityBase for Player {
                 self.stop_sleep_in_bed(true, true);
             }
             self.get_entity().invalidate_pending_teleports();
-            self.send_committed_teleport(position, yaw, pitch, cause, None, false, false);
+            if !self.send_committed_teleport(position, yaw, pitch, cause, None, false, false) {
+                return None;
+            }
             if cause == TeleportCause::EndGateway {
                 world.place_portal_ticket(BlockPos::floored_v(position));
             }

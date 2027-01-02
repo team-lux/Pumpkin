@@ -28,6 +28,7 @@ impl JavaClient {
     pub fn handle_confirm_teleport(&self, player: &Player, confirm: &SConfirmTeleport) {
         let mut mark_move_dirty = false;
         let mut terrain_unavailable = false;
+        let _terrain;
         let result = {
             let mut pending = player
                 .awaiting_teleport
@@ -46,6 +47,12 @@ impl JavaClient {
                         && confirm.yaw.is_finite()
                         && confirm.pitch.is_finite() =>
                 {
+                    // Keep the pin until update_position has installed the view tickets.
+                    _terrain = player
+                        .teleport_pin
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
                     if player.world().prebuilt_terrain_needs_load(position) {
                         terrain_unavailable = true;
                         false

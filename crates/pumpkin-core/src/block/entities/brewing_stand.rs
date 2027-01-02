@@ -1,7 +1,8 @@
+use crate::block::entities::BlockEntityChanges;
 use std::any::Any;
 use std::sync::{
     Arc, Mutex as StdMutex, RwLock,
-    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    atomic::{AtomicI32, AtomicU32, Ordering},
 };
 
 use crate::block::entities::PropertyDelegate;
@@ -24,8 +25,7 @@ pub struct BrewingStandBlockEntity {
     pub position: BlockPos,
     world: std::sync::OnceLock<std::sync::Weak<crate::world::World>>,
     pub items: RwLock<[ItemStack; Self::INVENTORY_SIZE]>,
-    pub dirty: AtomicBool,
-    pub comparator_dirty: AtomicBool,
+    pub changes: BlockEntityChanges,
     pub brew_time: AtomicI32,
     pub total_brew_time: AtomicI32,
     pub fuel: AtomicI32,
@@ -70,8 +70,7 @@ impl BrewingStandBlockEntity {
             position,
             world: std::sync::OnceLock::new(),
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
-            dirty: AtomicBool::new(false),
-            comparator_dirty: AtomicBool::new(false),
+            changes: BlockEntityChanges::new(),
             brew_time: AtomicI32::new(0),
             total_brew_time: AtomicI32::new(0),
             fuel: AtomicI32::new(0),
@@ -121,7 +120,7 @@ impl BrewingStandBlockEntity {
 
     /// Vanilla `setChanged` only persists the entity, comparators react to slot changes instead.
     fn mark_timer_dirty(&self) {
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changes.mark_unsaved();
     }
 
     /// Check if the current ingredient matches the stored ingredient
@@ -560,8 +559,8 @@ impl BrewingStandBlockEntity {
                         dropped_remainder = Some(remainder);
                     }
                 }
-                // The fuel slot shrank, comparators needs an update.
-                self.comparator_dirty.store(true, Ordering::Relaxed);
+                // The fuel slot shrank, comparators need an update.
+                self.changes.mark_comparator();
                 true
             }
         } else {
@@ -647,8 +646,7 @@ impl pumpkin_inventory::Inventory for BrewingStandBlockEntity {
     fn on_close(&self) {}
 
     fn mark_dirty(&self) {
-        self.dirty.store(true, Ordering::Relaxed);
-        self.comparator_dirty.store(true, Ordering::Relaxed);
+        self.changes.mark_changed();
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -882,20 +880,8 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
         ))
     }
 
-    fn is_comparator_dirty(&self) -> bool {
-        self.comparator_dirty.load(Ordering::Relaxed)
-    }
-
-    fn clear_comparator_dirty(&self) {
-        self.comparator_dirty.store(false, Ordering::Relaxed);
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
-    }
-
-    fn clear_dirty(&self) {
-        self.dirty.store(false, Ordering::Relaxed);
+    fn changes(&self) -> Option<&BlockEntityChanges> {
+        Some(&self.changes)
     }
 
     fn set_world(&self, world: std::sync::Weak<crate::world::World>) {

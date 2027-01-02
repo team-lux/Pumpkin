@@ -51,10 +51,10 @@ fn fill_sky_above(
     until_section: usize,
 ) {
     let top_sec = from_rel_y >> 4;
-    if top_sec >= sky.len() {
+    let fill_end = until_section.min(sky.len());
+    if top_sec >= fill_end {
         return;
     }
-    let fill_end = until_section.min(sky.len());
     sky[top_sec].set_column_y_range(local_x, local_z, from_rel_y & 15, 16, 15);
     for section in &mut sky[top_sec + 1..fill_end] {
         section.set_column_y_range(local_x, local_z, 0, 16, 15);
@@ -90,10 +90,10 @@ fn raise_sky_above(
     until_section: usize,
 ) -> bool {
     let top_sec = from_rel_y >> 4;
-    if top_sec >= sky.len() {
+    let fill_end = until_section.min(sky.len());
+    if top_sec >= fill_end {
         return false;
     }
-    let fill_end = until_section.min(sky.len());
     let mut changed = false;
     for (offset, section) in sky[top_sec..fill_end].iter_mut().enumerate() {
         let y_start = if offset == 0 { from_rel_y & 15 } else { 0 };

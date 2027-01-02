@@ -53,6 +53,12 @@ pub enum RecvChunk {
         pos: ChunkPos,
         error: String,
     },
+    OutsideMap,
+    /// The stored chunk is left untouched and nothing is generated.
+    PrebuiltLoadFailed {
+        pos: ChunkPos,
+        error: String,
+    },
 }
 
 /// Checks if a chunk needs relighting based on the current lighting configuration
@@ -197,6 +203,26 @@ pub async fn io_read_work(
             };
 
             let result = match data {
+                Loaded(chunk) if level.prebuilt_only() => {
+                    let pos = ChunkPos::new(chunk.x, chunk.z);
+                    if chunk.status != ChunkStatus::Full {
+                        let error =
+                            format!("saved chunk is incomplete (status {:?})", chunk.status);
+                        (pos, RecvChunk::PrebuiltLoadFailed { pos, error })
+                    } else {
+                        // Publish exactly as saved: no relighting, heightmap rebuild, or
+                        // proto round-trip that could drop light or custom metadata.
+                        level.note_generation_batch(&chunk);
+                        let generator = level.world_gen_snapshot();
+                        (
+                            pos,
+                            RecvChunk::IO {
+                                chunk: Chunk::Level(chunk),
+                                generator,
+                            },
+                        )
+                    }
+                }
                 Loaded(chunk) => {
                     let pos = ChunkPos::new(chunk.x, chunk.z);
                     let level = level.clone();
@@ -227,10 +253,28 @@ pub async fn io_read_work(
                 LoadedData::Error((
                     pos,
                     ChunkReadingError::ParsingError(ChunkParsingError::MissingCustomBiome(name)),
+                )) if level.prebuilt_only() => (
+                    pos,
+                    RecvChunk::PrebuiltLoadFailed {
+                        pos,
+                        error: format!("missing custom biome {name}"),
+                    },
+                ),
+                LoadedData::Error((
+                    pos,
+                    ChunkReadingError::ParsingError(ChunkParsingError::MissingCustomBiome(name)),
                 )) => (pos, RecvChunk::MissingCustomBiome(name)),
                 LoadedData::Error((pos, err)) if err.is_unsupported_version() => (
                     pos,
                     RecvChunk::UnsupportedVersion {
+                        pos,
+                        error: err.to_string(),
+                    },
+                ),
+                LoadedData::Missing(pos) if level.prebuilt_only() => (pos, RecvChunk::OutsideMap),
+                LoadedData::Error((pos, err)) if level.prebuilt_only() => (
+                    pos,
+                    RecvChunk::PrebuiltLoadFailed {
                         pos,
                         error: err.to_string(),
                     },

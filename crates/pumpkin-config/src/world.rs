@@ -42,6 +42,12 @@ pub struct LevelConfig {
     #[serde(default, alias = "region_tick_preparation")]
     #[toml(default = Self::default().region_tick_scheduler, alias = "region_tick_preparation")]
     pub region_tick_scheduler: bool,
+    /// Only load chunks already saved as complete (full status) chunks.
+    /// Missing, unreadable, or partially generated chunks fail to load
+    /// instead of being generated; their stored data is left untouched.
+    #[serde(default)]
+    #[toml(default = Self::default().prebuilt_only)]
+    pub prebuilt_only: bool,
     // TODO: More options
 }
 
@@ -286,6 +292,7 @@ impl Default for LevelConfig {
             chunk_io_threads: 0,
             mob_spawning: MobSpawningConfig::default(),
             region_tick_scheduler: false,
+            prebuilt_only: false,
         }
     }
 }

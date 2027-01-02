@@ -140,6 +140,7 @@ pub struct Level {
     pub chunk_save_hook: ArcSwap<Option<Weak<dyn ChunkSaveHook>>>,
     pub level_folder: Arc<LevelFolder>,
     pub lighting_config: LightingEngineConfig,
+    prebuilt_only: bool,
 
     /// Supplies ordering values for scheduled updates and parallel entity ticks.
     schedule_tick_counts: AtomicU64,
@@ -712,6 +713,7 @@ impl Level {
                 .then(RegionTickScheduler::new),
             level_folder,
             lighting_config: level_config.lighting,
+            prebuilt_only: level_config.prebuilt_only,
             light_engine: DynamicLightEngine::new(),
             chunk_saver,
             entity_saver,
@@ -730,7 +732,10 @@ impl Level {
             tick_reservations: Arc::default(),
             entity_tick_updates: Mutex::default(),
             entity_ready_chunks: Mutex::default(),
-            chunk_loading: Mutex::new(ChunkLoading::new(level_channel.clone())),
+            chunk_loading: Mutex::new(ChunkLoading::for_world(
+                level_channel.clone(),
+                level_config.prebuilt_only,
+            )),
             chunk_watchers: Arc::default(),
             tasks: TaskTracker::new(),
             rt_handle,
@@ -763,6 +768,13 @@ impl Level {
         );
 
         level_ref
+    }
+
+    /// Whether this level loads only chunks already saved as complete
+    /// (full status) chunks, without generating missing terrain.
+    #[must_use]
+    pub const fn prebuilt_only(&self) -> bool {
+        self.prebuilt_only
     }
 
     pub(crate) fn chunk_save_hook(&self) -> Option<Arc<dyn ChunkSaveHook>> {

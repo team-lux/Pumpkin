@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tracing::debug;
 
 pub struct ChunkLoading {
+    last_level: i8,
     pub is_priority_dirty: bool,
     pub pos_level: ChunkLevel,
     change: HashMapType<ChunkPos, (StagedChunkEnum, StagedChunkEnum)>,
@@ -44,7 +45,7 @@ impl ChunkLoading {
             let Some(&level) = levels.iter().min() else {
                 continue;
             };
-            let range = (Self::MAX_LEVEL - level - 1).max(0) as u8;
+            let range = (self.last_level - level).max(0) as u8;
             for r in 0..=range {
                 let ring_level = level + r as i8;
                 for (dx, dy) in ticket_ring(r) {
@@ -130,7 +131,16 @@ impl ChunkLoading {
     }
 
     pub fn new(sender: Arc<LevelChannel>) -> Self {
+        Self::for_world(sender, false)
+    }
+
+    pub(crate) fn for_world(sender: Arc<LevelChannel>, prebuilt_only: bool) -> Self {
         Self {
+            last_level: if prebuilt_only {
+                Self::FULL_CHUNK_LEVEL
+            } else {
+                Self::MAX_LEVEL - 1
+            },
             is_priority_dirty: true,
             pos_level: ChunkLevel::default(),
             change: HashMapType::default(),
@@ -216,6 +226,9 @@ impl ChunkLoading {
     pub fn add_ticket(&mut self, pos: ChunkPos, level: i8) {
         // debug!("add ticket at {pos:?} level {level}");
         debug_assert!(level < Self::MAX_LEVEL);
+        if level > self.last_level {
+            return;
+        }
         match self.ticket.entry(pos) {
             Entry::Occupied(mut vec) => {
                 vec.get_mut().push(level);
@@ -230,7 +243,7 @@ impl ChunkLoading {
             return;
         }
 
-        let max_range = (Self::MAX_LEVEL - level - 1).max(0) as u8;
+        let max_range = (self.last_level - level).max(0) as u8;
         for r in 0..=max_range {
             let ring_level = level + r as i8;
             for (dx, dy) in ticket_ring(r) {
@@ -268,6 +281,9 @@ impl ChunkLoading {
     pub fn remove_ticket(&mut self, pos: ChunkPos, level: i8) {
         // debug!("remove ticket at {pos:?} level {level}");
         debug_assert!(level < Self::MAX_LEVEL);
+        if level > self.last_level {
+            return;
+        }
         let Some(vec) = self.ticket.get_mut(&pos) else {
             // warn!("No ticket found at {pos:?}");
             return;
@@ -288,14 +304,14 @@ impl ChunkLoading {
             return;
         }
 
-        let range = (Self::MAX_LEVEL - old_level - 1).max(0) as u8;
+        let range = (self.last_level - old_level).max(0) as u8;
 
         let nearby_tickets: Vec<(ChunkPos, i8)> = self
             .ticket
             .iter()
             .filter_map(|(&t_pos, levels)| {
                 let &min_lvl = levels.iter().min()?;
-                let t_range = (Self::MAX_LEVEL - min_lvl - 1).max(0) as i32;
+                let t_range = (self.last_level - min_lvl).max(0) as i32;
                 ((t_pos.x - pos.x).abs() <= range as i32 + t_range
                     && (t_pos.y - pos.y).abs() <= range as i32 + t_range)
                     .then_some((t_pos, min_lvl))
@@ -313,7 +329,7 @@ impl ChunkLoading {
                         // Opposite edges of overlapping views can be more than 127 chunks apart.
                         let dist = (p.x - t_pos.x).abs().max((p.y - t_pos.y).abs());
                         let lvl = i32::from(t_level) + dist;
-                        if lvl < i32::from(new_level) {
+                        if lvl <= i32::from(self.last_level) && lvl < i32::from(new_level) {
                             new_level = lvl as i8;
                         }
                     }

@@ -145,6 +145,7 @@ pub struct GenerationSchedule {
     send_chunk: crossbeam::channel::Sender<(ChunkPos, RecvChunk)>,
     listener: Arc<ChunkListener>,
     lighting_config: LightingEngineConfig,
+    prebuilt_only: bool,
     last_unload: std::time::Instant,
     generation_executor: CpuExecutor,
 }
@@ -255,6 +256,7 @@ impl GenerationSchedule {
                     listener,
                     chunk_map: HashMap::default(),
                     lighting_config,
+                    prebuilt_only: level_sched.prebuilt_only(),
                     last_unload: std::time::Instant::now(),
                     generation_executor,
                 };
@@ -266,6 +268,10 @@ impl GenerationSchedule {
     }
 
     fn apply_lighting_override(&self, chunk: &SyncChunk) {
+        // A prebuilt chunk keeps its saved light exactly as stored.
+        if self.prebuilt_only {
+            return;
+        }
         match self.lighting_config {
             LightingEngineConfig::Full => {
                 let mut engine = chunk
@@ -824,6 +830,16 @@ impl GenerationSchedule {
                 self.retry_blocked_stages(level);
             }
         }
+        if self.prebuilt_only {
+            // A force ticket for an already-ticketed refused chunk changes
+            // no stage, so fail its new listeners here instead of stranding them.
+            for &pos in &self.last_high_priority {
+                if self.chunk_map.get(&pos).is_some_and(|h| h.refused) {
+                    let error = Self::prebuilt_unavailable_error(pos);
+                    self.listener.fail_single_chunk_listeners(pos, &error);
+                }
+            }
+        }
         let Some(new_level) = new_data.0 else {
             return false;
         };
@@ -838,6 +854,10 @@ impl GenerationSchedule {
             std::collections::VecDeque::new();
 
         for (pos, (old_stage, new_stage)) in new_level.0 {
+            if self.prebuilt_only {
+                self.apply_prebuilt_level_change(pos, old_stage, new_stage);
+                continue;
+            }
             debug_assert_ne!(old_stage, new_stage);
             debug_assert_eq!(
                 new_stage,
@@ -1131,6 +1151,13 @@ impl GenerationSchedule {
     }
 
     fn garbage_collect_dependencies(&mut self) {
+        if self.prebuilt_only {
+            // Ticketed chunks have no generation dependencies to recompute;
+            // unloading is driven by the ticket changes themselves.
+            self.dependency_gc_pending = false;
+            self.last_dependency_gc = Instant::now();
+            return;
+        }
         self.dependency_gc_pending = false;
         self.last_dependency_gc = Instant::now();
         self.recompute_dependency_stages();
@@ -1480,6 +1507,139 @@ impl GenerationSchedule {
         }
     }
 
+    fn prebuilt_unavailable_error(pos: ChunkPos) -> String {
+        format!("Saved chunk {pos:?} is unavailable (prebuilt_only)")
+    }
+
+    /// Fails listeners for a chunk that will not be loaded and marks its
+    /// holder refused, so later fetches fail promptly instead of waiting
+    /// on a read that will never publish. No chunk is stored in the
+    /// holder, so nothing can overwrite the saved chunk on unload.
+    fn refuse_chunk(&mut self, pos: ChunkPos, error: &str) {
+        self.listener.fail_single_chunk_listeners(pos, error);
+        if let Some(mut holder) = self.chunk_map.remove(&pos) {
+            if !holder.occupied.is_null() {
+                if self.graph.nodes.contains_key(holder.occupied) {
+                    self.drop_node(holder.occupied);
+                }
+                holder.occupied = NodeKey::null();
+            }
+            for task in &mut holder.tasks {
+                if !task.is_null() {
+                    self.waiting_for_chunks.remove(task);
+                    self.drop_node(*task);
+                    *task = NodeKey::null();
+                }
+            }
+            if holder.public {
+                self.unpublish_chunk(pos);
+                holder.public = false;
+            }
+            holder.current_stage = StagedChunkEnum::None;
+            holder.generator = None;
+            holder.chunk = None;
+            holder.refused = true;
+            if holder.target_stage != StagedChunkEnum::None
+                || holder.dependency_stage != StagedChunkEnum::None
+            {
+                self.chunk_map.insert(pos, holder);
+            } else {
+                self.graph.drop_edge_chain(holder.occupied_by);
+            }
+        }
+    }
+
+    /// Handles one ticket stage change in `prebuilt_only` mode: at most a
+    /// single disk read for the ticketed position itself. No dependency
+    /// stages, neighboring holders, or generation tasks are created.
+    fn apply_prebuilt_level_change(
+        &mut self,
+        pos: ChunkPos,
+        old_stage: StagedChunkEnum,
+        new_stage: StagedChunkEnum,
+    ) {
+        let mut holder = self.chunk_map.remove(&pos).unwrap_or_default();
+        debug_assert_eq!(holder.target_stage, old_stage);
+        holder.target_stage = new_stage;
+        holder.dependency_stage = StagedChunkEnum::None;
+
+        if new_stage == StagedChunkEnum::None {
+            if holder.occupied.is_null() {
+                self.drop_unloaded_tasks(&mut holder);
+                if holder.chunk.is_some() {
+                    self.unload_chunks.insert(pos);
+                    self.chunk_map.insert(pos, holder);
+                } else {
+                    // Nothing was loaded; release any waiter now rather
+                    // than stranding it on a holder that is going away.
+                    self.listener
+                        .fail_single_chunk_listeners(pos, &Self::prebuilt_unavailable_error(pos));
+                }
+            } else {
+                // A read is in flight; its result fails or publishes and
+                // the queued unload then removes the holder.
+                self.chunk_map.insert(pos, holder);
+                self.unload_chunks.insert(pos);
+            }
+            return;
+        }
+
+        self.unload_chunks.remove(&pos);
+        if holder.refused {
+            let error = Self::prebuilt_unavailable_error(pos);
+            self.listener.fail_single_chunk_listeners(pos, &error);
+            self.chunk_map.insert(pos, holder);
+            return;
+        }
+        if holder.current_stage == StagedChunkEnum::Full
+            && matches!(holder.chunk, Some(Chunk::Level(_)))
+        {
+            if !holder.public {
+                holder.public = true;
+                if let Some(Chunk::Level(chunk)) = &holder.chunk {
+                    self.publish_chunk(pos, chunk);
+                    self.listener.process_new_chunk(pos, chunk);
+                }
+            }
+            self.chunk_map.insert(pos, holder);
+            return;
+        }
+        if holder.current_stage != StagedChunkEnum::None {
+            // Only saved complete chunks may publish in this mode; never
+            // advance a partial chunk by generating the missing stages.
+            let error = Self::prebuilt_unavailable_error(pos);
+            self.chunk_map.insert(pos, holder);
+            self.refuse_chunk(pos, &error);
+            return;
+        }
+
+        let task_slot = &mut holder.tasks[StagedChunkEnum::Empty as usize];
+        if task_slot.is_null() {
+            *task_slot = self
+                .graph
+                .nodes
+                .insert(Node::new(pos, StagedChunkEnum::Empty));
+        }
+        let task = *task_slot;
+        if let Some(node) = self.graph.nodes.get_mut(task)
+            && node.in_degree == 0
+            && !node.in_queue
+            && !node.in_flight
+        {
+            node.in_queue = true;
+            self.queue.push(TaskHeapNode(
+                Self::calc_priority(
+                    &self.last_level,
+                    &self.last_high_priority,
+                    pos,
+                    StagedChunkEnum::Empty,
+                ),
+                task,
+            ));
+        }
+        self.chunk_map.insert(pos, holder);
+    }
+
     #[expect(clippy::too_many_lines)]
     fn receive_chunk(&mut self, pos: ChunkPos, data: RecvChunk) {
         match data {
@@ -1535,6 +1695,16 @@ impl GenerationSchedule {
 
                 // A new chunk arrived — unblock tasks waiting on this chunk.
                 self.wake_waiting_at(pos);
+            }
+            RecvChunk::OutsideMap => self.refuse_chunk(pos, "Outside saved map"),
+            RecvChunk::PrebuiltLoadFailed {
+                pos: fail_pos,
+                error,
+            } => {
+                error!(
+                    "Refusing to load chunk {fail_pos:?} in prebuilt_only mode (stored chunk left untouched): {error}"
+                );
+                self.refuse_chunk(fail_pos, &error);
             }
             RecvChunk::MissingCustomBiome(name) => {
                 warn!("Chunk {pos:?} is waiting for custom biome {name}");
@@ -1974,7 +2144,10 @@ impl GenerationSchedule {
 
             // 3. Re-sort if world state changed or new tasks added
             self.maybe_sort_queue();
-            if level.coordinator.callback_active() && !self.last_high_priority.is_empty() {
+            if !self.prebuilt_only
+                && level.coordinator.callback_active()
+                && !self.last_high_priority.is_empty()
+            {
                 self.release_guest_waiters(level);
             }
 
@@ -2103,6 +2276,7 @@ impl GenerationSchedule {
                             break 'out2;
                         }
                     } else {
+                        debug_assert!(!self.prebuilt_only);
                         // Send any pending IO batch before starting generation
                         if !io_batch.is_empty()
                             && self
@@ -2452,6 +2626,12 @@ impl GenerationSchedule {
         for (pos, holder) in &self.chunk_map {
             for i in &holder.tasks {
                 debug_assert!(i.is_null());
+            }
+            if holder.refused {
+                // A refused chunk (unsupported version, or unavailable in
+                // prebuilt_only mode) intentionally has no current chunk
+                // until its ticket drops and it can be retried.
+                continue;
             }
             debug_assert_eq!(
                 holder.target_stage,

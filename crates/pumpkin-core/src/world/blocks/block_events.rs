@@ -88,14 +88,7 @@ impl World {
             }
             // A busy region may have missed the pre-event flush. Only take the
             // change for this event now that we own its chunk.
-            let pending = self
-                .unsent_block_changes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&event.pos);
-            if let Some(state) = pending {
-                self.send_block_updates([(event.pos, state)]);
-            }
+            self.send_tick_blocks(vec![(event.pos, None)]);
             let block = self.get_block(&event.pos);
             if block.id != event.block
                 || !self.block_registry.on_synced_block_event(

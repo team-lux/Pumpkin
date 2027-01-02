@@ -126,14 +126,9 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        // An edit supplies the state, but a simultaneous mining preview still reveals it.
         for &position in &reveals {
             if let std::collections::hash_map::Entry::Vacant(entry) = edits.entry(position)
-                && let Some(state) = self.get_block_state_id_if_loaded(&position)
-                && self
-                    .anti_xray
-                    .as_ref()
-                    .is_some_and(|mask| mask.is_obfuscated(state))
+                && let Some(state) = self.reveal_state(position)
             {
                 entry.insert(state);
             }
@@ -149,14 +144,28 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = changes;
     }
-    pub(in crate::world) fn send_block_updates(
+
+    fn reveal_state(&self, position: BlockPos) -> Option<BlockStateId> {
+        let state = self.get_block_state_id_if_loaded(&position)?;
+        self.anti_xray
+            .as_ref()?
+            .is_obfuscated(state)
+            .then_some(state)
+    }
+
+    pub(in crate::world) fn send_tick_blocks(
         &self,
-        mut updates: impl AsMut<[(BlockPos, BlockStateId)]>,
+        mut pending: Vec<(BlockPos, Option<BlockStateId>)>,
     ) {
-        let changes = updates.as_mut();
+        let reveals = self.take_tick_blocks(&mut pending);
+        // Read reveal-only positions after claiming the region and releasing the queue lock.
+        let mut changes: Vec<_> = pending
+            .into_iter()
+            .filter_map(|(pos, edit)| Some((pos, edit.or_else(|| self.reveal_state(pos))?)))
+            .collect();
         let players = self.players.load();
         if !changes.is_empty() && !players.is_empty() {
-            self.send_block_changes(&players, changes, &FxHashSet::default());
+            self.send_block_changes(&players, &mut changes, &reveals);
         }
     }
 

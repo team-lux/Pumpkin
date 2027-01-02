@@ -693,35 +693,56 @@ impl World {
     fn pending_tick_blocks(
         &self,
         deferred: &DeferredRegions,
-    ) -> Vec<(BlockPos, pumpkin_data::BlockStateId)> {
-        self.unsent_block_changes
+    ) -> Vec<(BlockPos, Option<pumpkin_data::BlockStateId>)> {
+        let queue = self
+            .unsent_block_changes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue
+            .edits
             .iter()
+            .map(|(&pos, &state)| (pos, Some(state)))
+            .chain(
+                queue
+                    .reveals
+                    .iter()
+                    .filter(|pos| !queue.edits.contains_key(*pos))
+                    .map(|&pos| (pos, None)),
+            )
             .filter(|(pos, _)| !deferred.contains_chunk(pos.chunk_position()))
-            .map(|(&pos, &state)| (pos, state))
             .collect()
     }
 
-    fn take_tick_blocks(&self, changes: &mut Vec<(BlockPos, pumpkin_data::BlockStateId)>) {
+    pub(super) fn take_tick_blocks(
+        &self,
+        changes: &mut Vec<(BlockPos, Option<pumpkin_data::BlockStateId>)>,
+    ) -> rustc_hash::FxHashSet<BlockPos> {
+        let _order = self
+            .chunk_send_order
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut queue = self
             .unsent_block_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reveals = rustc_hash::FxHashSet::default();
         changes.retain_mut(|(pos, state)| {
-            let Some(current) = queue.remove(pos) else {
-                return false;
-            };
-            *state = current;
-            true
+            *state = queue.edits.remove(pos);
+            if queue.reveals.remove(pos) {
+                reveals.insert(*pos);
+                true
+            } else {
+                state.is_some()
+            }
         });
+        reveals
     }
 
     async fn flush_tick_blocks_except(
         self: &Arc<Self>,
         deferred: &DeferredRegions,
     ) -> Result<(), super::region::RegionAccessError> {
-        let mut changes = self.pending_tick_blocks(deferred);
+        let changes = self.pending_tick_blocks(deferred);
         if changes.is_empty() {
             return Ok(());
         }
@@ -732,8 +753,7 @@ impl World {
         {
             return self
                 .run_shared_gameplay(move |world| {
-                    world.take_tick_blocks(&mut changes);
-                    world.send_block_updates(changes);
+                    world.send_tick_blocks(changes);
                 })
                 .await;
         }
@@ -754,9 +774,8 @@ impl World {
             let (busy, result) = world.run_ready_chunk_batches(
                 groups.into_iter().collect(),
                 &|(pos, _)| Some(pos.chunk_position()),
-                &|world, mut updates| {
-                    world.take_tick_blocks(&mut updates);
-                    world.send_block_updates(updates);
+                &|world, updates| {
+                    world.send_tick_blocks(updates);
                     0
                 },
             );
@@ -768,8 +787,9 @@ impl World {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (pos, state) in waiting {
-                    if queue.get(&pos) == Some(&state) {
-                        queue.remove(&pos);
+                    if queue.edits.get(&pos).copied() == state {
+                        queue.edits.remove(&pos);
+                        queue.reveals.remove(&pos);
                     }
                 }
             }
@@ -2518,6 +2538,7 @@ mod tests {
                 .unsent_block_changes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .edits
                 .contains_key(&pos)
         );
         drop(held);
@@ -2548,7 +2569,7 @@ mod tests {
                 let mut earlier = world.pending_tick_blocks(&deferred);
                 world.register_block_change(pos, Block::DIRT.default_state.id);
                 world.take_tick_blocks(&mut earlier);
-                assert_eq!(earlier, [(pos, Block::DIRT.default_state.id)]);
+                assert_eq!(earlier, [(pos, Some(Block::DIRT.default_state.id))]);
                 Ok(())
             })
             .await?;

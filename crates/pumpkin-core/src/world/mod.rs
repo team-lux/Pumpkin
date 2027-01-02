@@ -419,21 +419,12 @@ struct PendingBlockChanges {
 }
 
 impl PendingBlockChanges {
-    fn get(&self, pos: &BlockPos) -> Option<&BlockStateId> {
-        self.edits.get(pos)
-    }
-
-    fn remove(&mut self, pos: &BlockPos) -> Option<BlockStateId> {
-        self.reveals.remove(pos);
-        self.edits.remove(pos)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&BlockPos, &BlockStateId)> {
-        self.edits.iter()
-    }
-
     fn keys(&self) -> impl Iterator<Item = &BlockPos> {
-        self.edits.keys()
+        self.edits.keys().chain(
+            self.reveals
+                .iter()
+                .filter(|pos| !self.edits.contains_key(*pos)),
+        )
     }
 
     fn is_empty(&self) -> bool {

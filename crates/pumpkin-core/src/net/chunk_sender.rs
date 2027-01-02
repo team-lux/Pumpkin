@@ -718,6 +718,10 @@ impl ChunkSender {
 
         let candidates = self.collect_sorted_candidates(level, player_chunk, view_distance);
         if candidates.is_empty() {
+            if level.prebuilt_only() {
+                // A publication can race an unload. A later publication requeues it.
+                self.pending_chunks.retain(|pos| level.is_chunk_loaded(pos));
+            }
             return None;
         }
 

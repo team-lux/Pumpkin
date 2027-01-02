@@ -260,7 +260,11 @@ pub fn update_position(player: &Arc<Player>) {
         sender.unload_chunk(&player.client, *pos);
     }
     for pos in &loading_chunks {
-        sender.enqueue_chunk(*pos);
+        // The sender lock also guards draining the player's publication listener.
+        // Missing map positions enter the queue only if terrain actually loads.
+        if !level.prebuilt_only() || level.is_chunk_loaded(pos) {
+            sender.enqueue_chunk(*pos);
+        }
     }
     level.mark_chunks_as_newly_watched(&loading_chunks);
     let chunks_to_clean = level.mark_chunks_as_not_watched(&unloading_chunks);

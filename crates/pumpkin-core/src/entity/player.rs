@@ -4339,8 +4339,14 @@ impl Player {
             && let Ok(mut sender) = self.chunk_sender.try_lock()
         {
             let watched = self.watched_section.load();
-            while let Ok((pos, _)) = listener.try_recv() {
-                if watched.is_within_distance(pos.x, pos.y) {
+            let java = matches!(self.client.as_ref(), ClientPlatform::Java(_));
+            while let Ok((pos, chunk)) = listener.try_recv() {
+                // Publication can arrive after an out-of-band center send. Tracked
+                // Java deliveries already retry through fail_delivery on failure.
+                if watched.is_within_distance(pos.x, pos.y)
+                    && !(java && sender.is_sent(pos))
+                    && chunk.strong_count() != 0
+                {
                     sender.enqueue_chunk(pos);
                 }
             }
@@ -4381,10 +4387,14 @@ impl Player {
                         .filter(|anti_xray| anti_xray.should_modify(server, self));
                     // A superseded dispatch can leave a sent chunk in the batch. Skipping it
                     // avoids re-encoding a packet the client already has.
-                    if let Ok(sender) = self.chunk_sender.lock() {
-                        batch
-                            .chunks
-                            .retain(|candidate| !sender.is_sent(candidate.position));
+                    if let Ok(mut sender) = self.chunk_sender.lock() {
+                        batch.chunks.retain(|candidate| {
+                            if sender.is_sent(candidate.position) {
+                                sender.pending_chunks.remove(&candidate.position);
+                                return false;
+                            }
+                            true
+                        });
                     }
                     let encoded = anti_xray.map_or_else(
                         || {

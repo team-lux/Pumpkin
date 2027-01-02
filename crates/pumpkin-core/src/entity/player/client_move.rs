@@ -289,6 +289,13 @@ impl Player {
             }
         }
 
+        if let Some(pos) = target
+            && self.world().prebuilt_terrain_needs_load(pos)
+        {
+            self.reject_client_move();
+            return ClientMoveOutcome::Rejected;
+        }
+
         let pos = target.unwrap_or(last_pos);
         let was_on_ground = entity.on_ground.load(Ordering::Relaxed);
         let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
@@ -401,6 +408,9 @@ impl Player {
         let movement = entity.adjust_movement_for_collisions(movement, self);
         let last_pos = entity.pos.load();
         let pos = last_pos + movement;
+        if self.world().prebuilt_terrain_needs_load(pos) {
+            return;
+        }
         entity.set_pos(pos);
         self.broadcast_client_move(
             last_pos,

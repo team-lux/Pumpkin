@@ -11,6 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl World {
+    /// Prebuilt-only levels never generate missing terrain, so a position may
+    /// only be entered while its chunk is already loaded in memory.
+    #[must_use]
+    pub(crate) fn prebuilt_terrain_needs_load(&self, position: Vector3<f64>) -> bool {
+        self.level.prebuilt_only()
+            && !self
+                .level
+                .is_chunk_loaded(&BlockPos::floored_v(position).chunk_position())
+    }
+
     // A kick can be cancelled, so check the destination before detaching from the old world.
     pub(crate) async fn can_enter_chunk(&self, player: &Player, position: Vector3<f64>) -> bool {
         let chunk = BlockPos::floored_v(position).chunk_position();

@@ -75,6 +75,11 @@ impl JavaClient {
         if !regions.block(BlockPos::floored_v(pos)) {
             return;
         }
+        let world = player.world();
+        if world.prebuilt_terrain_needs_load(pos) {
+            self.send_vehicle_position(vehicle_entity);
+            return;
+        }
         let last_pos = entity.pos.load();
         let old_y = old_pos.y;
         vehicle_entity.set_pos(pos);
@@ -87,7 +92,6 @@ impl JavaClient {
         vehicle_entity.emit_client_movement(vehicle.as_ref(), pos - old_pos);
         vehicle.check_fall_damage(vehicle.as_ref(), pos.y - old_y, packet.on_ground);
 
-        let world = player.world();
         self.update_vehicle_floating(server, &world, vehicle.as_ref());
 
         let vehicle_pos = pos.to_block_pos();

@@ -27,6 +27,7 @@ fn accept_teleport(
 impl JavaClient {
     pub fn handle_confirm_teleport(&self, player: &Player, confirm: &SConfirmTeleport) {
         let mut mark_move_dirty = false;
+        let mut terrain_unavailable = false;
         let result = {
             let mut pending = player
                 .awaiting_teleport
@@ -45,25 +46,39 @@ impl JavaClient {
                         && confirm.yaw.is_finite()
                         && confirm.pitch.is_finite() =>
                 {
-                    let entity = player.get_entity();
-                    entity.set_pos(position);
-                    // Older clients only acknowledge the id and supply no rotation.
-                    if self.version.load() >= JavaMinecraftVersion::V_26_3 {
-                        entity.set_rotation(wrap_degrees(confirm.yaw), wrap_degrees(confirm.pitch));
-                        mark_move_dirty = true;
+                    if player.world().prebuilt_terrain_needs_load(position) {
+                        terrain_unavailable = true;
+                        false
+                    } else {
+                        let entity = player.get_entity();
+                        entity.set_pos(position);
+                        // Older clients only acknowledge the id and supply no rotation.
+                        if self.version.load() >= JavaMinecraftVersion::V_26_3 {
+                            entity.set_rotation(
+                                wrap_degrees(confirm.yaw),
+                                wrap_degrees(confirm.pitch),
+                            );
+                            mark_move_dirty = true;
+                        }
+                        player.is_changing_dimension.store(false, Ordering::Relaxed);
+                        true
                     }
-                    player.is_changing_dimension.store(false, Ordering::Relaxed);
-                    true
                 }
                 _ => false,
             }
         };
         if !result {
-            self.try_kick(&TextComponent::translate_cross(
-                translation::java::MULTIPLAYER_DISCONNECT_INVALID_PLAYER_MOVEMENT,
-                translation::java::MULTIPLAYER_DISCONNECT_INVALID_PLAYER_MOVEMENT,
-                [],
-            ));
+            if terrain_unavailable {
+                self.try_kick(&TextComponent::text(
+                    "Could not load the destination chunk.",
+                ));
+            } else {
+                self.try_kick(&TextComponent::translate_cross(
+                    translation::java::MULTIPLAYER_DISCONNECT_INVALID_PLAYER_MOVEMENT,
+                    translation::java::MULTIPLAYER_DISCONNECT_INVALID_PLAYER_MOVEMENT,
+                    [],
+                ));
+            }
             return;
         }
         if mark_move_dirty

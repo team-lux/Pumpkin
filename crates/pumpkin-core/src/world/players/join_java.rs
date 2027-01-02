@@ -24,6 +24,7 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::resource_location::ResourceLocation;
+use pumpkin_util::text::TextComponent;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::biome;
 use std::collections::HashMap;
@@ -158,9 +159,18 @@ impl World {
             let info = &self.level_info.load();
             let spawn_position = Vector2::new(info.spawn_x, info.spawn_z);
             let chunk_pos = Vector2::new(info.spawn_x >> 4, info.spawn_z >> 4);
-            tokio::select! {
+            let loaded = tokio::select! {
                 () = client.await_close_interrupt() => return false,
-                () = self.level.get_or_fetch_chunk(chunk_pos, |_| ()) => {}
+                loaded = self.level.try_get_or_fetch_chunk(chunk_pos, |_| ()) => {
+                    loaded.is_some()
+                }
+            };
+            if !loaded {
+                player.kick(
+                    crate::net::DisconnectReason::Kicked,
+                    &TextComponent::text("Could not load the destination chunk."),
+                );
+                return false;
             }
             let pos_y = self.spawn_y_at(spawn_position, info.spawn_y);
 
@@ -171,6 +181,19 @@ impl World {
             );
             (position, info.spawn_yaw, info.spawn_pitch)
         };
+        if self.level.prebuilt_only()
+            && self
+                .level
+                .try_get_or_fetch_chunk(BlockPos::floored_v(position).chunk_position(), |_| ())
+                .await
+                .is_none()
+        {
+            player.kick(
+                crate::net::DisconnectReason::Kicked,
+                &TextComponent::text("Could not load the destination chunk."),
+            );
+            return false;
+        }
 
         // Load chunks around the real spawn position before teleporting the client there.
         player.living_entity.entity.set_pos(position);

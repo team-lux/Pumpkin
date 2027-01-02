@@ -19,6 +19,7 @@ use pumpkin_protocol::java::client::play::{
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::text::TextComponent;
 use pumpkin_world::biome;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -149,10 +150,18 @@ impl World {
             // proper spawn position calculation (see #1381). The y-level calculation
             // needs to account for spawn radius and find a safe spawn position.
             let chunk_pos = Vector2::new(spawn_x >> 4, spawn_z >> 4);
-            default_world
+            if default_world
                 .level
-                .get_or_fetch_chunk(chunk_pos, |_| ())
-                .await;
+                .try_get_or_fetch_chunk(chunk_pos, |_| ())
+                .await
+                .is_none()
+            {
+                player.kick(
+                    crate::net::DisconnectReason::Kicked,
+                    &TextComponent::text("Could not load the destination chunk."),
+                );
+                return;
+            }
             let pos_y = default_world.spawn_y_at(Vector2::new(spawn_x, spawn_z), spawn_y);
 
             (
@@ -221,6 +230,10 @@ impl World {
                     // Skip the transfer if redirected back to the current world.
                     if destination.uuid != self.uuid {
                         if !destination.can_enter_chunk(player, position).await {
+                            player.kick(
+                                crate::net::DisconnectReason::Kicked,
+                                &TextComponent::text("Could not load the destination chunk."),
+                            );
                             return;
                         }
                         debug!(
@@ -262,6 +275,10 @@ impl World {
         );
 
         if target_world.uuid == self.uuid && !target_world.can_enter_chunk(player, position).await {
+            player.kick(
+                crate::net::DisconnectReason::Kicked,
+                &TextComponent::text("Could not load the destination chunk."),
+            );
             return;
         }
 

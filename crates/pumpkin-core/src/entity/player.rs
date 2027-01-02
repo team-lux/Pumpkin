@@ -2946,18 +2946,22 @@ impl Player {
         };
         let pos = &respawn_point.position;
 
-        // Ensure chunks around the spawn position are fetched
+        // Ensure chunks around the spawn position are fetched. Prebuilt-only levels
+        // refuse missing chunks promptly; only a loaded position may validate a bed.
         let min_chunk_x = (pos.0.x - 2) >> 4;
         let max_chunk_x = (pos.0.x + 2) >> 4;
         let min_chunk_z = (pos.0.z - 2) >> 4;
         let max_chunk_z = (pos.0.z + 2) >> 4;
         for cx in min_chunk_x..=max_chunk_x {
             for cz in min_chunk_z..=max_chunk_z {
-                world
+                let _ = world
                     .level
-                    .get_or_fetch_chunk(Vector2::new(cx, cz), |_| ())
+                    .try_get_or_fetch_chunk(Vector2::new(cx, cz), |_| ())
                     .await;
             }
+        }
+        if !world.level.is_chunk_loaded(&pos.chunk_position()) {
+            return None;
         }
 
         let (block, state_id) = world.get_block_and_state_id(pos);
@@ -3025,6 +3029,12 @@ impl Player {
         } else {
             return None;
         };
+        if !world
+            .level
+            .is_chunk_loaded(&BlockPos::floored_v(position).chunk_position())
+        {
+            return None;
+        }
         Some(CalculatedRespawnPoint {
             position,
             yaw,
@@ -7278,6 +7288,9 @@ impl Player {
         {
             return None;
         }
+        if self.world().prebuilt_terrain_needs_load(position) {
+            return None;
+        }
         Some((position, yaw, pitch))
     }
 
@@ -7328,6 +7341,9 @@ impl Player {
             } else {
                 (position, yaw, pitch)
             };
+        if world.prebuilt_terrain_needs_load(position) {
+            return None;
+        }
         if self.is_sleeping() {
             self.stop_sleep_in_bed(true, true);
         }

@@ -3742,6 +3742,16 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         })?;
         let position = from_wasm_position(position);
 
+        let _terrain = if world.level.prebuilt_only() {
+            let chunk = pumpkin_util::math::position::BlockPos::floored_v(position).chunk_position();
+            let Some(ticket) = world.level.retain_chunk(chunk).await else {
+                return Ok(());
+            };
+            Some(ticket)
+        } else {
+            None
+        };
+
         // TODO: relative teleport flags and taking passengers along.
         run_blocking(accessor, move || {
             if nation_travel {

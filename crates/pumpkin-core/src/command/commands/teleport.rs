@@ -30,6 +30,32 @@ const ERROR_INVALID_POSITION: CommandErrorType<0> = CommandErrorType::new(
     translation::java::COMMANDS_TELEPORT_INVALIDPOSITION,
 );
 
+fn reserve_destination(
+    context: &CommandContext,
+    world: &World,
+    pos: Vector3<f64>,
+) -> Result<
+    Option<pumpkin_world::level::FetchTicket>,
+    crate::command::errors::command_syntax_error::CommandSyntaxError,
+> {
+    if !world.prebuilt_terrain_needs_load(pos) {
+        return Ok(None);
+    }
+    let mut ticket = None;
+    crate::plugin::PluginManager::block_on_dispatch(
+        context.server(),
+        std::pin::pin!(async {
+            ticket = world
+                .level
+                .retain_chunk(BlockPos::floored_v(pos).chunk_position())
+                .await;
+        }),
+    );
+    ticket
+        .map(Some)
+        .ok_or_else(|| ERROR_INVALID_POSITION.create_without_context())
+}
+
 fn yaw_pitch_facing_position(
     looking_from: &Vector3<f64>,
     looking_towards: &Vector3<f64>,
@@ -70,6 +96,7 @@ impl CommandExecutor for SelfToPosExecutor {
 
         // Vanilla sends an omitted rotation as relative, so the client keeps its view.
         let world = context.source.world();
+        let _ticket = reserve_destination(context, world, pos)?;
         entity.teleport_with_cause(pos, None, None, world.clone(), TeleportCause::Command);
 
         context.source.send_feedback(
@@ -101,11 +128,11 @@ impl CommandExecutor for SelfToEntityExecutor {
         let pos = destination_entity.pos.load();
         let yaw = destination_entity.yaw.load();
         let pitch = destination_entity.pitch.load();
-        let world = destination_entity.world.load_full();
-
         if !World::is_valid(BlockPos(pos.floor_to_i32())) {
             return Err(ERROR_INVALID_POSITION.create_without_context());
         }
+        let world = destination_entity.world.load_full();
+        let _ticket = reserve_destination(context, &world, pos)?;
 
         entity.teleport_with_cause(pos, Some(yaw), Some(pitch), world, TeleportCause::Command);
 
@@ -135,11 +162,11 @@ impl CommandExecutor for EntitiesToEntityExecutor {
         let pos = destination_entity.pos.load();
         let yaw = destination_entity.yaw.load();
         let pitch = destination_entity.pitch.load();
-        let world = destination_entity.world.load_full();
-
         if !World::is_valid(BlockPos(pos.floor_to_i32())) {
             return Err(ERROR_INVALID_POSITION.create_without_context());
         }
+        let world = destination_entity.world.load_full();
+        let _ticket = reserve_destination(context, &world, pos)?;
 
         for target in &targets {
             target.teleport_with_cause(
@@ -181,6 +208,7 @@ impl CommandExecutor for EntitiesToPosExecutor {
         }
 
         let world = context.source.world();
+        let _ticket = reserve_destination(context, world, pos)?;
         for target in &targets {
             // Vanilla sends an omitted rotation as relative, so the client keeps its view.
             target.teleport_with_cause(pos, None, None, world.clone(), TeleportCause::Command);
@@ -224,6 +252,7 @@ impl CommandExecutor for EntitiesToPosWithRotationExecutor {
         let yaw = rot.y;
         let pitch = rot.x;
         let world = context.source.world();
+        let _ticket = reserve_destination(context, world, pos)?;
 
         for target in &targets {
             target.teleport_with_cause(
@@ -272,6 +301,7 @@ impl CommandExecutor for EntitiesToPosFacingPosExecutor {
         let facing_pos =
             Vec3ArgumentType::get_coordinates(context, "facingLocation")?.resolve(&context.source);
         let world = context.source.world();
+        let _ticket = reserve_destination(context, world, pos)?;
 
         for target in &targets {
             let eye_offset = match context.source.entity_anchor {
@@ -334,6 +364,7 @@ impl CommandExecutor for EntitiesToPosFacingEntityExecutor {
 
         let facing_pos = anchor.position_at_entity(facing_entity.get_entity());
         let world = context.source.world();
+        let _ticket = reserve_destination(context, world, pos)?;
 
         for target in &targets {
             let eye_offset = match context.source.entity_anchor {

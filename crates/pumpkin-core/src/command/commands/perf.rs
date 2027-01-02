@@ -54,6 +54,36 @@ fn send_stopped_feedback(source: &CommandSource, result: PerfProfileResult) {
     source.send_feedback(feedback, false);
 }
 
+struct Chunks;
+impl CommandExecutor for Chunks {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        for world in context.server().worlds.load().iter() {
+            let level = &world.level;
+            let (centers, covered) = {
+                let loading = level
+                    .chunk_loading
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (loading.ticket.len(), loading.pos_level.len())
+            };
+            let active = world
+                .active_chunks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+            context.source.send_feedback(
+                TextComponent::text(format!(
+                    "{}: {} loaded full chunks, {covered} ticketed positions ({centers} centers), {active} simulation positions",
+                    world.dimension.minecraft_name,
+                    level.loaded_chunk_count(),
+                )),
+                false,
+            );
+        }
+        Ok(0)
+    }
+}
+
 struct Memory;
 impl CommandExecutor for Memory {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
@@ -153,6 +183,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     dispatcher.register(
         command("perf", DESCRIPTION)
             .requires(PERMISSION)
+            .then(literal("chunks").executes(Chunks))
             .then(literal("memory").executes(Memory))
             .then(literal("wasm").executes(Diagnostic(crate::plugin::wasm_metrics::stats)))
             .then(

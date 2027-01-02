@@ -377,6 +377,8 @@ pub struct TrackedEntity {
     /// Bedrock players in `seen_by`.
     bedrock_watchers: AtomicU32,
     pub last_section_pos: AtomicCell<Vector3<i32>>,
+    /// Exact entity position at the last visibility update.
+    last_pos: AtomicCell<Vector3<f64>>,
     pos_dirty: AtomicBool,
     tick_count: AtomicU32,
     teleport_delay: AtomicU32,
@@ -433,6 +435,7 @@ impl TrackedEntity {
         base.last_sent_yaw.store(rot[1], Relaxed);
         base.last_sent_head_yaw.store(rot[2], Relaxed);
         let last_section_pos = chunk_section_from_pos(&base.block_pos.load());
+        let last_pos = base.pos.load();
         Self {
             entity,
             entity_id,
@@ -448,6 +451,7 @@ impl TrackedEntity {
             retired: AtomicBool::new(false),
             bedrock_watchers: AtomicU32::new(0),
             last_section_pos: AtomicCell::new(last_section_pos),
+            last_pos: AtomicCell::new(last_pos),
             pos_dirty: AtomicBool::new(false),
             tick_count: AtomicU32::new(0),
             teleport_delay: AtomicU32::new(0),
@@ -2997,8 +3001,10 @@ impl TrackingRegion {
 
     pub(in crate::world) fn update_unwatched(&self, world: &World) {
         for tracked in &self.entities {
-            let pos = chunk_section_from_pos(&tracked.entity.get_entity().block_pos.load());
+            let entity = tracked.entity.get_entity();
+            let pos = chunk_section_from_pos(&entity.block_pos.load());
             tracked.last_section_pos.store(pos);
+            tracked.last_pos.store(entity.pos.load());
             tracked.pos_dirty.swap(false, Relaxed);
             tracked.send_changes(world);
         }
@@ -3239,6 +3245,7 @@ impl EntityTracker {
         if let Some(tracked) = self.get_tracked_entity(entity.get_entity().entity_id) {
             let new_pos = chunk_section_from_pos(&entity.get_entity().block_pos.load());
             tracked.last_section_pos.store(new_pos);
+            tracked.last_pos.store(entity.get_entity().pos.load());
             let entity_chunk = Vector2::new(new_pos.x, new_pos.z);
             let mut seen_ids = FxHashSet::default();
             let existing: Vec<Arc<Player>> = {
@@ -3565,14 +3572,23 @@ impl EntityTracker {
 
         let mut entity_moved = vec![false; tracked_entities.len()];
         let update_position = |(tracked, moved_slot): (&Arc<TrackedEntity>, &mut bool)| {
-            let new_pos = chunk_section_from_pos(&tracked.entity.get_entity().block_pos.load());
+            let entity = tracked.entity.get_entity();
+            let new_pos = chunk_section_from_pos(&entity.block_pos.load());
             let old_pos = tracked.last_section_pos.load();
             let section_changed = old_pos != new_pos;
             let sub_section_moved = tracked.pos_dirty.swap(false, Relaxed);
-            if !section_changed && !sub_section_moved {
+            let is_player = tracked.entity.get_player().is_some();
+            let new_entity_pos = (!is_player).then(|| entity.pos.load());
+            // Visibility only depends on X/Z, so vertical-only movement needs no recheck.
+            let pos_moved = new_entity_pos.is_some_and(|pos| {
+                let last = tracked.last_pos.load();
+                pos.x != last.x || pos.z != last.z
+            });
+            if !section_changed && !sub_section_moved && !pos_moved {
                 None
             } else {
                 *moved_slot = true;
+                let entity_pos = new_entity_pos.unwrap_or_else(|| entity.pos.load());
                 let chunk_changed = old_pos.x != new_pos.x || old_pos.z != new_pos.z;
                 tracked.update_players_from_index(
                     &all_snapshots,
@@ -3584,7 +3600,8 @@ impl EntityTracker {
                 if section_changed {
                     tracked.last_section_pos.store(new_pos);
                 }
-                tracked.entity.get_player().map(|_| tracked.entity_id)
+                tracked.last_pos.store(entity_pos);
+                is_player.then_some(tracked.entity_id)
             }
         };
         // Pairing can invoke plugins. Keep callbacks in the current region
